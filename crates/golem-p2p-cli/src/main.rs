@@ -105,6 +105,11 @@ enum Cmd {
         /// Closed network name (with `--registry-key`).
         #[arg(long, default_value = "golem-testnet")]
         network: String,
+        /// Answer neighbour queries (`GET /v1/neighbours/0x<id>`): the
+        /// records closest to a node ID, which nodes use to choose whom to
+        /// broadcast to. Lets anyone list the stored records.
+        #[arg(long)]
+        neighbours: bool,
         /// With `--json`, emit a `stats` event (process resources, stored
         /// records) this often.
         #[arg(long, value_parser = parse::duration)]
@@ -602,12 +607,13 @@ async fn run(cmd: Cmd, out: &Out) -> anyhow::Result<ExitCode> {
             listen,
             registry_key,
             network,
+            neighbours,
             stats_interval,
         } => {
-            let policy = match registry_key {
-                Some(k) => Some(MembershipPolicy::new(network, parse_registry_key(&k)?)),
-                None => None,
-            };
+            let mut options = golem_p2p::directory::Options::default().neighbours(neighbours);
+            if let Some(k) = registry_key {
+                options = options.policy(MembershipPolicy::new(network, parse_registry_key(&k)?));
+            }
             let listener = tokio::net::TcpListener::bind(listen).await?;
             let url = format!("http://{}/", listener.local_addr()?);
             if out.json() {
@@ -619,7 +625,7 @@ async fn run(cmd: Cmd, out: &Out) -> anyhow::Result<ExitCode> {
             let _stats = stats_interval
                 .map(|i| soak::spawn_stats(out, i, soak::StatsSource::Directory(store.clone())));
             tokio::select! {
-                r = golem_p2p::directory::serve_with_policy(listener, store, policy) => r?,
+                r = golem_p2p::directory::serve_with_options(listener, store, options) => r?,
                 _ = shutdown_signal() => {}
             }
         }
