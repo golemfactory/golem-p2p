@@ -43,7 +43,9 @@ It is **not used by yagna yet**, the wire format may change, and nothing has
 been tested across real NATs. See [docs/design.md](docs/design.md) for the
 design, the decisions taken, and the open questions.
 
-**License:** not chosen yet. Until a license is added, no rights are granted.
+**License:** MIT or Apache-2.0, at your option ([LICENSE-MIT](LICENSE-MIT),
+[LICENSE-APACHE](LICENSE-APACHE)), the same terms as iroh. Both are compatible
+with yagna's GPL-3.0, so yagna can depend on this library.
 
 ## Layout
 

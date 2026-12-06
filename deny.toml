@@ -22,7 +22,8 @@ ignore = [
 ]
 
 [licenses]
-# Permissive licenses only. Workspace crates are unpublished and unlicensed.
+# Permissive licenses only, as the workspace crates themselves (MIT OR
+# Apache-2.0), so the library can be used in yagna (GPL-3.0) and alongside iroh.
 allow = [
     "Apache-2.0",
     "Apache-2.0 WITH LLVM-exception",
