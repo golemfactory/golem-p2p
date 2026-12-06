@@ -25,6 +25,10 @@ relay-based networking in yagna (`ya-relay`).
   `virbr*`, ...) are left out: no peer can reach them.
 * **Discovery:** a `Discovery` trait from node ID to verified record, with an
   in-memory implementation and an HTTP directory (client and server).
+  Optionally, a directory also answers neighbour queries: the records of the
+  nodes closest to a node ID, chosen as ya-relay chooses the neighbours a
+  node broadcasts to. Off by default (`directory --neighbours` turns it on),
+  because it lets anyone list the directory's records.
 * **Closed networks (optional):** a registry where accounts register node
   IDs and which issues short-lived membership certificates; nodes (and
   optionally the directory) refuse peers without one. Relays stay public.
@@ -90,6 +94,7 @@ What the tests cover:
 | `identity_changes.rs` | default switch with and without restart; A to B to A with and without restart; alias added and removed at runtime; locked key blocks updates; restart with a persisted endpoint key; a failed re-sign (locked key) and a failed publish (directory down) are retried |
 | `security.rs` | forged record from a directory; stale record replay; record listing an identity that did not sign it; valid record presented over another endpoint's connection (both directions); spoofed stream sender and receiver; new instance superseding a live old connection; duplicate record updates paced; a record with an expiry at the end of the `u64` range refused cleanly in a handshake, by a directory and from a directory; rejected handshakes free their slot at once, so dialers that send invalid Hellos and stay connected cannot keep others out |
 | `encryption.rs` | peers offering another ALPN refused in the TLS handshake; a relay (plain HTTP behind a recording TLS-terminating proxy) sees endpoint IDs but neither a plaintext marker nor the Ethereum identities; non-https relay URLs rejected by the builder; a signed record with an `http://` relay refused and never dialed |
+| `neighbours.rs` | neighbour queries: refused with `403` (`Unsupported` in the client) unless the directory has the option, lookups unchanged; closest records first, without the node's own, for known and unknown node IDs, at most 64 whatever is asked; invalid node ID or count refused; the client fails an answer with a record that does not verify, with more records than asked for or with a malformed list, and drops duplicates and the node's own record; several services merged, those without the query skipped |
 | `closed_network.rs` | registry over HTTP: registered members connect both ways; an outsider gets no certificate, and without one is refused by members (`NotMember`) and ignored in lookups; accounts: admin-only creation, no takeover or removal of another account's node, removing an account removes its nodes, certification follows registrations; a new alias needs registration first; offline certificate checks (untrusted key, key rotation, other network, other endpoint, expiry with clock tolerance, too long a lifetime, tampering, appended bytes) |
 | `soak.rs` | many short-lived clients against one server, and one client against many short-lived servers: the connection table, connect slots, dial locks, handshakes and queued streams return to idle (`Endpoint::stats`); failed connects (unknown and dead peers) leave nothing behind. Ignored by default, minutes each (`--ignored`, `GOLEM_P2P_SOAK_CYCLES`, `GOLEM_P2P_SOAK_MINUTES`): thousands of sessions direct and through a relay, many small and large requests on one connection, idle nodes with and without QUIC address discovery, checking that tasks, file descriptors and the heap in use do not grow with sessions, requests or time |
 | `crash_restart.rs` (CLI) | real process killed with SIGKILL and restarted with the same identity, homed on an https relay with a self-signed certificate (`--relay-ca`) |
@@ -135,7 +140,8 @@ cargo install iroh-relay --version 1.4.1 --features server
 #     --rev 4ad24ac2761e97fe57791d8d898fd608b78ca0d5 iroh-relay --features server
 iroh-relay --config-path relay.toml
 
-# A directory (plain HTTP for now; TLS comes before production):
+# A directory (plain HTTP for now; TLS comes before production). Add
+# --neighbours to answer neighbour queries (yagna's broadcasts need them).
 golem-p2p directory --listen 0.0.0.0:8080
 
 # Machine A (both machines need a copy of relay.crt)

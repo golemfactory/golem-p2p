@@ -455,6 +455,9 @@ stop as `StreamRejected`). A timeout abandons the request the same way, with
 trait Discovery {
     fn publish(&self, record: &VerifiedRecord) -> BoxFuture<Result<(), DiscoveryError>>;
     fn lookup(&self, id: NodeId) -> BoxFuture<Result<Option<VerifiedRecord>, DiscoveryError>>;
+    // Optional; the default answers `DiscoveryError::Unsupported`.
+    fn neighbours(&self, id: NodeId, count: usize)
+        -> BoxFuture<Result<Vec<VerifiedRecord>, DiscoveryError>>;
 }
 ```
 
@@ -471,6 +474,32 @@ addresses). Implementations:
 * `MultiDiscovery` publishes to several services and returns the newest valid
   record from all of them, so one stale or withholding directory cannot hide a
   newer record held by another.
+
+**Neighbours.** yagna broadcasts market offers to a node's neighbours, which
+the ya-relay server chooses today: the nodes whose IDs have the smallest
+Hamming distance to the node's ID (ties to the higher node ID), without the
+node itself. `neighbours` returns the records of those nodes, at most
+`MAX_NEIGHBOURS` (64), closest first. In a `RecordStore` (so in
+`MemoryDiscovery` and the directory) a record's distance is that of its
+closest current identity; withdrawn identities and old records of a moved
+identity do not count. A query scans every stored record, as ya-relay's
+server does.
+
+The directory answers `GET /v1/neighbours/0x<id>?count=<n>` only when its
+operator turns the option on (`directory::Options::neighbours`, CLI
+`directory --neighbours`), because the query lets anyone list the
+directory's records by asking for the neighbours of random IDs. Without it
+the directory answers lookups by node ID only, and the route answers `403`;
+the client reports `403` and `404` (a directory without the route) as
+`DiscoveryError::Unsupported`. The count is capped at 64 by the server. The
+answer is the records, each as a 4-byte big-endian length and the encoded
+record. The client verifies every record as in a lookup and fails the whole
+answer if one does not verify, if it holds more records than asked for, or
+if it is malformed; it then applies the `RecordStore` rules (newest record
+per endpoint and identity, none listing the queried ID) and orders the
+records itself. `MultiDiscovery` merges the answers of all services that
+offer the query. A directory can still withhold records or answer with
+records that are not the closest; it cannot forge one.
 
 **Why an HTTP directory.** It is the smallest thing that works across machines
 and maps directly onto what yagna does today ("ask the relay where node X
@@ -633,7 +662,8 @@ hangs.
 | control frames | 16 KiB, record updates paced at 100 ms |
 | events | broadcast channel of 256, slow subscribers lag |
 | responses (`request`) | 16 MiB, `Builder::max_response_size` |
-| HTTP directory responses (client) | 4 KiB |
+| HTTP directory responses (client) | 4 KiB; neighbour answers 64 records, about 256 KiB |
+| neighbour queries | 64 records, capped by the directory and the client |
 
 ## 13. How yagna would use it
 
