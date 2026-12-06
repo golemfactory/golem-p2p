@@ -42,6 +42,17 @@ impl NodeId {
         out.copy_from_slice(&hash[12..]);
         Self(out)
     }
+
+    /// Number of bits in which two node IDs differ (0 to 160). The distance
+    /// of neighbour queries ([`crate::Discovery::neighbours`]), as ya-relay
+    /// measures it.
+    pub fn hamming_distance(&self, other: &NodeId) -> u32 {
+        self.0
+            .iter()
+            .zip(other.0.iter())
+            .map(|(a, b)| (a ^ b).count_ones())
+            .sum()
+    }
 }
 
 impl fmt::Display for NodeId {
@@ -226,5 +237,18 @@ mod tests {
             id
         );
         assert!("0x1234".parse::<NodeId>().is_err());
+    }
+
+    #[test]
+    fn hamming_distance_counts_differing_bits() {
+        let a = NodeId::from_bytes([0; 20]);
+        let mut b = [0u8; 20];
+        assert_eq!(a.hamming_distance(&a), 0);
+        b[0] = 0b1000_0001;
+        b[19] = 0xff;
+        let b = NodeId::from_bytes(b);
+        assert_eq!(a.hamming_distance(&b), 10);
+        assert_eq!(b.hamming_distance(&a), 10);
+        assert_eq!(a.hamming_distance(&NodeId::from_bytes([0xff; 20])), 160);
     }
 }

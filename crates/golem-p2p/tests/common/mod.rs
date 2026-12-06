@@ -92,6 +92,10 @@ pub struct TestDirectory {
 
 impl TestDirectory {
     pub async fn spawn() -> Self {
+        Self::spawn_with(golem_p2p::directory::Options::default()).await
+    }
+
+    pub async fn spawn_with(options: golem_p2p::directory::Options) -> Self {
         let listener = tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
             .await
             .unwrap();
@@ -99,7 +103,9 @@ impl TestDirectory {
         let store = Arc::new(RecordStore::default());
         let s = store.clone();
         let task = tokio::spawn(async move {
-            golem_p2p::directory::serve(listener, s).await.unwrap();
+            golem_p2p::directory::serve_with_options(listener, s, options)
+                .await
+                .unwrap();
         });
         Self {
             url: format!("http://{addr}/").parse().unwrap(),

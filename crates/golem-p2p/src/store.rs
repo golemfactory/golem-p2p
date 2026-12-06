@@ -25,7 +25,7 @@
 //! Nothing here is keyed by an identity in a way that pins it to an endpoint:
 //! a newer record for the same identity always replaces the older binding.
 
-use std::{collections::HashMap, hash::Hash, sync::Mutex, time::SystemTime};
+use std::{cmp::Reverse, collections::HashMap, hash::Hash, sync::Mutex, time::SystemTime};
 
 use iroh::EndpointId;
 
@@ -146,6 +146,44 @@ fn drop_withdrawn(by_id: &mut HashMap<NodeId, VerifiedRecord>, left: &[VerifiedR
     });
 }
 
+impl Inner {
+    /// See [`RecordStore::resolve_at`].
+    fn resolve(&self, id: &NodeId, now: SystemTime) -> Option<&VerifiedRecord> {
+        let rec = self.by_id.get(id)?;
+        if rec.is_expired_at(now) {
+            return None;
+        }
+        // The endpoint's newest record decides: it withdraws the identity,
+        // or it is the record to use. (The identity's entry can be older
+        // when it was evicted and an older record was replayed since.)
+        if let Some(latest) = self.by_endpoint.get(&rec.endpoint_id())
+            && latest.seq() > rec.seq()
+        {
+            if withdraws(latest, rec, id) || latest.is_expired_at(now) {
+                return None;
+            }
+            return Some(latest);
+        }
+        Some(rec)
+    }
+}
+
+/// Order of records in a neighbours query: the Hamming distance of the
+/// record's closest identity, then the higher node ID first (as ya-relay's
+/// server orders them).
+pub(crate) type NeighbourKey = (u32, Reverse<NodeId>);
+
+/// The [`NeighbourKey`] of a record with identities `ids` in a neighbours
+/// query for `base`. `None` if `ids` is empty.
+pub(crate) fn neighbour_key<'a>(
+    base: &NodeId,
+    ids: impl IntoIterator<Item = &'a NodeId>,
+) -> Option<NeighbourKey> {
+    ids.into_iter()
+        .map(|id| (base.hamming_distance(id), Reverse(*id)))
+        .min()
+}
+
 impl RecordStore {
     /// Creates a store holding at most `capacity` identities and `capacity`
     /// endpoints.
@@ -218,22 +256,49 @@ impl RecordStore {
     /// Like [`Self::resolve`], at a given time.
     pub fn resolve_at(&self, id: &NodeId, now: SystemTime) -> Option<VerifiedRecord> {
         let inner = self.inner.lock().expect("poisoned");
-        let rec = inner.by_id.get(id)?;
-        if rec.is_expired_at(now) {
-            return None;
+        inner.resolve(id, now).cloned()
+    }
+
+    /// Returns the records of the `count` nodes closest to `id`, closest
+    /// first, leaving out the record that lists `id` itself. The neighbours
+    /// of a node as ya-relay chooses them: the distance is the Hamming
+    /// distance between node IDs ([`NodeId::hamming_distance`]), a record's
+    /// distance that of its closest identity, and ties go to the higher node
+    /// ID. Only identities that [`Self::resolve`] to the record count, so
+    /// withdrawn identities and old records of a moved identity are never
+    /// returned.
+    ///
+    /// The store has no limit of its own on `count`; the directory caps it
+    /// at [`crate::discovery::MAX_NEIGHBOURS`].
+    pub fn neighbours(&self, id: &NodeId, count: usize) -> Vec<VerifiedRecord> {
+        self.neighbours_at(id, count, SystemTime::now())
+    }
+
+    /// Like [`Self::neighbours`], at a given time.
+    pub fn neighbours_at(&self, id: &NodeId, count: usize, now: SystemTime) -> Vec<VerifiedRecord> {
+        if count == 0 {
+            return Vec::new();
         }
-        // The endpoint's newest record decides: it withdraws the identity,
-        // or it is the record to use. (The identity's entry can be older
-        // when it was evicted and an older record was replayed since.)
-        if let Some(latest) = inner.by_endpoint.get(&rec.endpoint_id())
-            && latest.seq() > rec.seq()
-        {
-            if withdraws(latest, rec, id) || latest.is_expired_at(now) {
-                return None;
-            }
-            return Some(latest.clone());
+        let inner = self.inner.lock().expect("poisoned");
+        let mut found: Vec<(NeighbourKey, &VerifiedRecord)> = inner
+            .by_endpoint
+            .values()
+            .filter(|rec| !rec.is_expired_at(now) && !rec.contains(id))
+            .filter_map(|rec| {
+                let current = rec.identities().iter().filter(|i| {
+                    inner.resolve(i, now).is_some_and(|r| {
+                        r.endpoint_id() == rec.endpoint_id() && r.seq() == rec.seq()
+                    })
+                });
+                neighbour_key(id, current).map(|key| (key, rec))
+            })
+            .collect();
+        if found.len() > count {
+            found.select_nth_unstable_by_key(count - 1, |(key, _)| *key);
+            found.truncate(count);
         }
-        Some(rec.clone())
+        found.sort_unstable_by_key(|(key, _)| *key);
+        found.into_iter().map(|(_, rec)| rec.clone()).collect()
     }
 
     /// Returns the latest record published by an endpoint.
@@ -512,6 +577,123 @@ mod tests {
             .collect();
         let first_kept = kept.iter().position(|k| *k).unwrap();
         assert!(kept[first_kept..].iter().all(|k| *k), "{kept:?}");
+    }
+
+    /// The order of a neighbours query, computed independently: distance of
+    /// the closest of `ids`, ties to the higher node ID.
+    fn by_distance(
+        base: NodeId,
+        mut recs: Vec<(Vec<NodeId>, VerifiedRecord)>,
+    ) -> Vec<VerifiedRecord> {
+        recs.sort_by_key(|(ids, _)| {
+            ids.iter()
+                .map(|id| (base.hamming_distance(id), Reverse(*id)))
+                .min()
+                .unwrap()
+        });
+        recs.into_iter().map(|(_, r)| r).collect()
+    }
+
+    #[tokio::test]
+    async fn neighbours_closest_first_without_self() {
+        let s = InMemorySigner::new();
+        let store = RecordStore::default();
+        let mut recs = Vec::new();
+        for _ in 0..40 {
+            let (a, b) = (s.generate(), s.generate());
+            let r = Node::new(&s).record(&[a, b], 600).await;
+            store.insert(&r);
+            recs.push((vec![a, b], r));
+        }
+        let (base_ids, base_rec) = recs.remove(0);
+        let base = base_ids[1];
+        let expected = by_distance(base, recs);
+
+        assert_eq!(store.neighbours(&base, 10), expected[..10]);
+        // At most what is stored, never the record listing `base`.
+        let all = store.neighbours(&base, 100);
+        assert_eq!(all, expected);
+        assert!(!all.contains(&base_rec));
+        assert!(store.neighbours(&base, 0).is_empty());
+        // A node ID the store does not know has neighbours too.
+        let stranger = s.generate();
+        assert_eq!(store.neighbours(&stranger, 41).len(), 40);
+    }
+
+    #[tokio::test]
+    async fn neighbours_count_only_current_identities() {
+        let s = InMemorySigner::new();
+        let store = RecordStore::default();
+        let mut recs = Vec::new();
+        for _ in 0..30 {
+            let id = s.generate();
+            let r = Node::new(&s).record(&[id], 600).await;
+            store.insert(&r);
+            recs.push((vec![id], r));
+        }
+
+        // `a` is withdrawn (its node switched to `b`): it must not make the
+        // node the closest neighbour of `a`, at distance 0.
+        let (a, b) = (s.generate(), s.generate());
+        let mut switched = Node::new(&s);
+        store.insert(&switched.record(&[a], 600).await);
+        let r2 = switched.record(&[b], 600).await;
+        store.insert(&r2);
+
+        // `c` moved to a new endpoint: only the new endpoint's record counts.
+        let c = s.generate();
+        let old = Node::new(&s).record(&[c], 600).await;
+        let mut new_node = Node::new(&s);
+        new_node.seq += 10_000;
+        let new = new_node.record(&[c], 600).await;
+        store.insert(&old);
+        store.insert(&new);
+
+        let found = store.neighbours(&a, 100);
+        recs.push((vec![b], r2.clone()));
+        recs.push((vec![c], new.clone()));
+        assert_eq!(found, by_distance(a, recs));
+        assert!(!found.contains(&old));
+    }
+
+    #[tokio::test]
+    async fn neighbours_leave_out_expired_records() {
+        let s = InMemorySigner::new();
+        let store = RecordStore::default();
+        let (a, b) = (s.generate(), s.generate());
+        store.insert(&Node::new(&s).record(&[a], 60).await);
+        store.insert(&Node::new(&s).record(&[b], 3600).await);
+        let base = s.generate();
+        assert_eq!(store.neighbours(&base, 5).len(), 2);
+        let later = SystemTime::now() + Duration::from_secs(600);
+        let found = store.neighbours_at(&base, 5, later);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].default_id(), b);
+    }
+
+    #[test]
+    fn neighbour_ties_go_to_the_higher_node_id() {
+        let base = NodeId::from_bytes([0; 20]);
+        let id = |last: u8| {
+            let mut bytes = [0; 20];
+            bytes[19] = last;
+            NodeId::from_bytes(bytes)
+        };
+        // 0b01 and 0b10 are both one bit away; 0b11 two.
+        let mut keys = [
+            neighbour_key(&base, &[id(0b01)]),
+            neighbour_key(&base, &[id(0b11)]),
+            neighbour_key(&base, &[id(0b10)]),
+        ];
+        keys.sort();
+        let order: Vec<_> = keys.iter().map(|k| k.unwrap().1.0).collect();
+        assert_eq!(order, [id(0b10), id(0b01), id(0b11)]);
+        // A record is as close as its closest identity.
+        assert_eq!(
+            neighbour_key(&base, &[id(0b11), id(0b01)]),
+            Some((1, Reverse(id(0b01))))
+        );
+        assert_eq!(neighbour_key(&base, &[]), None);
     }
 
     #[tokio::test]
