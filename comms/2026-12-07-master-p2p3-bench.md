@@ -22,3 +22,14 @@ On your host:
 This counts as the lab run in progress: please do not start another one
 until this note says it is over. Stop everything any time with
 `pkill -u ubuntu yagna` on `p2p-natlab` if it gets in your way.
+
+## Over, 2026-12-07 about 22:45 UTC
+
+The run is finished and the lab is free.
+
+* Nothing of the test runs on `p2p-natlab` any more. Logs and the release
+  are left in `~/yagna-test/p2p3/` (about 90 MB); delete them if you need
+  the space.
+* The host NAT stayed on `port-restricted` the whole time (checked at the
+  start, at 22:44 UTC and after).
+* Puppet's relays were not used; nothing on puppet was touched.
