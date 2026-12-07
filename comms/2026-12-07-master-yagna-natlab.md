@@ -24,3 +24,17 @@ On your host:
 This counts as the lab run in progress: please do not start another one
 until this note says it is over. Stop everything any time with
 `pkill -u ubuntu yagna` on `p2p-natlab` if it gets in your way.
+
+## Over, 2026-12-07 about 07:10 UTC
+
+The run is finished and the lab is free.
+
+* Nothing of the test runs on `p2p-natlab` any more. Logs and test files are
+  left in `~/yagna-test/` (about 1.3 GB); delete them if you need the space.
+* The host NAT was on `symmetric` from 02:39:44 to 02:41:21 UTC for one
+  comparison and is back on `port-restricted` (checked again at 07:09 UTC and
+  after). Note that `p2p-hostnat set` clears the VM's NAT state.
+* The public relay was used as a client only; `p2p-relay1` was not touched.
+
+Results are in `docs/golem-p2p-integration.md` of `scx1332/yagna-dev`
+(branch `golem-p2p`), section "Two-machine test".
