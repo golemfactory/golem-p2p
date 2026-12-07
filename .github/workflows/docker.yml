@@ -1,0 +1,97 @@
+name: Docker image
+
+# Builds the image of docker/Dockerfile (the golem-p2p command line and the
+# iroh relay server) and publishes it as ghcr.io/golemfactory/golem-p2p:
+#
+# * a push to main that touches the sources: tags `main` and `sha-<commit>`
+# * a tag `v*`: tags `<version>` and `latest`
+# * by hand (workflow_dispatch): tags `sha-<commit>`, and `latest` if asked
+#
+# Pull requests build the image without publishing it.
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+    paths:
+      - "crates/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "docker/**"
+      - ".dockerignore"
+      - ".github/workflows/docker.yml"
+  pull_request:
+    paths:
+      - "docker/**"
+      - ".dockerignore"
+      - ".github/workflows/docker.yml"
+  workflow_dispatch:
+    inputs:
+      latest:
+        description: "Also publish as `latest`"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: docker-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  IMAGE: ghcr.io/golemfactory/golem-p2p
+
+jobs:
+  image:
+    name: Build and publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Build
+        run: |
+          docker build -f docker/Dockerfile \
+            --label "org.opencontainers.image.source=https://github.com/${GITHUB_REPOSITORY}" \
+            --label "org.opencontainers.image.revision=${GITHUB_SHA}" \
+            --label "org.opencontainers.image.licenses=MIT OR Apache-2.0" \
+            --label "org.opencontainers.image.description=golem-p2p command line (directory, registry) and iroh relay server" \
+            -t "$IMAGE:build" .
+
+      - name: Check the image
+        run: |
+          docker run --rm "$IMAGE:build" golem-p2p --version
+          docker run --rm "$IMAGE:build" iroh-relay --version
+          docker run --rm "$IMAGE:build" golem-p2p directory --help | grep -- --neighbours
+          # The relay start script refuses to start without a host name.
+          ! docker run --rm "$IMAGE:build" relay
+
+      - name: Publish
+        if: github.event_name != 'pull_request'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REF_TYPE: ${{ github.ref_type }}
+          REF_NAME: ${{ github.ref_name }}
+          WANT_LATEST: ${{ inputs.latest }}
+        run: |
+          tags="sha-${GITHUB_SHA::12}"
+          if [ "$REF_TYPE" = tag ]; then
+            tags="$tags ${REF_NAME#v} latest"
+          elif [ "$REF_NAME" = main ] && [ "$GITHUB_EVENT_NAME" = push ]; then
+            tags="$tags main"
+          fi
+          if [ "$WANT_LATEST" = true ]; then
+            tags="$tags latest"
+          fi
+          echo "$GITHUB_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+          for tag in $tags; do
+            docker tag "$IMAGE:build" "$IMAGE:$tag"
+            docker push "$IMAGE:$tag"
+            echo "published $IMAGE:$tag" >> "$GITHUB_STEP_SUMMARY"
+          done

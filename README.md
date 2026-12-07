@@ -112,7 +112,10 @@ You need a relay and a directory both machines can reach. Relays must use
 or 1.5 relay with a TLS certificate does. With a publicly trusted certificate
 (for example iroh-relay's `cert_mode = "LetsEncrypt"`), leave out
 `--relay-ca`.
-With a self-signed certificate for the relay's IP address:
+A ready image with the relay server and the directory is in
+[`docker/`](docker/README.md): one `docker compose up` on a machine with a DNS
+name. To build and run them by hand,
+with a self-signed certificate for the relay's IP address:
 
 ```sh
 cargo build --release -p golem-p2p-cli

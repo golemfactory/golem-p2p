@@ -1,0 +1,38 @@
+# A relay and a directory for a golem-p2p network on one machine.
+#
+#   RELAY_HOSTNAME=relay.example.org RELAY_CONTACT=you@example.org \
+#       docker compose -f docker/docker-compose.yml up -d
+#
+# Needs a DNS name that points at this machine and the ports below open:
+# 80 and 443 tcp (relay, certificate from Let's Encrypt), 7842 udp (QUIC
+# address discovery), 8090 tcp (directory, plain HTTP).
+# See docker/README.md.
+
+services:
+  relay:
+    image: ghcr.io/golemfactory/golem-p2p:latest
+    command: ["relay"]
+    restart: unless-stopped
+    environment:
+      RELAY_HOSTNAME: ${RELAY_HOSTNAME:?the DNS name of this machine}
+      RELAY_CONTACT: ${RELAY_CONTACT:?an e-mail address for Let's Encrypt}
+      RELAY_STAGING: ${RELAY_STAGING:-0}
+    ports:
+      - "80:8080"
+      - "443:8443"
+      - "7842:7842/udp"
+    volumes:
+      - relay-data:/data
+
+  directory:
+    image: ghcr.io/golemfactory/golem-p2p:latest
+    # --neighbours: answer neighbour queries, which yagna's market broadcasts
+    # need. It lets anyone list the nodes of the directory; leave it out for
+    # a directory that answers lookups by node ID only.
+    command: ["golem-p2p", "directory", "--listen", "0.0.0.0:8090", "--neighbours"]
+    restart: unless-stopped
+    ports:
+      - "8090:8090"
+
+volumes:
+  relay-data:

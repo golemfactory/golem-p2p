@@ -1,0 +1,8 @@
+# The image is built from the workspace sources only.
+*
+!Cargo.toml
+!Cargo.lock
+!crates
+!docker/relay-entrypoint.sh
+!LICENSE-MIT
+!LICENSE-APACHE
