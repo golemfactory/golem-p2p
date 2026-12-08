@@ -283,7 +283,8 @@ impl RecordStore {
         let mut found: Vec<(NeighbourKey, &VerifiedRecord)> = inner
             .by_endpoint
             .values()
-            .filter(|rec| !rec.is_expired_at(now) && !rec.contains(id))
+            // A record without addresses is a node that has shut down.
+            .filter(|rec| !rec.is_expired_at(now) && !rec.contains(id) && rec.has_addresses())
             .filter_map(|rec| {
                 let current = rec.identities().iter().filter(|i| {
                     inner.resolve(i, now).is_some_and(|r| {
@@ -349,6 +350,8 @@ mod tests {
         key: SecretKey,
         signer: InMemorySigner,
         seq: u64,
+        /// Direct addresses of the records; none: a withdrawn node.
+        addrs: Vec<std::net::SocketAddr>,
     }
 
     impl Node {
@@ -360,6 +363,7 @@ mod tests {
                     .duration_since(UNIX_EPOCH)
                     .unwrap()
                     .as_micros() as u64,
+                addrs: vec![([127, 0, 0, 1], 1).into()],
             }
         }
 
@@ -378,7 +382,7 @@ mod tests {
                 default_id: ids[0],
                 identities: ids.to_vec(),
                 relay_urls: vec![],
-                direct_addrs: vec![],
+                direct_addrs: self.addrs.clone(),
             };
             sign_record(&r, &self.key, &self.signer).await.unwrap()
         }
@@ -654,6 +658,29 @@ mod tests {
         recs.push((vec![c], new.clone()));
         assert_eq!(found, by_distance(a, recs));
         assert!(!found.contains(&old));
+    }
+
+    #[tokio::test]
+    async fn neighbours_leave_out_withdrawn_nodes() {
+        let s = InMemorySigner::new();
+        let base = s.generate();
+        let (a, b) = (s.generate(), s.generate());
+        let mut na = Node::new(&s);
+        let mut nb = Node::new(&s);
+        let store = RecordStore::new(16);
+        store.insert(&na.record(&[a], 600).await);
+        let rb = nb.record(&[b], 600).await;
+        store.insert(&rb);
+        assert_eq!(store.neighbours(&base, 8).len(), 2);
+
+        // `a` shuts down: its newest record has no addresses.
+        na.addrs.clear();
+        let gone = na.record(&[a], 60).await;
+        assert!(!gone.has_addresses());
+        store.insert(&gone);
+        assert_eq!(store.neighbours(&base, 8), vec![rb]);
+        // A lookup still answers, with the record that cannot be dialled.
+        assert_eq!(store.resolve(&a), Some(gone));
     }
 
     #[tokio::test]

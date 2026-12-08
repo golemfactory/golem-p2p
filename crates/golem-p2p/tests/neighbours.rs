@@ -19,7 +19,7 @@ use golem_p2p::{
     record::{NodeRecord, RECORD_VERSION, sign_record, testing},
 };
 
-/// A signed record of a node with identities `ids` and no addresses.
+/// A signed record of a node with identities `ids` and one direct address.
 async fn record(signer: &InMemorySigner, ids: &[NodeId]) -> VerifiedRecord {
     let key = SecretKey::generate();
     let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
@@ -32,7 +32,7 @@ async fn record(signer: &InMemorySigner, ids: &[NodeId]) -> VerifiedRecord {
         default_id: ids[0],
         identities: ids.to_vec(),
         relay_urls: vec![],
-        direct_addrs: vec![],
+        direct_addrs: vec![(Ipv4Addr::LOCALHOST, 1).into()],
     };
     sign_record(&rec, &key, signer).await.unwrap()
 }
@@ -296,6 +296,53 @@ async fn neighbours_from_several_services() {
             none.neighbours(base, 6).await,
             Err(DiscoveryError::Unsupported)
         ));
+    })
+    .await;
+}
+
+/// A node that closes withdraws its record: the directory no longer offers
+/// it as a neighbour, and a lookup returns a record without addresses.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn closed_node_is_no_neighbour() {
+    with_timeout(60, async {
+        let net = TestNet::new(0).await;
+        let signer = InMemorySigner::new();
+        let (a, b, c) = (signer.generate(), signer.generate(), signer.generate());
+        let direct = || NodeOpts::relays(&[], golem_p2p::TransportMode::DirectOnly);
+        let ep_a = net
+            .node(&signer, golem_p2p::Identities::new(a), direct())
+            .await;
+        let ep_b = net
+            .node(&signer, golem_p2p::Identities::new(b), direct())
+            .await;
+        let ep_c = net
+            .node(&signer, golem_p2p::Identities::new(c), direct())
+            .await;
+
+        let ids = |recs: Vec<VerifiedRecord>| -> Vec<NodeId> {
+            let mut ids: Vec<_> = recs.iter().map(|r| r.default_id()).collect();
+            ids.sort();
+            ids
+        };
+        let mut both = vec![b, c];
+        both.sort();
+        assert_eq!(ids(net.discovery.neighbours(a, 8).await.unwrap()), both);
+        assert!(
+            net.discovery
+                .lookup(b)
+                .await
+                .unwrap()
+                .unwrap()
+                .has_addresses()
+        );
+
+        ep_b.close().await;
+        assert_eq!(ids(net.discovery.neighbours(a, 8).await.unwrap()), vec![c]);
+        let left = net.discovery.lookup(b).await.unwrap().unwrap();
+        assert!(!left.has_addresses());
+
+        ep_a.close().await;
+        ep_c.close().await;
     })
     .await;
 }

@@ -357,6 +357,13 @@ impl VerifiedRecord {
         self.expires_at() + MAX_CLOCK_SKEW < now
     }
 
+    /// Returns `true` if the record lists a relay or a direct address. A
+    /// record without any is how a node withdraws itself when it shuts
+    /// down: it cannot be dialled.
+    pub fn has_addresses(&self) -> bool {
+        !self.inner.record.relay_urls.is_empty() || !self.inner.record.direct_addrs.is_empty()
+    }
+
     /// Returns the relay URLs that parse as iroh relay URLs.
     pub fn relay_urls(&self) -> Vec<RelayUrl> {
         self.inner

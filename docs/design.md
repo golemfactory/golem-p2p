@@ -485,6 +485,14 @@ closest current identity; withdrawn identities and old records of a moved
 identity do not count. A query scans every stored record, as ya-relay's
 server does.
 
+A node that shuts down is not a neighbour. `Endpoint::close` publishes a
+last record without addresses (valid for 60 s; it waits up to 3 s for
+that), and a record without addresses is never returned as a neighbour, by a
+store or by a client. A lookup of such a node returns that record, so a dial
+fails at once instead of trying addresses nobody listens on. A node that
+dies without closing stays a neighbour until its record expires; an
+application that broadcasts to neighbours should use a short record TTL.
+
 The directory answers `GET /v1/neighbours/0x<id>?count=<n>` only when its
 operator turns the option on (`directory::Options::neighbours`, CLI
 `directory --neighbours`), because the query lets anyone list the

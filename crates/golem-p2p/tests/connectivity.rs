@@ -301,9 +301,14 @@ async fn concurrent_requests_to_dead_peer_fail_together() {
         let net = TestNet::new(0).await;
         let signer = InMemorySigner::new();
         let (a_id, b_id) = (signer.generate(), signer.generate());
-        let b = net
+        // `b` dies without closing: a clean close withdraws the record, and
+        // requests would fail at once. Its record stays in `net`'s
+        // discovery, while its own goes to a discovery of its own.
+        let b_net = TestNet::new(0).await;
+        let b = b_net
             .node(&signer, Identities::new(b_id), NodeOpts::default())
             .await;
+        net.discovery.publish(&b.local_record()).await.unwrap();
         b.close().await;
         let connect_timeout = Duration::from_secs(1);
         let a = Endpoint::builder(signer.clone(), Identities::new(a_id))

@@ -704,6 +704,14 @@ async fn local_addrs(iroh: &iroh::Endpoint, config: &Config) -> (Vec<String>, Ve
     (relays, sel.published)
 }
 
+/// Lifetime of the record without addresses that [`Endpoint::close`]
+/// publishes: long enough to outlive clock differences on arrival, short so
+/// that the directory forgets the node soon.
+const WITHDRAWN_RECORD_TTL: Duration = Duration::from_secs(60);
+
+/// Longest wait for the withdrawal in [`Endpoint::close`].
+const WITHDRAW_TIMEOUT: Duration = Duration::from_secs(3);
+
 /// Builds our record from the current addresses and signs it.
 async fn build_and_sign(
     iroh: &iroh::Endpoint,
@@ -848,6 +856,47 @@ impl Inner {
         });
         self.publish(&rec).await;
         Ok(rec)
+    }
+
+    /// Publishes a last record without addresses, so that directories stop
+    /// offering this node as a neighbour and lookups fail at once instead of
+    /// dialling addresses nobody listens on. Without it the last record
+    /// stays until it expires. Best effort: the caller bounds the time.
+    async fn withdraw(&self) {
+        let Some(d) = &self.discovery else { return };
+        let (ids, prev_seq) = {
+            let st = self.local.lock().await;
+            (st.identities.clone(), st.seq)
+        };
+        let cert = self.cert.lock().expect("poisoned").clone();
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default();
+        let record = NodeRecord {
+            version: RECORD_VERSION,
+            seq: (prev_seq + 1).max(now.as_micros() as u64),
+            expires_at: (now + WITHDRAWN_RECORD_TTL).as_secs(),
+            instance_id: self.instance_id,
+            endpoint_id: *self.iroh.id().as_bytes(),
+            default_id: ids.default_id(),
+            identities: ids.all(),
+            relay_urls: Vec::new(),
+            direct_addrs: Vec::new(),
+        };
+        let signed = sign_record_with_membership(
+            &record,
+            self.iroh.secret_key(),
+            &*self.signer,
+            cert.as_ref().map(MembershipCert::to_bytes),
+        )
+        .await;
+        match signed {
+            Ok(rec) => match d.publish(&rec).await {
+                Ok(()) => debug!(seq = rec.seq(), "record withdrawn"),
+                Err(e) => debug!("withdrawing record failed: {e}"),
+            },
+            Err(e) => debug!("signing the withdrawal failed: {e}"),
+        }
     }
 
     /// Publishes `rec` to discovery. A failure is retried by `address_loop`.
@@ -2075,9 +2124,16 @@ impl Endpoint {
         self.inner.local.lock().await.identities.clone()
     }
 
-    /// Closes all connections and the endpoint.
+    /// Closes all connections and the endpoint. Before that, withdraws the
+    /// node's record from discovery (waits up to 3 s for it).
     pub async fn close(&self) {
         self.inner.cancel.cancel();
+        if tokio::time::timeout(WITHDRAW_TIMEOUT, self.inner.withdraw())
+            .await
+            .is_err()
+        {
+            debug!("withdrawing record timed out");
+        }
         let conns: Vec<_> = self.inner.conns.lock().expect("poisoned").drain().collect();
         for (_, c) in conns {
             c.inner.conn.close(codes::SHUTDOWN, b"endpoint closed");
