@@ -44,6 +44,10 @@ exceptions = [
     # Mozilla's root certificate list, as data.
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },
+    # Zero-clause BSD (public-domain equivalent): the smoltcp TCP/IP stack and
+    # its `managed` dependency, used only by the smoltcp-experiments tool.
+    { allow = ["0BSD"], crate = "smoltcp" },
+    { allow = ["0BSD"], crate = "managed" },
 ]
 
 [licenses.private]
@@ -61,8 +65,10 @@ deny = [
 
 [sources]
 # crates.io, plus the golemfactory/iroh fork (pinned by revision in the
-# workspace [patch.crates-io]). No other git sources or registries.
+# workspace [patch.crates-io]) and the scx1332/smoltcp fork (pinned by
+# revision in smoltcp-experiments/Cargo.toml). No other git sources or
+# registries.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/golemfactory/iroh"]
+allow-git = ["https://github.com/golemfactory/iroh", "https://github.com/scx1332/smoltcp"]

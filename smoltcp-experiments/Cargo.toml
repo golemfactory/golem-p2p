@@ -1,0 +1,42 @@
+[package]
+name = "smoltcp-experiments"
+description = "Throughput of the smoltcp TCP stack when golem-p2p carries its packets, against plain golem-p2p streams"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "smoltcp-experiments"
+path = "src/main.rs"
+
+[dependencies]
+golem-p2p = { workspace = true, features = ["http-directory"] }
+anyhow.workspace = true
+bytes = "1"
+clap.workspace = true
+hex.workspace = true
+# The QUIC address discovery port of a relay (`--relay URL,quic=PORT`), as
+# in the CLI.
+iroh-relay.workspace = true
+rustls-pki-types = { version = "1", features = ["std"] }
+serde.workspace = true
+serde_json = "1"
+# smoltcp 0.14.0 from the scx1332/smoltcp fork, pinned by revision, so that
+# later experiments can change the stack. IPv4 over `Medium::Ip`, TCP only,
+# with both congestion controllers (the run chooses one; smoltcp's own
+# default with these features would be Cubic).
+smoltcp = { git = "https://github.com/scx1332/smoltcp.git", rev = "cbfe05f835cfc75bf781addc1c0eb2e1a0df1ea3", default-features = false, features = [
+    "std",
+    "medium-ip",
+    "proto-ipv4",
+    "socket-tcp",
+    "socket-tcp-reno",
+    "socket-tcp-cubic",
+] }
+tokio = { workspace = true, features = ["rt-multi-thread", "io-util", "signal"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+url.workspace = true
