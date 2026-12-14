@@ -211,10 +211,9 @@ makes TCP wait, 0.6 MiB/s behind a queue of 1024 packets and 10 MiB/s behind
 8192 packets. The queue sits in front of QUIC's send buffer, so its drops
 say nothing about the path; they come in one burst when TCP's window is
 larger than the queue, and smoltcp recovers from them by timeouts. A small
-TCP window never fills the queue, which would explain why the shipped VPN,
-with its 512 KiB send buffer, does not show this (not checked there).
-Raising the TCP buffers without replacing the dropping queue by waiting
-would bring the collapse.
+TCP window never fills the queue: that is the shipped VPN's upload, with
+its 512 KiB send budget (section 3.3). Raising the TCP buffers without
+replacing the dropping queue by waiting would bring the collapse.
 
 **Several TCP connections on one pair** (90 ms) share fairly, with a
 fairness index of 1.000 for 4 and 16 connections, and together they carry
@@ -262,6 +261,49 @@ avoids it. It also drops queued datagrams of exactly the largest allowed
 size when the path's packet size shrinks. smoltcp 0.14 loses a fast
 retransmit when the device cannot take a packet at that moment.
 
+### 3.3 smoltcp 0.8.1 against 0.14, and the VPN as shipped
+
+Measured on 2026-12-14. The same cases on the stack the VPN ships (the
+package `ya-smoltcp` 0.1.0, which is smoltcp 0.8.1 with one fix), next to
+0.14.0, and a replica of the VPN's real settings. Full tables are in
+`docs/smoltcp-versions.md`.
+
+**In a stream that never drops, the version makes no difference.** Rate,
+fairness, answer times, CPU and memory are the same in every table. QUIC's
+repair did not make 0.8.1 retransmit either: nothing was sent twice in 195
+stream runs, including runs with default windows, where its timeout is as
+short as 114 ms.
+
+**Behind a dropping queue 0.8.1 does better.** It was faster in 16 of 21
+cases, by up to 70 times. Its timeout follows the round trip down to 10 ms
+and it resends at once, where 0.14 waits at least one second and doubles
+the wait. It pays with 1.3 to 14 times as many retransmitted bytes.
+
+**In datagrams 0.8.1 fails where 0.14 works.** With large windows behind a
+link its receiver stalls for good after a burst of losses (28 to 178 MiB
+delivered in a run against 809 to 943), and under loss its sender can stop
+retransmitting altogether. Upstream fixed both, and a third defect in the
+retransmission timer, between 0.9 and 0.14.
+
+**The replica explains both rates of the shipped VPN.** With the VPN's real
+settings (512 KiB send budget, 4 MiB receive buffer, a queue of 1024 frames
+that drops when full, default QUIC windows) at 36 ms:
+
+| Direction | Real VPN | Replica | What sets it |
+|---|---|---|---|
+| Upload | 14.3 MiB/s | 13.8 | the 512 KiB send budget per round trip |
+| Download | 6.5 MiB/s | 6.6 | the sender overflowing the queue of 1024 frames |
+
+The upload is the same on both smoltcp versions to the third digit, and it
+falls to 5.6 MiB/s at 90 ms and 3.3 at 150 ms. The download figure needs a
+sender with congestion control (smoltcp 0.14 with Cubic stood in for the
+VM's Linux kernel), so the close match may be partly chance; the cause is
+inferred for the real VPN, not measured there.
+
+**What the old fork carries.** One fix over upstream 0.8.1, which upstream
+has had since 0.13.1. An upgrade touches 38 lines in yagna and 164 in the
+relay stack library, where the real work is.
+
 ## 4. What we do not know yet
 
 * Whether the QUIC library's limit on large stream windows (section 3.1) can
@@ -270,8 +312,10 @@ retransmit when the device cannot take a packet at that moment.
   paths usable, but its behaviour next to other traffic (other BBR flows,
   Cubic flows, control messages) is not measured, and at 90 ms it lost 3 to
   17 % of its own packets by overfilling the link's queue.
-* How the smoltcp 0.8.1 fork that the VPN ships compares with 0.14.0 on the
-  same cases (step 7 below).
+* How the Linux kernel's TCP behaves over the stream. On the VPN path only
+  the requestor runs smoltcp; the other end is the kernel in the VM, and
+  VM-to-VM traffic is kernel to kernel. Every run so far had smoltcp on
+  both ends.
 * Why the exchange between two providers next to a requestor's uploads was
   uneven, and whether it evens out over a longer time.
 * TCP with jitter, reordering and 10 Gbit/s links; requests next to a bulk
@@ -296,7 +340,7 @@ that is off by default (`docs/simulated-network.md`).
 
 The steps, each ending in a table of results. Steps 1 to 4 are done for
 plain streams (section 3.1), steps 5 and 6 for smoltcp 0.14.0 (section
-3.2); step 7 is open:
+3.2), and step 7 for the old smoltcp (section 3.3):
 
 1. golem-p2p streams alone on simulated paths of 36, 90 and 150 ms at
    1 Gbit/s, 10 Gbit/s and unlimited rate, with default and with large QUIC
@@ -316,12 +360,13 @@ plain streams (section 3.1), steps 5 and 6 for smoltcp 0.14.0 (section
    under loss.
 7. Steps 5 and 6 again with the smoltcp 0.8.1 fork that the VPN ships, for
    the comparison of the two versions.
+8. Open: the Linux kernel's TCP on one end and on both ends of the stream,
+   which is what the VPN path carries.
 
 ## 6. Proposal
 
 These are directions that follow from the measurements. Each says what it
-rests on. The comparison with the old smoltcp (step 7) and the open points
-of section 4 can still change them.
+rests on. The open points of section 4 can still change them.
 
 1. **Size windows by role.** The exe unit gets large windows by default
    (QUIC stream, connection and send windows, and the TCP buffers of its
@@ -375,14 +420,17 @@ of section 4 can still change them.
    loss (section 3.2). Datagrams would need a TCP stack with much better
    loss recovery than smoltcp has, and would still be behind at 1 % loss.
 
-6. **Weigh the move of the VPN to current smoltcp.** The shipped VPN uses a
-   fork of smoltcp 0.8.1. The experiments here use smoltcp 0.14.0 first, to
-   understand the current version. When they are finished, the same cases
-   are repeated on 0.8.1 (step 7), and the two are compared: throughput,
-   behaviour under loss, CPU and memory. Together with a list of the changes
-   carried in the old fork, and whether 0.14 still needs each of them, that
-   gives the pros and cons of upgrading and of removing the legacy code
-   around the old fork.
+6. **Stop dropping first, then move the VPN to current smoltcp.** The
+   comparison is done (section 3.3). The smoltcp version does not limit
+   the VPN today, so an upgrade alone would not make it faster. The two
+   versions differ only where packets are lost in front of TCP, and there
+   0.14's one-second minimum timeout makes a dropping queue worse than it
+   is with 0.8.1. So the order is: replace the dropping queue by waiting
+   (item 4), which is independent of the version; then move to 0.14 when
+   the relay stack library is reworked. 0.14 is the maintained version,
+   has every fix the old fork carries, and is free of three defects that
+   0.8.1 shows as soon as packets are lost in front of it. The cost is in
+   the relay stack library, not in yagna.
 
 7. **Report the stream window limit to the QUIC library's authors**, and
    the coarse window updates that cost about 10 % on long paths. Both are
