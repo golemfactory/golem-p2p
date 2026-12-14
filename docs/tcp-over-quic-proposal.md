@@ -1,7 +1,7 @@
 # TCP over QUIC: goal and proposal
 
 Status: proposal, 2026-12-14. Nothing here changes yagna or the exe unit. It
-says what we want to achieve with TCP carried over golem-p2p, what the first
+says what we want to achieve with TCP carried over golem-p2p, what the
 measurements showed, what we still have to learn, and how the network
 simulator is used to learn it.
 
@@ -75,7 +75,9 @@ What these numbers say:
    control has nothing to react to: Reno, Cubic and none gave the same
    result. Several TCP connections over one stream share that stream's rate.
 
-## 3. Results on the simulator: golem-p2p streams without TCP
+## 3. Results on the simulator
+
+### 3.1 golem-p2p streams without TCP
 
 Measured on 2026-12-14 with golem-p2p nodes on the simulator in one process
 (section 5). The full tables, commands and limits are in
@@ -144,29 +146,139 @@ window the median is 91 to 92 ms. A second connection gives 90.4 ms. The
 QUIC library has no per-stream window, and a setting per connection can only
 be chosen by the dialing side.
 
+### 3.2 TCP (smoltcp 0.14.0) on top
+
+Measured on 2026-12-14 in 693 runs. The full tables, commands and limits are
+in `docs/tcp-over-quic-results.md`. Every node has a golem-p2p endpoint and a
+smoltcp interface. IP packets travel over the connection of each pair in one
+of three ways:
+
+* *stream*: in a QUIC stream that makes TCP wait when it is full;
+* *dropping queue*: in a QUIC stream behind a queue that drops packets when
+  it is full, which is what the shipped VPN does;
+* *datagrams*: as unreliable QUIC datagrams, so that only TCP repairs loss.
+
+Large windows below are measured with the patched QUIC library (section
+3.1).
+
+**Without loss, TCP in a stream is as fast as the stream alone.** It reaches
+96.5 to 97.5 % of the plain stream in every case, and the difference is the
+TCP and IP headers. One TCP connection behind a 1 Gbit/s link, 32 MiB QUIC
+windows and TCP buffers:
+
+| Round trip | Plain stream | TCP in a stream | TCP in datagrams, steady | TCP in datagrams, average over 12 s |
+|---|---|---|---|---|
+| 36 ms | 114 | 111 | 109 | 77 |
+| 90 ms | 114 | 111 | 108 | 67 |
+| 150 ms | 114 | 88 | 108 | 66 |
+
+At 150 ms QUIC's Cubic overshoots at the start and had not recovered after
+12 s; one of the three plain-stream runs did the same (89 MiB/s). With
+default windows TCP in a stream gives 28.3, 11.4 and 6.8 MiB/s at 36, 90 and
+150 ms, which is the QUIC stream window again. Datagrams start slowly: the
+packets QUIC loses while it finds the link's rate are TCP segments, and
+smoltcp repairs such a burst only by timeouts of a second or more.
+
+**With loss, only the stream with BBR is usable.** 1 Gbit/s link, 16 MiB
+windows, BBR in QUIC, no congestion control in smoltcp:
+
+| Round trip | Loss | Stream | Dropping queue (1024 packets) | Datagrams |
+|---|---|---|---|---|
+| 36 ms | 0.1 % | 98.7 | 0.24 | 0.35 |
+| 36 ms | 1 % | 89.9 | 0.40 | 0.04 |
+| 90 ms | 0.1 % | 64.2 | 0.34 | 3.17 |
+| 90 ms | 1 % | 56.5 | 0.38 | 0.10 |
+
+* QUIC's repair of lost packets did not cause a single TCP retransmission
+  or timeout in any of the 25 stream cases. TCP sees a delay of about one
+  round trip and carries on.
+* With Cubic in QUIC every carrier is slow under loss (the stream: 7.3, 1.6
+  and 0.4 MiB/s at 36 ms with 0.01, 0.1 and 1 % loss). The QUIC congestion
+  control decides; nothing on the TCP side wins it back.
+* Congestion control in smoltcp on top of a stream only costs. The stream
+  hides every loss, so Reno never has a reason to slow down, but it opens
+  slowly: 3.2 MiB/s against 56.5 at 90 ms with 1 % loss.
+* TCP in datagrams fails because of smoltcp's loss recovery, not because of
+  datagrams as such: it keeps four out-of-order ranges, resends one segment
+  per fast retransmit and otherwise waits a second and resends the whole
+  window. An experimental patch with SACK-based recovery brought datagrams
+  to the stream's rate at 0.1 % loss (100 MiB/s at 36 ms, 63 at 90 ms) but
+  only to 3.2 and 1.2 MiB/s at 1 %, where the stream gives 90 and 57.
+
+**A dropping queue works only while it never drops.** At 90 ms without any
+loss on the link, with 16 MiB TCP buffers: 111 MiB/s through the stream that
+makes TCP wait, 0.6 MiB/s behind a queue of 1024 packets and 10 MiB/s behind
+8192 packets. The queue sits in front of QUIC's send buffer, so its drops
+say nothing about the path; they come in one burst when TCP's window is
+larger than the queue, and smoltcp recovers from them by timeouts. A small
+TCP window never fills the queue, which would explain why the shipped VPN,
+with its 512 KiB send buffer, does not show this (not checked there).
+Raising the TCP buffers without replacing the dropping queue by waiting
+would bring the collapse.
+
+**Several TCP connections on one pair** (90 ms) share fairly, with a
+fairness index of 1.000 for 4 and 16 connections, and together they carry
+what one connection carries: the link.
+
+**Requests next to a bulk transfer** (90 ms, 1 Gbit/s, a second TCP
+connection on the same pair that sends a small request five times a second;
+QUIC send window twice the stream window). Answer times, median and 99th
+percentile, against 91 ms on an idle path:
+
+| Windows | Both TCP connections in one stream | A stream per TCP connection |
+|---|---|---|
+| default | 102 / 115 ms | 90 / 91 ms |
+| 16 MiB | 133 / 178 ms | 102 / 111 ms |
+
+In one stream the request waits behind the bulk data already handed to
+QUIC. With a stream of its own it waits only for the link's queue. The bulk
+rate is the same in both cases.
+
+**Several nodes** (a star, 1 Gbit/s access links, 90 ms between any two
+nodes, 16 MiB windows). One requestor to four providers and four requestors
+to one provider, in both directions: 111 MiB/s in total, 27 to 29 per flow,
+fairness 0.999 or better. With default windows each flow stays at 11.3
+MiB/s. One case was uneven: two providers exchanging data while a requestor
+uploads to both gave 71 to 74 MiB/s to the provider flows and 29 to 39 to
+the requestor's, and it did not even out within 12 s.
+
+**What TCP costs on top of the stream.**
+
+* CPU: up to 28 % more per byte than the plain stream at high rates. Larger
+  IP packets reduce it: with 65535-byte packets the CPU per byte falls by 11
+  to 28 % and comes within 2 to 5 % of the plain stream.
+* Memory: smoltcp allocates the send and receive buffer of every socket in
+  full when the socket is created. Four connections with 16 MiB buffers
+  took about 300 MiB, against 60 MiB with the defaults. Unlike a QUIC
+  window, a TCP buffer is paid whether it is used or not.
+* Delay: a TCP window above what the path holds does not add speed. The
+  excess waits in QUIC's send buffer, and TCP measures a round trip of
+  269 ms on a 90 ms path with 32 MiB windows.
+
+**Found in the libraries on the way.** The QUIC library gets slower the more
+data is in flight when the application writes many small pieces (169
+instead of 734 MiB/s at 36 ms); writing each batch of packets as one piece
+avoids it. It also drops queued datagrams of exactly the largest allowed
+size when the path's packet size shrinks. smoltcp 0.14 loses a fast
+retransmit when the device cannot take a packet at that moment.
+
 ## 4. What we do not know yet
 
-* What loss does. With TCP inside a reliable stream, QUIC repairs the loss
-  and TCP only sees a delay. Whether that delay triggers TCP's own
-  retransmission timer and what that costs is not measured. smoltcp 0.14 has
-  a fixed minimum retransmission timeout of one second.
-* Whether carrying TCP in unreliable QUIC datagrams, so that only TCP repairs
-  loss, is better than carrying it in a stream, and under which conditions.
-* How several TCP flows share one link, each through its own golem-p2p
-  connection. For plain streams the sharing is even (section 3).
-* Whether the QUIC library's limit on large stream windows (section 3) can
+* Whether the QUIC library's limit on large stream windows (section 3.1) can
   be fixed upstream, and what we do until then.
-* Whether BBR is safe as the congestion control: it is far better than
-  Cubic on lossy paths, but its behaviour next to other traffic and with
-  control messages is not measured.
-* Which behaviours of smoltcp 0.14 need attention for this use: the fixed
-  one-second minimum retransmission timeout is known; window scaling, the
-  congestion controllers and the delayed acknowledgement are to be checked
-  under loss and long round trips.
-* What the queue between the TCP stack and the stream should do when the
-  stream is busy. The shipped VPN drops frames when its queue is full. The
-  experiment tool refuses to take more from TCP instead. The two differ in
-  speed and in stalls, and the second was only measured without loss.
+* Whether BBR is safe as the congestion control. It is what makes lossy
+  paths usable, but its behaviour next to other traffic (other BBR flows,
+  Cubic flows, control messages) is not measured, and at 90 ms it lost 3 to
+  17 % of its own packets by overfilling the link's queue.
+* How the smoltcp 0.8.1 fork that the VPN ships compares with 0.14.0 on the
+  same cases (step 7 below).
+* Why the exchange between two providers next to a requestor's uploads was
+  uneven, and whether it evens out over a longer time.
+* TCP with jitter, reordering and 10 Gbit/s links; requests next to a bulk
+  transfer under loss; windows set differently on the two ends with TCP on
+  top; many idle TCP connections on one node.
+* Runs were 12 s long, three per case. With BBR under loss, runs of the
+  same case differ by up to 30 %, so smaller differences are not findings.
 
 ## 5. Method
 
@@ -183,7 +295,8 @@ simulator's sockets instead of UDP sockets, through a switch in the library
 that is off by default (`docs/simulated-network.md`).
 
 The steps, each ending in a table of results. Steps 1 to 4 are done for
-plain streams (section 3); the rest are open:
+plain streams (section 3.1), steps 5 and 6 for smoltcp 0.14.0 (section
+3.2); step 7 is open:
 
 1. golem-p2p streams alone on simulated paths of 36, 90 and 150 ms at
    1 Gbit/s, 10 Gbit/s and unlimited rate, with default and with large QUIC
@@ -206,8 +319,9 @@ plain streams (section 3); the rest are open:
 
 ## 6. Proposal
 
-These are directions that follow from the measurements so far. They become
-decisions only after the steps above give numbers.
+These are directions that follow from the measurements. Each says what it
+rests on. The comparison with the old smoltcp (step 7) and the open points
+of section 4 can still change them.
 
 1. **Size windows by role.** The exe unit gets large windows by default
    (QUIC stream, connection and send windows, and the TCP buffers of its
@@ -225,27 +339,41 @@ decisions only after the steps above give numbers.
    window, so a requestor that wants fast downloads has to raise its own
    setting.
 
-   This needs the QUIC library fixed first (section 3). Without the fix the
-   stream window has to stay at about 2 MiB.
+   This needs the QUIC library fixed first (section 3.1). Without the fix
+   the stream window has to stay at about 2 MiB.
+
+   QUIC windows are ceilings and cost nothing while unused. The buffers of
+   the user-space TCP stack are different: smoltcp allocates them in full
+   per TCP connection. A preset therefore has to state its memory per TCP
+   connection, and should be no larger than the path needs (11 MB fills
+   1 Gbit/s at 90 ms); more only adds delay (section 3.2).
 
 2. **Keep the windows consistent.** The TCP send buffer, the TCP receive
    buffer, the QUIC stream window and the QUIC send window each cap the
    same transfer. Raising one without the others buys nothing. Whatever
-   sets them should set them together.
+   sets them should set them together. Measured with TCP on top: a TCP
+   buffer of half the stream window gives 58 % of the rate, and one of
+   twice the stream window adds nothing.
 
 3. **Carry control and data on one connection, with a send window twice the
    stream window.** That keeps control messages prompt next to a bulk
    transfer (91 ms against 90 ms on an idle path), without the second
    handshake and second congestion control that a separate connection
-   costs. Measured for plain streams; to be repeated with TCP as the bulk
-   traffic.
+   costs. Measured for plain streams, and with TCP as the bulk traffic
+   (section 3.2), where it also needs item 8.
 
 4. **Do not drop between the TCP stack and a reliable carrier.** Where the
    carrier is a stream, the layer above should wait instead of dropping,
    because every drop there is repaired by TCP's retransmission timer.
+   Measured with and without loss on the link (section 3.2): a dropping
+   queue never helped, and with TCP buffers larger than the queue it
+   reduced 111 MiB/s to less than 1. Larger TCP buffers and a dropping
+   queue cannot be combined.
 
-5. **Decide the carrier by measurement.** Stream or datagrams, per the
-   results of steps 5 and 6.
+5. **Carry TCP in streams, not in datagrams.** With smoltcp the stream is
+   as fast as plain QUIC on clean paths and the only usable carrier under
+   loss (section 3.2). Datagrams would need a TCP stack with much better
+   loss recovery than smoltcp has, and would still be behind at 1 % loss.
 
 6. **Weigh the move of the VPN to current smoltcp.** The shipped VPN uses a
    fork of smoltcp 0.8.1. The experiments here use smoltcp 0.14.0 first, to
@@ -258,9 +386,28 @@ decisions only after the steps above give numbers.
 
 7. **Report the stream window limit to the QUIC library's authors**, and
    the coarse window updates that cost about 10 % on long paths. Both are
-   small changes there, and the first decides item 1.
+   small changes there, and the first decides item 1. Two smaller findings
+   belong in the same report (the slow send buffer with many small writes,
+   and the dropped full-size datagrams), and one goes to smoltcp (the lost
+   fast retransmit).
+
+8. **Give each TCP connection its own QUIC stream** inside the one
+   connection of the pair. This is not for speed: the rate and the sharing
+   are the same as with one stream. It keeps a small exchange from waiting
+   behind a bulk transfer (102 ms against 133 ms at the median, 111 against
+   178 ms at the 99th percentile), and it halves the longest stall of a
+   connection when many share a lossy path. The carrier then has to sort
+   packets by TCP connection, and the allowed number of streams per
+   connection has to cover the TCP connections of a pair.
+
+9. **Run the TCP stack without its own congestion control when it rides on
+   a stream.** QUIC's congestion control is the only one that sees the
+   path. Which one QUIC should use is open: BBR is the only one that keeps
+   a lossy path usable (10 to 300 times Cubic's rate), and it is not yet
+   measured next to other traffic.
 
 Not proposed: more connections or more streams per pair of nodes to gain
-speed, a change of the congestion control before BBR is measured next to
+speed (item 8 is about waiting times and leaves the rate unchanged), a
+change of the congestion control before BBR is measured next to
 other traffic, and any change to yagna or the exe unit before the
 measurements are in.
