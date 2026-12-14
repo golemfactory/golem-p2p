@@ -615,7 +615,8 @@ fn rto_081(srtt: u32, rttvar: u32) -> u32 {
 impl RtoEmulation {
     fn new(rules: TcpStack) -> Self {
         match rules {
-            TcpStack::V014 => Self::default(),
+            // Not used for the kernel (see `Sniffer`).
+            TcpStack::V014 | TcpStack::Kernel => Self::default(),
             TcpStack::V081 => Self {
                 have: true,
                 srtt: 300,
@@ -755,6 +756,12 @@ struct Flow {
 ///   everything from there on again). 0.14's fast retransmit resends that
 ///   one segment; 0.8.1's rewinds like a timeout (go-back-N);
 /// * the RTO is emulated with the version's estimator (`RtoEmulation`).
+///
+/// Linux's TCP (`TcpStack::Kernel`) recovers with SACK, RACK and tail loss
+/// probes, which these rules do not describe: for a kernel node the sniffer
+/// counts retransmissions, duplicate ACKs and the rest, but classifies no
+/// retransmission as fast or as a timeout and emulates no RTO (the
+/// kernel's own counters, TCP_INFO, say that instead).
 #[derive(Default)]
 pub struct Sniffer {
     /// By (remote IPv4 address, local port, remote port).
@@ -863,6 +870,7 @@ impl Sniffer {
         let Some(s) = parse_tcp(packet) else { return };
         let now = self.now();
         let v081 = self.rules == TcpStack::V081;
+        let kernel = self.rules == TcpStack::Kernel;
         let f = self.flow_mut((s.dst_ip, s.src, s.dst));
         f.stats.segments_out += 1;
         if s.syn {
@@ -905,7 +913,7 @@ impl Sniffer {
             // Classify as smoltcp decides: the fast retransmit resends the
             // first unacknowledged segment once, right after the third
             // duplicate ACK; a timeout resends from there on.
-            if Some(s.seq) == f.snd_una {
+            if Some(s.seq) == f.snd_una && !kernel {
                 let armed = f.fast_armed.take();
                 if armed.is_some_and(|t| now.saturating_duration_since(t) <= FAST_RETRANSMIT_WITHIN)
                 {
@@ -1030,9 +1038,12 @@ impl Sniffer {
         }
     }
 
-    fn finish(f: &Flow) -> FlowStats {
+    fn finish(&self, f: &Flow) -> FlowStats {
         let mut st = f.stats.clone();
         st.rtt_ms = f.rtt.summary();
+        if self.rules == TcpStack::Kernel {
+            return st;
+        }
         if f.rto.have {
             st.rto_ms = Some(f64::from(f.rto.rto));
             st.srtt_ms = Some(f64::from(f.rto.srtt));
@@ -1049,7 +1060,7 @@ impl Sniffer {
         self.flows
             .iter()
             .find(|((_, l, r), _)| *l == local_port && *r == remote_port)
-            .map(|(_, f)| Self::finish(f))
+            .map(|(_, f)| self.finish(f))
     }
 
     /// The counters of the connection with `remote` between these ports.
@@ -1061,7 +1072,7 @@ impl Sniffer {
     ) -> Option<FlowStats> {
         self.flows
             .get(&(u32::from_be_bytes(remote), local_port, remote_port))
-            .map(Self::finish)
+            .map(|f| self.finish(f))
     }
 }
 

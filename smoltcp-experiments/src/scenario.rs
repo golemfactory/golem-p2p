@@ -149,7 +149,11 @@ pub struct Tcp {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll_tick: Option<String>,
     pub checksums: bool,
-    /// The smoltcp version of the nodes' stacks (a node may override it).
+    /// The TCP stack of the nodes (a node may override it). Kernel nodes
+    /// use `mtu` (their TUN device must have it), `cc` (`none`: the
+    /// namespace's default) and `nagle`; the buffer, ACK delay, poll tick
+    /// and checksum settings are smoltcp's only (the kernel's buffers are
+    /// the namespace's `net.ipv4.tcp_rmem` and `tcp_wmem`).
     pub stack: TcpStack,
 }
 
@@ -170,14 +174,17 @@ impl Default for Tcp {
     }
 }
 
-/// Which smoltcp runs a node's TCP: 0.14.0 (the fork pinned in
-/// `Cargo.toml`) or 0.8.1 (`ya-smoltcp` 0.1.0, the fork yagna's VPN links).
-/// Written `"0.14"` and `"0.8.1"`.
+/// Which stack runs a node's TCP: smoltcp 0.14.0 (the fork pinned in
+/// `Cargo.toml`), smoltcp 0.8.1 (`ya-smoltcp` 0.1.0, the fork yagna's VPN
+/// links), or Linux's own TCP in a network namespace behind a TUN device
+/// (builds with the `kernel` feature, after `kernel-netns.sh up`). Written
+/// `"0.14"`, `"0.8.1"` and `"kernel"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TcpStack {
     #[default]
     V014,
     V081,
+    Kernel,
 }
 
 impl TcpStack {
@@ -185,6 +192,7 @@ impl TcpStack {
         match self {
             TcpStack::V014 => "0.14",
             TcpStack::V081 => "0.8.1",
+            TcpStack::Kernel => "kernel",
         }
     }
 }
@@ -217,8 +225,9 @@ impl<'de> Deserialize<'de> for TcpStack {
         match s.trim() {
             "0.14" | "0.14.0" => Ok(TcpStack::V014),
             "0.8.1" | "0.8" => Ok(TcpStack::V081),
+            "kernel" => Ok(TcpStack::Kernel),
             other => Err(de::Error::custom(format!(
-                "tcp stack: \"0.14\" or \"0.8.1\", not {other:?}"
+                "tcp stack: \"0.14\", \"0.8.1\" or \"kernel\", not {other:?}"
             ))),
         }
     }
@@ -257,9 +266,15 @@ impl Tcp {
         // Settings only one version has fail here instead of being
         // ignored. smoltcp 0.8.1 has no congestion control.
         ensure!(
-            self.stack == TcpStack::V014 || self.cc == crate::spec::Cc::None,
+            self.stack != TcpStack::V081 || self.cc == crate::spec::Cc::None,
             "tcp.cc = {:?} needs smoltcp 0.14: smoltcp 0.8.1 has no congestion control (only \"none\")",
             self.cc
+        );
+        ensure!(
+            self.stack != TcpStack::Kernel || crate::kernel::AVAILABLE,
+            "tcp.stack = \"kernel\" needs a Linux build with the `kernel` feature \
+             (cargo build --release -p smoltcp-experiments --features kernel) \
+             and the namespaces of smoltcp-experiments/kernel-netns.sh"
         );
         for (name, v) in [("receive", self.rx()), ("transmit", self.tx())] {
             ensure!(
@@ -285,6 +300,23 @@ pub enum CarrierKind {
     StreamDrop,
     /// Each packet in one QUIC datagram; only TCP repairs loss.
     Datagram,
+    /// Datagrams without waiting: a packet that finds `carrier.queue`
+    /// packets handed to QUIC and not yet sent is dropped, and the stack is
+    /// never refused.
+    DatagramDrop,
+}
+
+impl CarrierKind {
+    /// Whether each packet goes in one QUIC datagram.
+    pub fn is_datagram(self) -> bool {
+        matches!(self, Self::Datagram | Self::DatagramDrop)
+    }
+
+    /// Whether the stack waits while the carrier is full (rather than the
+    /// carrier dropping).
+    pub fn backpressure(self) -> bool {
+        matches!(self, Self::Stream | Self::Datagram)
+    }
 }
 
 /// How TCP connections between a pair of nodes are spread over streams.
@@ -329,7 +361,9 @@ pub struct CarrierConfig {
     pub kind: CarrierKind,
     /// Limit of the queue between a stack and its carrier, per pair and
     /// direction: packets (`"1024p"`) or bytes (`"256KiB"`). Default 256 KiB
-    /// for `stream` and `datagram`, 1024 packets for `stream-drop`.
+    /// for `stream` and `datagram`, 1024 packets for `stream-drop`; for
+    /// `datagram-drop` the packets handed to QUIC and not yet sent (a byte
+    /// limit counts packets of the MTU), default 64.
     #[serde(default)]
     pub queue: Option<String>,
     /// Streams per pair (stream carriers only).
@@ -360,6 +394,7 @@ impl CarrierConfig {
         let s = match (&self.queue, self.kind) {
             (Some(q), _) => q.clone(),
             (None, CarrierKind::StreamDrop) => "1024p".into(),
+            (None, CarrierKind::DatagramDrop) => "64p".into(),
             (None, _) => "256KiB".into(),
         };
         match units::parse_queue_limit(&s).map_err(anyhow::Error::msg)? {
@@ -497,7 +532,7 @@ pub struct Node {
         skip_serializing_if = "Option::is_none"
     )]
     pub tcp_buffer: Option<u64>,
-    /// The smoltcp version of this node, over `tcp.stack`.
+    /// The TCP stack of this node, over `tcp.stack`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_stack: Option<TcpStack>,
     /// smoltcp's congestion control on this node, over `tcp.cc`.
@@ -808,7 +843,7 @@ impl Scenario {
         self.tcp.check()?;
         self.carrier.limit()?;
         self.quic.tuning()?;
-        if self.carrier.kind == CarrierKind::Datagram {
+        if self.carrier.kind.is_datagram() {
             ensure!(
                 self.carrier.lanes == Lanes::Fixed(1),
                 "carrier.lanes applies to stream carriers only"
@@ -990,6 +1025,9 @@ mod tests {
     fn drop_carrier_defaults_to_packets() {
         let sc = parse(PAIR, &["carrier.kind=\"stream-drop\"".into()]).unwrap();
         assert_eq!(sc.carrier.limit().unwrap(), Limit::Packets(1024));
+        let sc = parse(PAIR, &["carrier.kind=\"datagram-drop\"".into()]).unwrap();
+        assert_eq!(sc.carrier.limit().unwrap(), Limit::Packets(64));
+        assert!(sc.carrier.kind.is_datagram() && !sc.carrier.kind.backpressure());
         let sc = parse(
             PAIR,
             &["carrier.queue=64p".into(), "carrier.lanes=4".into()],
@@ -1058,6 +1096,14 @@ mod tests {
         assert_eq!(sc.tcp_of(0).cc, crate::spec::Cc::None);
         assert_eq!(sc.tcp_of(1).cc, crate::spec::Cc::Reno);
         assert_eq!(sc.tcp_of(1).stack, TcpStack::V014);
+        // The kernel's stack needs the `kernel` feature.
+        let r = parse(&nodes, &["node.1.tcp-stack=kernel".into()]);
+        if crate::kernel::AVAILABLE {
+            assert_eq!(r.unwrap().tcp_of(1).stack, TcpStack::Kernel);
+        } else {
+            let e = r.unwrap_err();
+            assert!(format!("{e:#}").contains("`kernel` feature"), "{e:#}");
+        }
     }
 
     #[test]

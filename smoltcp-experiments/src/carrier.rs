@@ -21,6 +21,13 @@
 //!   `send_datagram_wait` (back-pressure from QUIC's datagram send buffer);
 //!   packets larger than the connection's datagram limit are dropped and
 //!   counted.
+//! * `datagram-drop`: the same datagrams without waiting: a packet that
+//!   finds the queue limit's number of packets handed to QUIC and not yet
+//!   sent is dropped, and the stack is never refused.
+//!
+//! The datagram carriers sample their counters every millisecond, for the
+//! time packets wait in the carrier and in QUIC's datagram send buffer
+//! ([`DatagramWait`]).
 //!
 //! Readers stop reading while `in` is full (a stream's flow control then
 //! pushes back; datagrams wait in QUIC's receive buffer, which drops the
@@ -71,6 +78,8 @@ pub struct PacketQueue {
     limit: Limit,
     dropped: AtomicU64,
     dropped_bytes: AtomicU64,
+    /// Packets queued in all (not dropped).
+    pushed: AtomicU64,
     /// Woken on every push (and close).
     consumer: Arc<Notify>,
     /// Woken on a release while the producer waits for room.
@@ -90,6 +99,7 @@ impl PacketQueue {
             limit,
             dropped: AtomicU64::new(0),
             dropped_bytes: AtomicU64::new(0),
+            pushed: AtomicU64::new(0),
             consumer,
             producer,
             producer_waiting: AtomicBool::new(false),
@@ -133,6 +143,7 @@ impl PacketQueue {
             let by = self.bytes.fetch_add(b, Ordering::AcqRel) + b;
             self.max_packets.fetch_max(pk, Ordering::Relaxed);
             self.max_bytes.fetch_max(by, Ordering::Relaxed);
+            self.pushed.fetch_add(n as u64, Ordering::Relaxed);
         }
         if dropped > 0 {
             self.dropped.fetch_add(dropped as u64, Ordering::Relaxed);
@@ -152,6 +163,11 @@ impl PacketQueue {
         let n = q.len();
         into.extend(q.drain(..));
         (n, b)
+    }
+
+    /// Packets queued in all (not dropped).
+    pub fn pushed(&self) -> u64 {
+        self.pushed.load(Ordering::Relaxed)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -228,6 +244,12 @@ pub struct CarrierCounters {
     /// Datagram carrier: packets larger than the connection's datagram
     /// limit (dropped).
     pub too_large: AtomicU64,
+    /// `datagram-drop`: packets dropped because QUIC held the limit's
+    /// number of packets unsent.
+    pub send_dropped: AtomicU64,
+    /// Datagram carrier: datagrams read from QUIC but discarded (empty, or
+    /// larger than the MTU).
+    pub rx_discarded: AtomicU64,
     /// Packets dropped because the connection or stream failed.
     pub lost_on_error: AtomicU64,
     /// Streams this side opened and accepted, and how often its writer
@@ -245,13 +267,144 @@ pub struct CarrierStats {
     pub packets_in: u64,
     pub bytes_in: u64,
     pub too_large: u64,
+    pub send_dropped: u64,
+    pub rx_discarded: u64,
     pub lost_on_error: u64,
     pub streams_opened: u64,
     pub streams_accepted: u64,
     pub switches: u64,
     pub out_queue: QueueStats,
     pub in_queue: QueueStats,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub datagram_wait: Option<DatagramWait>,
     pub error: Option<String>,
+}
+
+/// Datagram carriers: how long the packets to the peer waited, from the
+/// counters sampled every millisecond. A packet leaves a queue in the order
+/// it came, so the packet that came by one sample left at the first sample
+/// whose departures reach its number; each packet that came between two
+/// samples counts with the wait of the last of them (to the millisecond).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct DatagramWait {
+    pub samples: usize,
+    /// From the stack until handed to QUIC: in the carrier's queue and in
+    /// the writer while it waits for room in QUIC's send buffer.
+    pub carrier: WaitSummary,
+    /// From handed to QUIC until QUIC sent it in a DATAGRAM frame.
+    pub quic: WaitSummary,
+    /// Most packets handed to QUIC and not yet sent at a sample, their
+    /// mean over the samples, and the least room QUIC reported in its
+    /// datagram send buffer.
+    pub quic_max_packets: u64,
+    pub quic_mean_packets: f64,
+    pub quic_space_min: usize,
+}
+
+/// Waits of the packets through one queue, ms (weighted by packets).
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct WaitSummary {
+    /// Packets with a measured wait, and packets still waiting at the last
+    /// sample.
+    pub packets: u64,
+    pub left: u64,
+    pub mean_ms: f64,
+    pub p50_ms: f64,
+    pub p90_ms: f64,
+    pub p99_ms: f64,
+    pub max_ms: f64,
+}
+
+/// One sample of a datagram link's counters.
+#[derive(Debug, Clone, Copy)]
+struct WaitSample {
+    /// Seconds since the first sample.
+    t: f64,
+    /// Packets QUIC sent in DATAGRAM frames, handed to QUIC, taken off the
+    /// carrier's queue (handed or dropped), and queued by the stack.
+    sent: u64,
+    handed: u64,
+    taken: u64,
+    queued: u64,
+    /// Room QUIC reported in its datagram send buffer.
+    space: usize,
+}
+
+/// Sampling period of the datagram carriers' counters.
+const WAIT_SAMPLE: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// Samples kept per link (200 s).
+const WAIT_SAMPLES_MAX: usize = 200_000;
+
+/// The waits through a FIFO queue whose cumulative arrivals and departures
+/// were sampled (`(t, arrivals, departures)`, both non-decreasing).
+fn fifo_waits(s: &[(f64, u64, u64)]) -> WaitSummary {
+    let mut waits: Vec<(f64, u64)> = Vec::new();
+    let mut left = 0;
+    let mut prev = 0;
+    let mut j = 0;
+    for (i, &(t, a, _)) in s.iter().enumerate() {
+        let n = a.saturating_sub(prev);
+        if n == 0 {
+            continue;
+        }
+        prev = a;
+        j = j.max(i);
+        while j < s.len() && s[j].2 < a {
+            j += 1;
+        }
+        match s.get(j) {
+            Some(&(td, _, _)) => waits.push(((td - t) * 1e3, n)),
+            None => left += n,
+        }
+    }
+    let packets: u64 = waits.iter().map(|w| w.1).sum();
+    let mut out = WaitSummary {
+        packets,
+        left,
+        ..Default::default()
+    };
+    if packets == 0 {
+        return out;
+    }
+    let r = |x: f64| (x * 1e3).round() / 1e3;
+    out.mean_ms = r(waits.iter().map(|&(w, n)| w * n as f64).sum::<f64>() / packets as f64);
+    waits.sort_by(|a, b| a.0.total_cmp(&b.0));
+    let q = |f: f64| {
+        let k = (f * packets as f64).ceil().max(1.0) as u64;
+        let mut acc = 0;
+        for &(w, n) in &waits {
+            acc += n;
+            if acc >= k {
+                return r(w);
+            }
+        }
+        r(waits[waits.len() - 1].0)
+    };
+    out.p50_ms = q(0.5);
+    out.p90_ms = q(0.9);
+    out.p99_ms = q(0.99);
+    out.max_ms = r(waits[waits.len() - 1].0);
+    out
+}
+
+impl DatagramWait {
+    fn of(s: &[WaitSample]) -> Option<Self> {
+        if s.is_empty() {
+            return None;
+        }
+        let carrier: Vec<_> = s.iter().map(|x| (x.t, x.queued, x.taken)).collect();
+        let quic: Vec<_> = s.iter().map(|x| (x.t, x.handed, x.sent)).collect();
+        let held = s.iter().map(|x| x.handed.saturating_sub(x.sent));
+        Some(Self {
+            samples: s.len(),
+            carrier: fifo_waits(&carrier),
+            quic: fifo_waits(&quic),
+            quic_max_packets: held.clone().max().unwrap_or(0),
+            quic_mean_packets: (held.sum::<u64>() as f64 / s.len() as f64 * 10.0).round() / 10.0,
+            quic_space_min: s.iter().map(|x| x.space).min().unwrap_or(0),
+        })
+    }
 }
 
 /// The carrier of one node to one peer (one lane).
@@ -269,6 +422,8 @@ pub struct PairLink {
     /// channel that hands the writer a (better) stream.
     writer: Mutex<(Option<usize>, Option<mpsc::UnboundedSender<SendStream>>)>,
     error: Mutex<Option<String>>,
+    /// Datagram carriers: the sampled counters.
+    waits: Mutex<Vec<WaitSample>>,
 }
 
 impl PairLink {
@@ -322,12 +477,15 @@ impl PairLink {
             packets_in: l(&c.packets_in),
             bytes_in: l(&c.bytes_in),
             too_large: l(&c.too_large),
+            send_dropped: l(&c.send_dropped),
+            rx_discarded: l(&c.rx_discarded),
             lost_on_error: l(&c.lost_on_error),
             streams_opened: l(&c.streams_opened),
             streams_accepted: l(&c.streams_accepted),
             switches: l(&c.switches),
             out_queue: self.out.stats(),
             in_queue: self.inq.stats(),
+            datagram_wait: DatagramWait::of(&self.waits.lock().expect("poisoned")),
             error: self.error.lock().expect("poisoned").clone(),
         }
     }
@@ -423,16 +581,23 @@ impl NodeShared {
         let writer_wake = Arc::new(Notify::new());
         let reader_wake = Arc::new(Notify::new());
         let (tx, rx) = mpsc::unbounded_channel();
+        // `datagram-drop` applies its limit to QUIC's send buffer; the
+        // writer empties its queue at once.
+        let out_limit = match self.kind {
+            CarrierKind::DatagramDrop => in_limit,
+            _ => self.limit,
+        };
         let link = Arc::new(PairLink {
             peer,
             lane,
-            out: PacketQueue::new(self.limit, writer_wake, self.wake.clone()),
+            out: PacketQueue::new(out_limit, writer_wake, self.wake.clone()),
             inq: PacketQueue::new(in_limit, self.wake.clone(), reader_wake),
             counters: CarrierCounters::default(),
             conn: Mutex::new(None),
             conn_ready: watch::channel(None).0,
             writer: Mutex::new((None, Some(tx))),
             error: Mutex::new(None),
+            waits: Mutex::new(Vec::new()),
         });
         links.insert((peer, lane), link.clone());
         drop(links);
@@ -444,8 +609,13 @@ impl NodeShared {
                     self.spawn(open_stream(self.clone(), link.clone()));
                 }
             }
-            CarrierKind::Datagram => {
-                self.spawn(datagram_writer(link.clone()));
+            CarrierKind::Datagram | CarrierKind::DatagramDrop => {
+                let drop_at =
+                    (self.kind == CarrierKind::DatagramDrop).then_some(match self.limit {
+                        Limit::Packets(n) => n as u64,
+                        Limit::Bytes(b) => (b / self.mtu).max(1) as u64,
+                    });
+                self.spawn(datagram_writer(link.clone(), drop_at));
                 if open {
                     self.spawn(open_datagrams(self.clone(), link.clone()));
                 }
@@ -690,9 +860,42 @@ const DATAGRAM_OVERHEAD: usize = 32;
 /// does not include (32 bytes each: 64 KiB is 2048 of them).
 const DATAGRAM_MARGIN: usize = 64 * 1024;
 
-/// Sends `link.out` as datagrams once the link has a connection, waiting
-/// for room in QUIC's datagram send buffer.
-async fn datagram_writer(link: Arc<PairLink>) {
+/// Samples the counters of a datagram link every millisecond until the
+/// link closes.
+async fn sample_waits(link: Arc<PairLink>, conn: Connection) {
+    let ic = conn.iroh_connection();
+    let t0 = std::time::Instant::now();
+    let mut tick = tokio::time::interval(WAIT_SAMPLE);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let l = |a: &AtomicU64| a.load(Ordering::Relaxed);
+    while !link.out.is_closed() {
+        tick.tick().await;
+        // Each count is read before the one it is at most: QUIC sends what
+        // was handed to it, which was taken off the queue.
+        let sent = ic.stats().frame_tx.datagram;
+        let c = &link.counters;
+        let handed = l(&c.packets_out);
+        let taken = handed + l(&c.too_large) + l(&c.send_dropped) + l(&c.lost_on_error);
+        let s = WaitSample {
+            t: t0.elapsed().as_secs_f64(),
+            sent,
+            handed,
+            taken,
+            queued: link.out.pushed(),
+            space: ic.datagram_send_buffer_space(),
+        };
+        let mut w = link.waits.lock().expect("poisoned");
+        if w.len() >= WAIT_SAMPLES_MAX {
+            return;
+        }
+        w.push(s);
+    }
+}
+
+/// Sends `link.out` as datagrams once the link has a connection: waiting
+/// for room in QUIC's datagram send buffer, or (with `drop_at`) dropping
+/// the packets that find that many handed to QUIC and not yet sent.
+async fn datagram_writer(link: Arc<PairLink>, drop_at: Option<u64>) {
     let mut ready = link.conn_ready.subscribe();
     let conn = loop {
         if let Some(c) = ready.borrow_and_update().clone() {
@@ -702,8 +905,10 @@ async fn datagram_writer(link: Arc<PairLink>) {
             return;
         }
     };
+    tokio::spawn(sample_waits(link.clone(), conn.clone()));
     let ic = conn.iroh_connection().clone();
     let mut batch = Vec::new();
+    let mut kept = Vec::new();
     loop {
         let (n, b) = link.out.take_all(&mut batch);
         if n == 0 {
@@ -714,7 +919,37 @@ async fn datagram_writer(link: Arc<PairLink>) {
             continue;
         }
         let max = ic.max_datagram_size().unwrap_or(0);
-        let mut sent = 0u64;
+        if let Some(limit) = drop_at {
+            // Room for `limit` packets unsent; QUIC's buffer must hold them
+            // too (without dropping older ones).
+            let sent = ic.stats().frame_tx.datagram;
+            let unsent = link
+                .counters
+                .packets_out
+                .load(Ordering::Relaxed)
+                .saturating_sub(sent);
+            let mut room = limit.saturating_sub(unsent);
+            let mut space = ic
+                .datagram_send_buffer_space()
+                .saturating_sub(DATAGRAM_MARGIN);
+            let mut dropped = 0;
+            kept.clear();
+            for p in batch.drain(..) {
+                if p.len() > max {
+                    link.counters.too_large.fetch_add(1, Ordering::Relaxed);
+                } else if room == 0 || p.len() + DATAGRAM_OVERHEAD > space {
+                    dropped += 1;
+                } else {
+                    room -= 1;
+                    space -= p.len() + DATAGRAM_OVERHEAD;
+                    kept.push(p);
+                }
+            }
+            link.counters
+                .send_dropped
+                .fetch_add(dropped, Ordering::Relaxed);
+            std::mem::swap(&mut batch, &mut kept);
+        }
         let mut sent_bytes = 0u64;
         let mut rest: &[Bytes] = &batch;
         let mut failed = None;
@@ -739,14 +974,28 @@ async fn datagram_writer(link: Arc<PairLink>) {
                 used += rest[k].len() + DATAGRAM_OVERHEAD;
                 k += 1;
             }
+            // Counted as handed before QUIC can send them (the sampled waits
+            // need handed >= sent); taken back if the call fails.
             let r = if k > 0 {
-                ic.send_many_datagrams(&rest[..k]).map(|_| k)
+                link.counters
+                    .packets_out
+                    .fetch_add(k as u64, Ordering::Relaxed);
+                ic.send_many_datagrams(&rest[..k])
+                    .map(|_| k)
+                    .inspect_err(|_| {
+                        link.counters
+                            .packets_out
+                            .fetch_sub(k as u64, Ordering::Relaxed);
+                    })
             } else {
-                ic.send_datagram_wait(rest[0].clone()).await.map(|_| 1)
+                let r = ic.send_datagram_wait(rest[0].clone()).await.map(|_| 1);
+                if r.is_ok() {
+                    link.counters.packets_out.fetch_add(1, Ordering::Relaxed);
+                }
+                r
             };
             match r {
                 Ok(k) => {
-                    sent += k as u64;
                     sent_bytes += rest[..k].iter().map(|p| p.len() as u64).sum::<u64>();
                     rest = &rest[k..];
                 }
@@ -756,7 +1005,6 @@ async fn datagram_writer(link: Arc<PairLink>) {
                 }
             }
         }
-        link.counters.packets_out.fetch_add(sent, Ordering::Relaxed);
         link.counters
             .bytes_out
             .fetch_add(sent_bytes, Ordering::Relaxed);
@@ -794,6 +1042,9 @@ async fn datagram_reader(
             .map(std::mem::take)
             .filter(|p| !p.is_empty() && p.len() <= node.mtu)
             .collect();
+        l.counters
+            .rx_discarded
+            .fetch_add((n - packets.len()) as u64, Ordering::Relaxed);
         let bytes: usize = packets.iter().map(Bytes::len).sum();
         l.counters
             .packets_in
@@ -812,6 +1063,29 @@ async fn datagram_reader(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn fifo_waits_match_packets() {
+        // 10 packets at 0 ms, sent 4 at 2 ms and 6 at 5 ms; 5 more at 6 ms,
+        // 3 sent by 7 ms, 2 never.
+        let s = [
+            (0.000, 10, 0),
+            (0.001, 10, 0),
+            (0.002, 10, 4),
+            (0.005, 10, 10),
+            (0.006, 15, 10),
+            (0.007, 15, 13),
+        ];
+        let w = fifo_waits(&s);
+        assert_eq!((w.packets, w.left), (10, 5));
+        assert_eq!(w.max_ms, 5.0);
+        assert_eq!(w.p50_ms, 5.0);
+        let s = [(0.0, 0, 0), (0.001, 1, 0), (0.002, 2, 1), (0.003, 3, 3)];
+        let w = fifo_waits(&s);
+        assert_eq!((w.packets, w.left), (3, 0));
+        assert_eq!((w.p50_ms, w.max_ms), (1.0, 1.0));
+        assert_eq!(fifo_waits(&[]).packets, 0);
+    }
 
     #[test]
     fn queue_limits_and_drops() {

@@ -34,7 +34,7 @@ use std::{
 };
 
 use bytes::{BufMut, Bytes, BytesMut};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use smoltcp::{
     iface::{Config, Interface, PollIngressSingleResult, PollResult, SocketHandle, SocketSet},
     phy::{self, ChecksumCapabilities, DeviceCapabilities, Medium},
@@ -47,12 +47,12 @@ use tokio::sync::{oneshot, watch};
 use crate::{
     carrier::{NodeShared, PairLink},
     link::{FlowStats, Sniffer},
-    scenario::{CarrierKind, Limit, Tcp, TcpStack},
+    scenario::{Limit, Tcp, TcpStack},
     spec::{self, Cc},
 };
 
 /// One TCP connection as this node sees it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConnPlan {
     /// Index of the connection in the run (the meter's slot).
     pub slot: usize,
@@ -72,7 +72,7 @@ pub struct ConnPlan {
 }
 
 /// What this end of a connection does.
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
 pub enum Work {
     /// Send up to this many bytes until the end.
     Send {
@@ -108,7 +108,8 @@ pub struct NodePlan {
 pub type Meter = Arc<Vec<AtomicU64>>;
 
 /// One connection at this end, at the end of the run.
-#[derive(Debug, Clone, Default, Serialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
 pub struct ConnOutcome {
     pub slot: usize,
     pub transfer: usize,
@@ -141,6 +142,9 @@ pub struct ConnOutcome {
     /// had not arrived).
     pub late_requests: u64,
     pub tcp: Option<FlowStats>,
+    /// A kernel node: the kernel's own view of the connection (TCP_INFO).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<crate::kernel::KernelTcp>,
 }
 
 /// The device side of one peer and lane.
@@ -174,6 +178,9 @@ pub struct NodeOutcome {
     pub busy_s: f64,
     pub idle_s: f64,
     pub error: Option<String>,
+    /// A kernel node: its namespace, device and agent (`kernel::run_node`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<serde_json::Value>,
 }
 
 /// The device side of one peer and lane: packets taken from the carrier
@@ -206,8 +213,8 @@ impl LaneIo {
             rx_used: (0, 0),
             tx: BytesMut::new(),
             tx_sizes: Vec::new(),
-            framed: node.kind != CarrierKind::Datagram,
-            backpressure: node.kind != CarrierKind::StreamDrop,
+            framed: !node.kind.is_datagram(),
+            backpressure: node.kind.backpressure(),
             limit: node.limit,
             blocked: false,
             stats: LaneOutcome {
@@ -682,6 +689,11 @@ pub async fn run(
             let stack = crate::router081::Smol081::new(&plan, clock);
             run_with(stack, node, plan, clock, t0, meter, stop, done).await
         }
+        // `sim` runs kernel nodes with `kernel::run_node`.
+        TcpStack::Kernel => NodeOutcome {
+            error: Some("a kernel node has no smoltcp stack".into()),
+            ..NodeOutcome::default()
+        },
     }
 }
 

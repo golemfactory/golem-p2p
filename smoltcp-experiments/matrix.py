@@ -4,8 +4,9 @@ docs/smoltcp-versions.md.
 
     matrix.py cells TABLE
         prints the cells of a table (A, B, Bs, C, D, E, F, G; VA to VG, VBW,
-        VM, VS, VT, VAF and VFX of docs/smoltcp-versions.md), one per line:
-        `ID|BUILD|ARGUMENTS`
+        VM, VS, VT, VAF and VFX of docs/smoltcp-versions.md; KC, KD, K1 to
+        K8 and K3L of docs/kernel-tcp-over-quic.md), one per line:
+        `ID|BUILD|ARGUMENTS`, and for a kernel cell `|NAMESPACE SETTINGS`
     matrix.py run TABLE RESULTS [--repeat 3] [--cpus 0,2,4] --bin BUILD=PATH ...
         runs the cells one at a time, from the repository root, appending
         the JSON lines to RESULTS (label = cell id); cells that already have
@@ -23,7 +24,12 @@ are golem-p2p-sim of the same builds, plain QUIC streams for comparison;
 replaced by its timer-fix branch (table VT), `asmfix` and `patched-asmfix`
 with ya-smoltcp's assembler fix (table VAF), `fixes` and `patched-fixes`
 with the timer, assembler and retransmit fixes (table VFX; patches/). Cells
-of a build without `--bin` are skipped."""
+of a build without `--bin` are skipped.
+
+The K tables need `shipped` and `patched` built with `--features kernel`,
+GP2PK_DIR set and the namespaces up (`kernel-netns.sh up 2 --bin ...`);
+before each kernel cell `run` sets the namespaces through kernel-netns.sh
+(root)."""
 
 import argparse
 import json
@@ -363,10 +369,242 @@ def table_vfx():
     return _fixed('Vfx', TIMERFIX, 'fixes')
 
 
+# docs/kernel-tcp-over-quic.md: Linux's TCP on one or both ends
+# (`tcp.stack = "kernel"`, a build with `--features kernel`, the namespaces
+# of kernel-netns.sh). A kernel cell has a fourth part: the namespaces'
+# settings, applied with `kernel-netns.sh set all defaults SETTINGS` before
+# it runs. Node a (node 0) is the client, b (node 1) the server; `s2k`:
+# smoltcp 0.14 on a sends to the kernel on b; `k2s`: the kernel on a sends
+# to smoltcp on b; `k2k`: the kernel on both.
+KDIRS = {'s2k': '--set node.1.tcp-stack=kernel', 'k2s': '--set node.0.tcp-stack=kernel',
+         'k2k': '--set tcp.stack=kernel'}
+# The TUN device's queue: 10000 packets instead of its default 500. The
+# kernel orphans a packet when it enters a TUN device, so TCP Small Queues
+# do not limit what a socket puts there and a burst of more packets than
+# the queue holds is dropped; in a VM, virtio-net holds the packets until
+# the host took them and TCP Small Queues keep the device's queue short.
+# The deep queue stands in for that; table K4q and the `tql500` cells of K1
+# show the TUN's own default.
+KQ = 'txqueuelen=10000'
+# The kernel's buffers: this kernel's defaults (tcp_rmem max 32 MiB,
+# tcp_wmem max 4 MiB), or both raised to 64 MiB.
+KBUF = {'kdef': KQ, 'kbig': j(KQ, 'rmem=4096,131072,67108864 wmem=4096,16384,67108864')}
+# The VM of a provider as ya-runtime-vm starts it: virtio-net's queue
+# discipline (pfifo_fast) and the VPN's MTU (the deep queue as above).
+KVM = j(KQ, 'qdisc=pfifo_fast mtu=1386')
+
+
+def table_kc():
+    """Two smoltcp cells of table A again with the kernel build (controls)."""
+    return [(f'KC-{c}', b, cell) for c, b, cell in _cell(table_a, 'A-stream-def-1g-r90-bm')
+            + _cell(table_a, 'A-stream-large-1g-r90-bm')]
+
+
+def table_k1():
+    """One connection, no loss, stream carrier: each direction, default
+    and 32 MiB QUIC windows, the kernel's buffers as they are and raised."""
+    out = []
+    wins = {'def': ('shipped', '--set tcp.buffer=1250000'), 'large': ('patched', j(LARGE32, '--set tcp.buffer=32MiB'))}
+    nets = [(f'1g-r{r}', j(f'--set network.delay={DELAY[r]}', L1G)) for r in ['36', '90', '150']]
+    nets.append(('unl-r90', j('--set network.delay=45ms', UNL)))
+    for d, da in KDIRS.items():
+        for w, (build, wa) in wins.items():
+            for kb, ns in KBUF.items():
+                for net, na in nets:
+                    out.append((f'K1-{d}-{w}-{kb}-{net}', build, j(PAIR, na, wa, da), ns))
+    # A kernel sender with the TUN's own queue of 500 packets.
+    for d in ['k2k', 'k2s']:
+        for w, (build, wa) in wins.items():
+            for net, na in nets[:3]:
+                out.append((f'K1-{d}-{w}-kbig-tql500-{net}', build, j(PAIR, na, wa, KDIRS[d]),
+                            KBUF['kbig'].replace(KQ, 'txqueuelen=500')))
+    return out
+
+
+def table_k2():
+    """Random loss on the stream carrier with a kernel sender: 16 MiB
+    windows (and default windows kernel to kernel), QUIC's Cubic and BBR."""
+    out = []
+    for r in ['36', '90']:
+        for loss in ['0.01', '0.1', '1']:
+            for q in ['cubic', 'bbr']:
+                for d in ['k2k', 'k2s']:
+                    out.append((f'K2-{d}-large-q{q}-r{r}-l{loss}', 'patched',
+                                j(PAIR, f'--set network.delay={DELAY[r]}', L1G, f'--set network.loss={loss}%',
+                                  LARGE16, '--set tcp.buffer=16MiB', f'--set quic.cc={q}', KDIRS[d]), KBUF['kbig']))
+                if loss != '0.01':
+                    out.append((f'K2-k2k-def-q{q}-r{r}-l{loss}', 'shipped',
+                                j(PAIR, f'--set network.delay={DELAY[r]}', L1G, f'--set network.loss={loss}%',
+                                  '--set tcp.buffer=1250000', f'--set quic.cc={q}', KDIRS['k2k']), ''))
+    return out
+
+
+def table_k3(rtts=('36', '90')):
+    """The datagram carrier with the kernel's TCP (Cubic): each direction,
+    no loss, 0.1 and 1 %, QUIC's Cubic and BBR."""
+    out = []
+    for r in rtts:
+        for loss in ['0', '0.1', '1']:
+            for q in ['cubic', 'bbr']:
+                for d in ['k2k', 's2k', 'k2s']:
+                    out.append((f'K3-{d}-q{q}-r{r}-l{loss}', 'patched',
+                                j(PAIR, f'--set network.delay={DELAY[r]}', L1G,
+                                  f'--set network.loss={loss}%' if loss != '0' else '', LARGE16,
+                                  '--set tcp.buffer=16MiB', f'--set quic.cc={q}', '--set carrier.kind=datagram',
+                                  '--set tcp.cc=cubic', KDIRS[d]), KBUF['kbig']))
+    return out
+
+
+def table_k3l():
+    """Table K3 at 150 ms."""
+    return table_k3(('150',))
+
+
+def table_k4():
+    """A kernel sender into a dropping queue of 64, 1024 and 8192 packets
+    against the stream's back-pressure (90 ms, 16 MiB windows); then the
+    device's queue under back-pressure: queue discipline and length."""
+    out = []
+    for loss, q in [('0', 'cubic'), ('0.1', 'bbr')]:
+        for car, queue in [('stream', None), ('stream-drop', 64), ('stream-drop', 1024), ('stream-drop', 8192)]:
+            name = car if queue is None else f'drop{queue}'
+            out.append((f'K4-k2k-{name}-q{q}-l{loss}', 'patched',
+                        j(PAIR, '--set network.delay=45ms', L1G,
+                          f'--set network.loss={loss}%' if loss != '0' else '', LARGE16, f'--set quic.cc={q}',
+                          f'--set carrier.kind={car}', f'--set carrier.queue={queue}p' if queue else '',
+                          KDIRS['k2k']), KBUF['kbig']))
+    # Default windows hold the sender back hardest (11 MiB/s at 90 ms).
+    for qd in ['fq_codel', 'pfifo_fast', 'noqueue']:
+        for ql in [500, 1000, 10000]:
+            out.append((f'K4q-k2k-{qd}-tql{ql}', 'shipped',
+                        j(PAIR, '--set network.delay=45ms', L1G, KDIRS['k2k']),
+                        j(KBUF['kbig'], f'qdisc={qd}', f'txqueuelen={ql}')))
+    return out
+
+
+def table_k5():
+    """The VPN as shipped with the kernel as the provider's VM (node b),
+    then the proposal's changes one by one, both directions."""
+    steps = [('ship', 'shipped', ''),
+             ('bp', 'shipped', '--set carrier.kind=stream --set carrier.queue=256KiB'),
+             ('win', 'patched', j('--set carrier.kind=stream --set carrier.queue=256KiB', LARGE16,
+                                  '--set tcp.tx-buffer=16MiB --set tcp.rx-buffer=16MiB')),
+             ('bbr', 'patched', j('--set carrier.kind=stream --set carrier.queue=256KiB', LARGE16,
+                                  '--set tcp.tx-buffer=16MiB --set tcp.rx-buffer=16MiB --set quic.cc=bbr')),
+             ('014', 'patched', j('--set carrier.kind=stream --set carrier.queue=256KiB', LARGE16,
+                                  '--set tcp.tx-buffer=16MiB --set tcp.rx-buffer=16MiB --set quic.cc=bbr',
+                                  '--set node.0.tcp-stack=0.14'))]
+    # The VM's VPN interface has MTU 1220 (ya-runtime-vm), so both ends
+    # send segments of 1180 bytes: as shipped again with that MTU.
+    steps.append(('ship1220', 'shipped', '--set tcp.mtu=1220'))
+    # As shipped, but the requestor on smoltcp 0.14 (which offers SACK).
+    steps.append(('ship014', 'shipped', '--set node.0.tcp-stack=0.14'))
+    vm = '--set node.0.tcp-stack=0.8.1 --set node.1.tcp-stack=kernel'
+    out = []
+    for st, build, extra in steps:
+        ns = KVM.replace('mtu=1386', 'mtu=1220') if st == 'ship1220' else KVM
+        for d in ['up', 'down']:
+            for r in ['36', '90', '150']:
+                out.append((f'K5-{st}-{d}-r{r}', build,
+                            j(PAIR, f'--set network.delay={DELAY[r]}', L1G, VPN, vm, extra,
+                              '--set transfer.0.direction=download' if d == 'down' else ''), ns))
+    # Beside the steps: the download of `win` with the VM's send buffer
+    # allowed to grow to 64 MiB (tcp_wmem; 4 MiB by default).
+    for r in ['36', '90', '150']:
+        out.append((f'K5-winwmem-down-r{r}', 'patched',
+                    j(PAIR, f'--set network.delay={DELAY[r]}', L1G, VPN, vm, steps[2][2],
+                      '--set transfer.0.direction=download'), j(KVM, 'wmem=4096,16384,67108864')))
+    return out
+
+
+def table_k6():
+    """1, 4 and 16 parallel connections, one stream and a stream per
+    connection (as table D)."""
+    out = []
+    for loss, q in [('0', 'cubic'), ('0.1', 'bbr')]:
+        for n in [1, 4, 16]:
+            for d in ['k2k', 's2k']:
+                for name, extra in [('stream', ''), ('perconn', '--set carrier.lanes=per-connection')]:
+                    out.append((f'K6-{d}-{name}-n{n}-l{loss}', 'patched',
+                                j(PAIR, '--set network.delay=45ms', L1G,
+                                  f'--set network.loss={loss}%' if loss != '0' else '', LARGE16,
+                                  f'--set tcp.buffer={16 // n}MiB', f'--set quic.cc={q}', extra,
+                                  f'--set transfer.0.connections={n}', '--set run.stall=100ms', KDIRS[d]),
+                                KBUF['kbig']))
+    return out
+
+
+def table_k7():
+    """Requests beside a bulk upload, kernel to kernel (as table F)."""
+    out = []
+    for cid, build, cell in table_f():
+        if 'datagram' in cid:
+            continue
+        out.append((f'K7-{cid[2:]}', build, j(cell, KDIRS['k2k']), KBUF['kbig']))
+    return out
+
+
+# 16 MiB windows for the kernel: room to send 16 MiB (the send buffer
+# also holds what is in flight) and the receive buffer it has by default
+# (32 MiB here; a window of about half to two thirds of it).
+KD16 = j(KQ, 'rmem=4096,131072,33554432 wmem=4096,16384,67108864')
+
+
+def table_kd():
+    """One connection, the datagram carrier against the stream: each pair
+    of stacks, no loss, 0.1 and 1 %, QUIC's Cubic and BBR, default and
+    16 MiB windows, 1 Gbit/s at 36 and 90 ms and the unlimited link at
+    90 ms. Then datagrams that are dropped rather than wait (k2k and s2k),
+    the stream at the datagram carrier's MTU (k2k), and smoltcp at both
+    ends on datagrams (16 MiB)."""
+    wins = {'def': ('shipped', '--set tcp.buffer=1250000', KQ),
+            'w16': ('patched', j(LARGE16, '--set tcp.buffer=16MiB'), KD16)}
+    nets = [('1g-r36', j('--set network.delay=18ms', L1G)), ('1g-r90', j('--set network.delay=45ms', L1G)),
+            ('unl-r90', j('--set network.delay=45ms', UNL))]
+    cars = {'dgram': '--set carrier.kind=datagram --set tcp.cc=cubic', 'stream': '',
+            'ddrop64': '--set carrier.kind=datagram-drop --set carrier.queue=64p --set tcp.cc=cubic',
+            'ddrop1024': '--set carrier.kind=datagram-drop --set carrier.queue=1024p --set tcp.cc=cubic',
+            'mtu1161': '--set tcp.mtu=1161'}
+    dirs = dict(KDIRS, s2s='')
+
+    def cells(car, ds, ws, ns):
+        out = []
+        for d in ds:
+            for w in ws:
+                build, wa, kns = wins[w]
+                for net, na in [n for n in nets if n[0] in ns]:
+                    for loss in ['0', '0.1', '1']:
+                        for q in ['cubic', 'bbr']:
+                            cell = (f'KD-{car}-{d}-{w}-{net}-q{q}-l{loss}', build,
+                                    j(PAIR, na, f'--set network.loss={loss}%' if loss != '0' else '', wa,
+                                      f'--set quic.cc={q}', cars[car], dirs[d]))
+                            out.append(cell + (kns,) if d != 's2s' else cell)
+        return out
+
+    allnets = [n for n, _ in nets]
+    return (cells('dgram', ['k2k', 's2k', 'k2s'], ['def', 'w16'], allnets)
+            + cells('stream', ['k2k', 's2k', 'k2s'], ['def', 'w16'], allnets)
+            + cells('ddrop64', ['k2k', 's2k'], ['w16'], ['1g-r90'])
+            + cells('ddrop1024', ['k2k'], ['w16'], ['1g-r90'])
+            + cells('mtu1161', ['k2k'], ['w16'], ['1g-r90', 'unl-r90'])
+            + cells('dgram', ['s2s'], ['w16'], allnets))
+
+
+def table_k8():
+    """The MTU of the TUN devices, kernel to kernel (as table G)."""
+    return [(f'K8-mtu{mtu}-1g', 'patched',
+             j(PAIR, '--set network.delay=45ms', L1G, LARGE32, f'--set tcp.mtu={mtu}', KDIRS['k2k']),
+             j(KBUF['kbig'], f'mtu={mtu}'))
+            for mtu in [1400, 1500, 9000, 65535]]
+
+
 TABLES = {'A': table_a, 'B': table_b, 'Bs': table_bs, 'C': table_c, 'D': table_d, 'E': table_e, 'F': table_f,
           'G': table_g, 'VA': table_va, 'VB': table_vb, 'VC': table_vc, 'VD': table_vd, 'VE': table_ve,
           'VF': table_vf, 'VG': table_vg, 'VM': table_vm, 'VS': table_vs, 'VT': table_vt,
-          'VAF': table_vaf, 'VFX': table_vfx, 'VBW': table_vbw}
+          'VAF': table_vaf, 'VFX': table_vfx, 'VBW': table_vbw,
+          'KC': table_kc, 'K1': table_k1, 'K2': table_k2, 'K3': table_k3, 'K3L': table_k3l, 'K4': table_k4,
+          'K5': table_k5, 'K6': table_k6, 'K7': table_k7, 'K8': table_k8, 'KD': table_kd}
+NETNS = 'smoltcp-experiments/kernel-netns.sh'
 
 
 def runs_of(path):
@@ -385,13 +623,17 @@ def runs_of(path):
 def run(args):
     bins = dict(b.split('=', 1) for b in args.bin)
     have = {k: len(v) for k, v in runs_of(args.results).items()}
-    for cid, build, cell in TABLES[args.table]():
+    for cid, build, cell, *ns in TABLES[args.table]():
         missing = args.repeat - have.get(cid, 0)
         if missing <= 0:
             continue
         if build not in bins:
             print(f'{cid}: no --bin {build}=PATH, skipped', file=sys.stderr)
             continue
+        if ns:
+            # A kernel cell: the namespaces' settings first (needs root,
+            # through the script; GP2PK_DIR set).
+            subprocess.check_call([NETNS, 'set', 'all', 'defaults'] + ns[0].split(), stdout=subprocess.DEVNULL)
         cmd = [bins[build]] + shlex.split(cell) + ['--repeat', str(missing), '--label', cid]
         if args.cpus:
             cmd = ['taskset', '-c', args.cpus] + cmd
@@ -436,6 +678,95 @@ def _dgram(v, key):
     return sum(d[key] for d in ds if d) if any(ds) else None
 
 
+def _kern(v, end, key, agg=sum):
+    """A kernel end's TCP_INFO figure (`sender_kernel`, `receiver_kernel`)
+    over the connections."""
+    vals = [(c.get(end) or {}).get(key) for c in _conns(v)]
+    vals = [x for x in vals if x is not None]
+    return agg(vals) if vals else None
+
+
+def _knodes(v):
+    return [n['kernel'] for n in v.get('nodes', []) if n.get('kernel')]
+
+
+def _kagent(v, *path):
+    """A figure of the kernel nodes' agents (namespace counters, device,
+    queue discipline), summed."""
+    vals = []
+    for k in _knodes(v):
+        x = k.get('agent') or {}
+        for p in path:
+            x = (x or {}).get(p)
+        if x is not None:
+            vals.append(x)
+    return sum(vals) if _knodes(v) else None
+
+
+def _kpump(v, key):
+    return sum(k['pump'][key] for k in _knodes(v)) if _knodes(v) else None
+
+
+def _side(v, ack=False):
+    """The pair side carrying the first connection's data (or its ACKs)."""
+    c = _conns(v)[0]
+    a, b = (c['to'], c['from']) if ack else (c['from'], c['to'])
+    return next(p for p in v['pairs'] if p['node'] == a and p['peer'] == b)
+
+
+def _node(v, name):
+    return next(n for n in v['nodes'] if n['name'] == name)
+
+
+def _drops(v, key, ack=False):
+    d = _side(v, ack).get('datagrams_dropped')
+    return d.get(key) if d else None
+
+
+def _wait(v, queue, key, ack=False):
+    """A wait through the carrier (`carrier`) or QUIC's datagram send
+    buffer (`quic`), ms, of the data (or ACK) direction."""
+    w = [c['datagram_wait'] for c in _side(v, ack)['carrier'] if c.get('datagram_wait')]
+    return max(x[queue][key] for x in w) if w else None
+
+
+def _sim_drops(v, reason, ack=False):
+    c = _conns(v)[0]
+    name = f"{c['to']}->{c['from']}" if ack else f"{c['from']}->{c['to']}"
+    d = next((d for d in v['simulator']['directions'] if d['name'] == name), None)
+    return (d.get('drops') or {}).get(reason, 0) if d else None
+
+
+def _seg_out(v):
+    """Segments with data the sender's TCP emitted (retransmissions too)."""
+    c = _conns(v)[0]
+    if c.get('sender_kernel'):
+        return c['sender_kernel']['data_segs_out']
+    return c['sender']['segments_out'] - c['sender']['acks_out']
+
+
+def _seg_in(v):
+    c = _conns(v)[0]
+    if c.get('receiver_kernel'):
+        return c['receiver_kernel']['data_segs_in']
+    return c['receiver']['data_segments_in']
+
+
+def _before_carrier(v, key):
+    """The sender node: packets dropped before the carrier (`drops`: a
+    kernel's device and queue discipline, a smoltcp node's lane queue) or
+    refused by it (`refused`: transmit tokens refused, the device held)."""
+    n = _node(v, _conns(v)[0]['from'])
+    k = n.get('kernel')
+    if k:
+        a = k.get('agent') or {}
+        if key == 'drops':
+            return (a.get('device') or {}).get('tx_dropped', 0) + (a.get('qdisc') or {}).get('drops', 0) \
+                + k['pump']['dropped']
+        return k['pump']['held']
+    return sum(ln['dropped' if key == 'drops' else 'tx_refused'] for ln in n['lanes'])
+
+
 COLUMNS = OrderedDict([
     ('steady', lambda v: v['steady_mib_s'] if _raw(v) else v['total']['steady_mib_s']),
     ('avg', lambda v: v['avg_mib_s'] if _raw(v) else v['total']['avg_mib_s']),
@@ -467,6 +798,73 @@ COLUMNS = OrderedDict([
     ('req_p50', lambda v: _req(v, 'p50_ms')),
     ('req_p99', lambda v: _req(v, 'p99_ms')),
     ('req_max', lambda v: _req(v, 'max_ms')),
+    # Kernel ends (docs/kernel-tcp-over-quic.md): the kernel's own counters.
+    ('k_retx', lambda v: _kern(v, 'sender_kernel', 'retransmits')),
+    ('k_rto', lambda v: _kern(v, 'sender_kernel', 'rto_timeouts')),
+    ('k_rto_ms', lambda v: _kern(v, 'sender_kernel', 'rto_time_ms')),
+    ('k_dsack', lambda v: _kern(v, 'sender_kernel', 'dsack_dups')),
+    ('k_tlp', lambda v: _kagent(v, 'counters', 'TcpExt.TCPLossProbes')),
+    ('k_spur_rto', lambda v: _kagent(v, 'counters', 'TcpExt.TCPSpuriousRTOs')),
+    ('k_sack_rec', lambda v: _kagent(v, 'counters', 'TcpExt.TCPSackRecovery')),
+    # Slow start left by HyStart (delay increase), and the congestion
+    # window then (segments, summed over the exits).
+    ('k_hystart', lambda v: _kagent(v, 'counters', 'TcpExt.TCPHystartDelayDetect')),
+    ('k_hystart_cwnd', lambda v: _kagent(v, 'counters', 'TcpExt.TCPHystartDelayCwnd')),
+    ('k_timeouts', lambda v: _kagent(v, 'counters', 'TcpExt.TCPTimeouts')),
+    ('k_cwnd_max', lambda v: _kern(v, 'sender_kernel', 'cwnd_max', max)),
+    ('k_srtt', lambda v: _kern(v, 'sender_kernel', 'rtt_ms', max)),
+    ('k_minrtt', lambda v: _kern(v, 'sender_kernel', 'min_rtt_ms', min)),
+    ('k_rwnd_lim_s', lambda v: (_kern(v, 'sender_kernel', 'rwnd_limited_ms') or 0) / 1e3
+     if _kern(v, 'sender_kernel', 'rwnd_limited_ms') is not None else None),
+    ('k_sndbuf_lim_s', lambda v: (_kern(v, 'sender_kernel', 'sndbuf_limited_ms') or 0) / 1e3
+     if _kern(v, 'sender_kernel', 'sndbuf_limited_ms') is not None else None),
+    ('k_sndbuf_mib', lambda v: (_kern(v, 'sender_kernel', 'sndbuf_max', max) or 0) / 2**20
+     if _kern(v, 'sender_kernel', 'sndbuf_max') is not None else None),
+    ('k_rcvbuf_mib', lambda v: (_kern(v, 'receiver_kernel', 'rcvbuf_max', max) or 0) / 2**20
+     if _kern(v, 'receiver_kernel', 'rcvbuf_max') is not None else None),
+    # The kernel's socket memory in use (highest sampled): the sender's
+    # queued data, the receiver's received data not yet read.
+    ('k_wmem_mib', lambda v: (_kern(v, 'sender_kernel', 'wmem_queued_max', max) or 0) / 2**20
+     if _kern(v, 'sender_kernel', 'wmem_queued_max') is not None else None),
+    ('k_rmem_mib', lambda v: (_kern(v, 'receiver_kernel', 'rmem_alloc_max', max) or 0) / 2**20
+     if _kern(v, 'receiver_kernel', 'rmem_alloc_max') is not None else None),
+    ('tun_drops', lambda v: _kagent(v, 'device', 'tx_dropped')),
+    ('qdisc_drops', lambda v: _kagent(v, 'qdisc', 'drops')),
+    ('qdisc_backlog', lambda v: _kagent(v, 'qdisc', 'qlen_max_sampled')),
+    ('held', lambda v: _kpump(v, 'held')),
+    ('held_s', lambda v: _kpump(v, 'held_s')),
+    ('agents_cpu_s', lambda v: v['cpu'].get('agents_cpu_s')),
+    ('agents_rss_mib', lambda v: _kagent(v, 'rss') / 2**20 if _knodes(v) else None),
+    ('cpu_all_gib', lambda v: v['cpu'].get('cpu_s_per_gib_with_agents') or v['cpu']['cpu_s_per_gib']),
+    # The packet ledger of one connection's data direction (table KD).
+    ('seg_out', _seg_out),
+    ('pre_drops', lambda v: _before_carrier(v, 'drops')),
+    ('refused', lambda v: _before_carrier(v, 'refused')),
+    ('handed', lambda v: sum(c['packets_out'] for c in _side(v)['carrier'])),
+    ('send_drops', lambda v: sum(c.get('send_dropped', 0) + c['too_large'] for c in _side(v)['carrier'])),
+    ('unsent', lambda v: _drops(v, 'unsent')),
+    ('frames', lambda v: _side(v)['datagram_frames_tx']),
+    ('lost', lambda v: _drops(v, 'lost')),
+    ('sim_loss', lambda v: _sim_drops(v, 'loss')),
+    ('sim_qfull', lambda v: _sim_drops(v, 'queue_full')),
+    ('rcv_drops', lambda v: _drops(v, 'receiver')),
+    ('seg_in', _seg_in),
+    ('wait_c_p99', lambda v: _wait(v, 'carrier', 'p99_ms')),
+    ('wait_q_mean', lambda v: _wait(v, 'quic', 'mean_ms')),
+    ('wait_q_p50', lambda v: _wait(v, 'quic', 'p50_ms')),
+    ('wait_q_p99', lambda v: _wait(v, 'quic', 'p99_ms')),
+    ('wait_q_max', lambda v: _wait(v, 'quic', 'max_ms')),
+    ('held_q_max', lambda v: max(c['datagram_wait']['quic_max_packets'] for c in _side(v)['carrier']
+                                 if c.get('datagram_wait'))),
+    # The ACK direction.
+    ('ack_lost', lambda v: _drops(v, 'lost', True)),
+    ('ack_rcv_drops', lambda v: _drops(v, 'receiver', True)),
+    ('ack_wait_q_p50', lambda v: _wait(v, 'quic', 'p50_ms', True)),
+    ('ack_wait_q_p99', lambda v: _wait(v, 'quic', 'p99_ms', True)),
+    ('ack_wait_q_max', lambda v: _wait(v, 'quic', 'max_ms', True)),
+    ('quic_cwnd_mib', lambda v: _side(v)['quic']['cwnd'] / 2**20),
+    ('k_rcvwnd_mib', lambda v: (_kern(v, 'receiver_kernel', 'rcv_wnd_max', max) or 0) / 2**20
+     if _kern(v, 'receiver_kernel', 'rcv_wnd_max') is not None else None),
     ('valid', lambda v: int(bool(v.get('valid')))),
     ('complete', lambda v: int(bool(v.get('complete', v.get('valid'))))),
 ])
@@ -526,8 +924,8 @@ def main():
     s.add_argument('columns', nargs='*', metavar='COLUMN', help=', '.join(COLUMNS))
     args = p.parse_args()
     if args.cmd == 'cells':
-        for cid, build, cell in TABLES[args.table]():
-            print(f'{cid}|{build}|{cell}')
+        for cid, build, cell, *ns in TABLES[args.table]():
+            print(f'{cid}|{build}|{cell}' + (f'|{ns[0]}' if ns else ''))
     elif args.cmd == 'run':
         run(args)
     else:

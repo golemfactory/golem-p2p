@@ -13,6 +13,7 @@
 #![forbid(unsafe_code)]
 
 mod carrier;
+mod kernel;
 mod link;
 mod local;
 mod node;
@@ -70,6 +71,10 @@ enum Cmd {
         #[arg(long)]
         record_file: Option<PathBuf>,
     },
+    /// The agent of a kernel node, in the node's network namespace (started
+    /// by kernel-netns.sh; `sim` talks to it).
+    #[cfg(all(feature = "kernel", target_os = "linux"))]
+    KernelAgent(kernel::AgentArgs),
     /// The dialing end: connects to a listener, then runs the workload with
     /// it and prints one JSON line per run.
     Dial {
@@ -323,6 +328,11 @@ async fn run(cmd: Cmd) -> anyhow::Result<bool> {
             node::dial(&dial, specs).await
         }
         Cmd::Sim(args) => sim::run(&args).await,
+        #[cfg(all(feature = "kernel", target_os = "linux"))]
+        Cmd::KernelAgent(args) => {
+            kernel::run_agent(&args).await?;
+            Ok(true)
+        }
     }
 }
 

@@ -4,6 +4,9 @@
 //! QUIC connection of each pair, by the scenario's carrier (`carrier.rs`);
 //! the scenario's TCP transfers run between the interfaces (`router.rs`).
 //!
+//! A node may run Linux's TCP instead of smoltcp (`tcp.stack = "kernel"`,
+//! `kernel/`): its packets come from a TUN device in a network namespace.
+//!
 //! A run: start the simulator, bind one endpoint per node, connect every
 //! pair that has a transfer (unless `run.preconnect = false`), start the
 //! stacks, let the clients connect at their start times, wait until every
@@ -39,10 +42,11 @@ use tokio::sync::{oneshot, watch};
 
 use crate::{
     carrier::{CarrierStats, NodeShared},
+    kernel::{self, KernelTcp},
     link::FlowStats,
     report::round,
     router::{self, ConnOutcome, ConnPlan, Meter, NodeOutcome, NodePlan, Work},
-    scenario::{CarrierKind, Dir, Kind, Lanes, Scenario},
+    scenario::{Dir, Kind, Lanes, Scenario, TcpStack},
 };
 
 /// Arguments of `sim`.
@@ -125,11 +129,20 @@ struct Planned {
 }
 
 /// First port of the servers (plus the transfer's index) and of the
-/// clients (plus the connection's slot).
+/// clients (plus the connection's slot). With a kernel node the clients'
+/// first port is drawn per run above `CLIENT_PORT`: the kernel keeps a
+/// closed connection's ports in TIME-WAIT for a minute.
 const SERVER_PORT: u16 = 5001;
 const CLIENT_PORT: u16 = 20000;
 
 fn plan(sc: &Scenario) -> anyhow::Result<(Vec<Planned>, Vec<Vec<ConnPlan>>)> {
+    let total: usize = sc.transfers.iter().map(|t| t.connections).sum();
+    let kernel = (0..sc.nodes.len()).any(|i| sc.tcp_of(i).stack == TcpStack::Kernel);
+    let client_base = if kernel && total < 40_000 {
+        CLIENT_PORT as usize + (crate::rand_u64() % (45_000 - total as u64)) as usize
+    } else {
+        CLIENT_PORT as usize
+    };
     let mut conns = Vec::new();
     let mut per_node = vec![Vec::new(); sc.nodes.len()];
     let mut pair_count: HashMap<(usize, usize), u32> = HashMap::new();
@@ -140,7 +153,7 @@ fn plan(sc: &Scenario) -> anyhow::Result<(Vec<Planned>, Vec<Vec<ConnPlan>>)> {
         let amount_total = t.amount.unwrap_or(u64::MAX);
         for k in 0..t.connections {
             let slot = conns.len();
-            let client_port = u16::try_from(usize::from(CLIENT_PORT) + slot)
+            let client_port = u16::try_from(client_base + slot)
                 .ok()
                 .filter(|p| *p < u16::MAX)
                 .ok_or_else(|| anyhow::anyhow!("too many connections"))?;
@@ -152,7 +165,7 @@ fn plan(sc: &Scenario) -> anyhow::Result<(Vec<Planned>, Vec<Vec<ConnPlan>>)> {
                 .entry((client.min(server), client.max(server)))
                 .or_insert(0);
             let lane = match (sc.carrier.kind, sc.carrier.lanes) {
-                (CarrierKind::Datagram, _) => 0,
+                (k, _) if k.is_datagram() => 0,
                 (_, Lanes::Fixed(l)) => *n % l,
                 (_, Lanes::PerConnection) => *n,
             };
@@ -346,11 +359,13 @@ struct PairSide {
     datagram_frames_rx: u64,
     stream_frames_tx: u64,
     stream_frames_rx: u64,
-    /// Datagram carrier, the packets this node sent to the peer: handed to
-    /// QUIC but never sent (QUIC's send buffer dropped them), sent but not
-    /// received by the peer's QUIC (lost on the way: QUIC does not resend
-    /// datagrams), and received by the peer's QUIC but not by its carrier
-    /// (dropped from its full receive buffer).
+    /// Datagram carriers, the packets this node sent to the peer: handed to
+    /// QUIC but never sent (QUIC's send buffer dropped them, or still held
+    /// them at the end), sent but not received by the peer's QUIC (lost on
+    /// the way: QUIC does not resend datagrams), received by the peer's
+    /// QUIC but not read by its carrier (dropped from its full receive
+    /// buffer, or still there at the end), and read but discarded (empty or
+    /// larger than the MTU).
     #[serde(skip_serializing_if = "Option::is_none")]
     datagrams_dropped: Option<DatagramDrops>,
     /// The carrier of each lane to the peer.
@@ -362,6 +377,7 @@ struct DatagramDrops {
     unsent: u64,
     lost: u64,
     receiver: u64,
+    discarded: u64,
 }
 
 pub async fn run_once(
@@ -464,7 +480,7 @@ async fn run_bound(
 
     // The QUIC connections, before the clock starts: the lower index
     // dials, the other side waits until it sees the connection too.
-    let datagram = sc.carrier.kind == CarrierKind::Datagram;
+    let datagram = sc.carrier.kind.is_datagram();
     let preconnect = sc.run.preconnect || datagram;
     let handshake_start = Instant::now();
     if preconnect {
@@ -559,11 +575,8 @@ async fn run_bound(
     let slots = conns.len();
     let meter: Meter = Arc::new((0..slots).map(|_| AtomicU64::new(0)).collect());
     let (stop_tx, stop_rx) = watch::channel(false);
-    let t0 = Instant::now() + Duration::from_millis(100);
-    let mut stacks = Vec::new();
-    let mut dones = Vec::new();
-    for (i, s) in shared.iter().enumerate() {
-        let p = NodePlan {
+    let plans: Vec<NodePlan> = (0..shared.len())
+        .map(|i| NodePlan {
             addr: sc.nodes[i].addr.expect("filled in"),
             tcp: sc.tcp_of(i),
             mtu,
@@ -571,17 +584,47 @@ async fn run_bound(
             verify: sc.run.verify,
             stall: sc.run.stall,
             seed: crate::rand_u64(),
-        };
+        })
+        .collect();
+    // Kernel nodes: their agents take the plans and open the devices
+    // before the clock starts.
+    let mut sessions = Vec::new();
+    for (i, p) in plans.iter().enumerate() {
+        sessions.push(if p.tcp.stack == TcpStack::Kernel {
+            Some(
+                kernel::Session::open(i, p, sc.run.sample)
+                    .await
+                    .with_context(|| format!("kernel node {}", sc.nodes[i].name))?,
+            )
+        } else {
+            None
+        });
+    }
+    let t0 = Instant::now() + Duration::from_millis(100);
+    let mut stacks = Vec::new();
+    let mut dones = Vec::new();
+    for ((s, p), session) in shared.iter().zip(plans).zip(sessions) {
         let (done_tx, done_rx) = oneshot::channel();
         dones.push(done_rx);
-        stacks.push(tokio::spawn(router::run(
-            s.clone(),
-            p,
-            t0,
-            meter.clone(),
-            stop_rx.clone(),
-            done_tx,
-        )));
+        stacks.push(match session {
+            Some(k) => tokio::spawn(kernel::run_node(
+                k,
+                s.clone(),
+                p,
+                t0,
+                meter.clone(),
+                stop_rx.clone(),
+                done_tx,
+            )),
+            None => tokio::spawn(router::run(
+                s.clone(),
+                p,
+                t0,
+                meter.clone(),
+                stop_rx.clone(),
+                done_tx,
+            )),
+        });
     }
     let agg = Arc::new(Mutex::new(HashMap::new()));
     let sampler = tokio::spawn(sample(
@@ -671,18 +714,26 @@ async fn run_bound(
                 .map(|p| {
                     let handed: u64 = p.carrier.iter().map(|c| c.packets_out).sum();
                     let taken: u64 = p.carrier.iter().map(|c| c.packets_in).sum();
-                    (handed, taken, p.datagram_frames_tx, p.datagram_frames_rx)
+                    let discarded: u64 = p.carrier.iter().map(|c| c.rx_discarded).sum();
+                    (
+                        handed,
+                        taken + discarded,
+                        discarded,
+                        p.datagram_frames_tx,
+                        p.datagram_frames_rx,
+                    )
                 })
         };
         let drops: Vec<Option<DatagramDrops>> = pair_sides
             .iter()
             .map(|p| {
-                let (handed, _, tx, _) = find(&p.node, &p.peer)?;
-                let (_, taken, _, rx) = find(&p.peer, &p.node)?;
+                let (handed, _, _, tx, _) = find(&p.node, &p.peer)?;
+                let (_, read, discarded, _, rx) = find(&p.peer, &p.node)?;
                 Some(DatagramDrops {
                     unsent: handed.saturating_sub(tx),
                     lost: tx.saturating_sub(rx),
-                    receiver: rx.saturating_sub(taken),
+                    receiver: rx.saturating_sub(read),
+                    discarded,
                 })
             })
             .collect();
@@ -766,6 +817,11 @@ struct ConnResult {
     /// TCP counters of the sending and the receiving end.
     sender: Option<FlowStats>,
     receiver: Option<FlowStats>,
+    /// A kernel end: the kernel's own counters (TCP_INFO).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    sender_kernel: Option<KernelTcp>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    receiver_kernel: Option<KernelTcp>,
 }
 
 /// Where the rates of a bulk connection are measured to (seconds since the
@@ -891,6 +947,8 @@ fn assemble(
             requests,
             sender: snd.and_then(|c| c.tcp.clone()),
             receiver: rcv.and_then(|c| c.tcp.clone()),
+            sender_kernel: snd.and_then(|c| c.kernel.clone()),
+            receiver_kernel: rcv.and_then(|c| c.kernel.clone()),
         });
     }
 
@@ -1002,7 +1060,7 @@ fn assemble(
         .zip(outcomes)
         .enumerate()
         .map(|(i, (n, o))| {
-            json!({
+            let mut v = json!({
                 "name": n.name,
                 "addr": n.addr,
                 "tcp_stack": sc.tcp_of(i).stack.name(),
@@ -1014,9 +1072,19 @@ fn assemble(
                 "spin_guards": o.spin_guards,
                 "lanes": o.lanes,
                 "error": o.error,
-            })
+            });
+            if let Some(k) = &o.kernel {
+                v["kernel"] = k.clone();
+            }
+            v
         })
         .collect();
+    // The kernel nodes' agents run the workload in processes of their own.
+    let agents_cpu_s: Option<f64> = outcomes
+        .iter()
+        .filter_map(|o| o.kernel.as_ref())
+        .map(|k| k["agent"]["cpu_s"].as_f64().unwrap_or(0.0))
+        .reduce(|a, b| a + b);
     json!({
         "mode": "sim",
         "label": a.label,
@@ -1044,6 +1112,11 @@ fn assemble(
             "max_thread_cores": round(a.cpu.max_thread_cores, 3),
             "cpu_s_per_gib": if gib > 0.0 { json!(round(cpu_s / gib, 3)) } else { Value::Null },
             "tokio_cpu_s_per_gib": if gib > 0.0 { json!(round(a.cpu.tokio_cores * a.wall / gib, 3)) } else { Value::Null },
+            "agents_cpu_s": agents_cpu_s.map(|c| round(c, 3)),
+            "cpu_s_per_gib_with_agents": match agents_cpu_s {
+                Some(c) if gib > 0.0 => json!(round((cpu_s + c) / gib, 3)),
+                _ => Value::Null,
+            },
         },
         "memory": {
             "rss_before": a.mem_before.rss,
@@ -1347,6 +1420,15 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn three_nodes_datagram_drop() {
+        let v = check_with(THREE, "datagram-drop", &["tcp.cc=\"reno\""]).await;
+        // The waits through the carrier and QUIC were sampled.
+        let w = &v["pairs"][0]["carrier"][0]["datagram_wait"];
+        assert!(w["samples"].as_u64().unwrap() > 0, "{w}");
+        assert!(w["quic"]["packets"].as_u64().unwrap() > 0, "{w}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn three_nodes_two_lanes() {
         let sc = parse(
             THREE,
@@ -1505,5 +1587,107 @@ mod tests {
         assert_eq!(tl.at(0, 5.0), 300.0);
         assert_eq!(tl.rate(&[0], 1.0, 2.0), 200.0);
         assert_eq!(median_range(&[3.0, 1.0, 2.0]), (2.0, 1.0, 3.0));
+    }
+
+    #[test]
+    fn kernel_runs_draw_client_ports() {
+        let mut sc = parse(
+            BOTH_WAYS,
+            &["node.0.tcp-stack=0.14".into(), "tcp.mtu=1500".into()],
+        )
+        .unwrap();
+        let (conns, _) = plan(&sc).unwrap();
+        assert_eq!(conns[0].client_port, CLIENT_PORT);
+        if crate::kernel::AVAILABLE {
+            sc.nodes[1].tcp_stack = Some(TcpStack::Kernel);
+            let (conns, per_node) = plan(&sc).unwrap();
+            assert!(conns[0].client_port >= CLIENT_PORT);
+            assert_eq!(conns[1].client_port, conns[0].client_port + 1);
+            assert_eq!(per_node[1][0].remote_port, conns[0].client_port);
+        }
+    }
+
+    /// Kernel nodes. They need the network namespaces of kernel-netns.sh,
+    /// which needs root, so they are ignored by default:
+    ///
+    /// ```text
+    /// export GP2PK_DIR=$PWD/target/gp2pk
+    /// cargo build --release -p smoltcp-experiments --features kernel
+    /// smoltcp-experiments/kernel-netns.sh up 2 --bin target/release/smoltcp-experiments
+    /// cargo test -p smoltcp-experiments --features kernel -- --ignored kernel_
+    /// smoltcp-experiments/kernel-netns.sh down
+    /// ```
+    #[cfg(all(feature = "kernel", target_os = "linux"))]
+    mod kernel_nodes {
+        use super::*;
+
+        /// One run at a time: each namespace's agent serves one.
+        static AGENTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+        fn kernel_of<'a>(c: &'a Value, end: &str) -> &'a Value {
+            let k = &c[end];
+            assert!(k.is_object(), "no {end}: {c}");
+            k
+        }
+
+        /// Both ends kernel, both directions, every byte checked.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "needs root: the namespaces of `kernel-netns.sh up 2` and GP2PK_DIR"]
+        async fn kernel_pair_stream_verified() {
+            let _one = AGENTS.lock().await;
+            let v = check_with(
+                BOTH_WAYS,
+                "stream",
+                &["node.0.tcp-stack=kernel", "node.1.tcp-stack=kernel"],
+            )
+            .await;
+            for c in v["connections"].as_array().unwrap() {
+                let k = kernel_of(c, "sender_kernel");
+                assert!(k["bytes_acked"].as_u64().unwrap() >= 2 << 20, "{k}");
+                assert_eq!(k["cc"], json!("cubic"));
+                kernel_of(c, "receiver_kernel");
+            }
+            let t = by_transfer(&v);
+            assert_eq!(t["up"]["bytes"], json!(2 << 20));
+            assert_eq!(t["down"]["bytes"], json!(2 << 20));
+        }
+
+        /// smoltcp 0.14 on one end, the kernel on the other, both ways.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "needs root: the namespaces of `kernel-netns.sh up 2` and GP2PK_DIR"]
+        async fn smoltcp_and_kernel_both_ways() {
+            let _one = AGENTS.lock().await;
+            let v = check_with(BOTH_WAYS, "stream", &["node.1.tcp-stack=kernel"]).await;
+            let stacks: Vec<&str> = v["nodes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|n| n["tcp_stack"].as_str().unwrap())
+                .collect();
+            assert_eq!(stacks, ["0.14", "kernel"]);
+            for c in v["connections"].as_array().unwrap() {
+                // The kernel end is b: the receiver of "up", the sender of
+                // "down".
+                let end = if c["from"] == json!("b") {
+                    "sender_kernel"
+                } else {
+                    "receiver_kernel"
+                };
+                kernel_of(c, end);
+            }
+        }
+
+        /// Both ends kernel over lossy datagrams: the kernel repairs.
+        #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+        #[ignore = "needs root: the namespaces of `kernel-netns.sh up 2` and GP2PK_DIR"]
+        async fn kernel_pair_lossy_datagram() {
+            let _one = AGENTS.lock().await;
+            let v = check_with(LOSSY, "datagram", &["tcp.stack=kernel"]).await;
+            let c = &v["connections"][0];
+            let k = kernel_of(c, "sender_kernel");
+            assert_eq!(k["cc"], json!("reno"));
+            assert!(k["retransmits"].as_u64().unwrap() > 0, "{k}");
+            assert!(v["mtu"].as_u64().unwrap() < 1500);
+        }
     }
 }

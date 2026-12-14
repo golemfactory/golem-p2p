@@ -12,6 +12,12 @@ publish = false
 name = "smoltcp-experiments"
 path = "src/main.rs"
 
+[features]
+# Kernel nodes in `sim` (`tcp.stack = "kernel"`): Linux's own TCP, in a
+# network namespace behind a TUN device (see kernel-netns.sh, which needs
+# root). Linux only; off by default.
+kernel = ["dep:tokio-tun", "dep:rustix", "dep:socket2"]
+
 [dependencies]
 golem-p2p = { workspace = true, features = ["http-directory"] }
 # The `sim` mode: all nodes of a scenario on a simulated network in this
@@ -56,3 +62,11 @@ toml = "1"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# The `kernel` feature: the TUN device of a kernel node, and the agent's
+# Unix socket (passing the TUN descriptor), sock_diag queries (the kernel's
+# TCP_INFO of every connection) and socket options.
+tokio-tun = { version = "1", optional = true }
+rustix = { version = "1.1", optional = true, features = ["net"] }
+socket2 = { version = "0.6", optional = true, features = ["all"] }

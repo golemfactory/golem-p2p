@@ -181,6 +181,16 @@ the first packet either node sends to the other.
   back on the stack as for `stream`. QUIC does not retransmit datagrams and
   drops the oldest received ones when its receive buffer (1.25 MB) is full;
   TCP repairs all loss. QUIC's congestion control applies to datagrams too.
+* `datagram-drop`: the same datagrams without waiting. A packet that finds
+  `carrier.queue` packets handed to QUIC and not yet sent (64 by default; a
+  byte limit counts packets of the MTU) is dropped, as by a device queue,
+  and the stack is never refused. TCP sees those drops as loss.
+
+Both datagram carriers sample their counters every millisecond and report
+how long the packets waited: in the carrier (its queue, and the writer
+waiting for room in QUIC's send buffer) and in QUIC's send buffer until
+QUIC sent them in a DATAGRAM frame (`datagram_wait` of each carrier, see
+Output).
 
 With `carrier.lanes = N` (stream carriers only) each pair has N streams, and
 a TCP connection's stream is fixed by its position among the pair's
@@ -231,6 +241,89 @@ node is refused (a `[[node]]`'s `tcp-cc` sets one node apart), as are the
 settings of the patched 0.14 build (`patches/`). 0.8.1 receives each packet in a mutable buffer, so the node
 copies it once.
 
+### Linux's TCP as a node
+
+`tcp.stack = "kernel"` (or `tcp-stack = "kernel"` of one `[[node]]`) runs
+the Linux kernel's TCP instead of smoltcp on that node: the run's
+connections are ordinary kernel sockets, and their IP packets cross a TUN
+device. It needs Linux, a build with the `kernel` feature (off by default)
+and network namespaces made by `kernel-netns.sh`; a build without the
+feature refuses such a scenario with a message saying so.
+
+    cargo build --release -p smoltcp-experiments --features kernel
+    export GP2PK_DIR=$PWD/gp2pk TMPDIR=...   # a directory for the agents
+    smoltcp-experiments/kernel-netns.sh up 2 \
+        --bin target/release/smoltcp-experiments --cpus 0,2,4,6,8,10,12,14
+    target/release/smoltcp-experiments sim \
+        --scenario smoltcp-experiments/scenarios/pair.toml --set tcp.stack=kernel
+    smoltcp-experiments/kernel-netns.sh down
+
+`kernel-netns.sh` is the only part that needs root (it uses `sudo`; the
+tool never does). `up N` makes the namespaces `gp2pk0` to `gp2pkN-1`. In
+namespace K it makes a persistent TUN device `gp2pkK` (in the namespace,
+owned by the calling user, without packet information or virtio header,
+no offloads), gives it node K's default address (`10.99.0.K+1/16`) and
+brings it up, turns IPv6 off and sets `net.ipv4.tcp_no_metrics_save = 1`
+(each run starts without what earlier connections left); nothing else
+differs from the kernel's defaults. Then it starts `smoltcp-experiments
+kernel-agent` in the namespace as the calling user. `set K|all KEY=VALUE`
+changes the device's MTU, its queue length (`txqueuelen`), its queue
+discipline (`qdisc`: built in or already loaded; the script never loads a
+module), `tcp_rmem`, `tcp_wmem` and the congestion control (one the kernel
+has); `set all defaults` restores what `up` found. `down` stops the
+agents, deletes the devices and namespaces, and shows that none is left.
+
+A run with kernel nodes, for each of them:
+
+1. `sim` connects to the agent's Unix socket in `$GP2PK_DIR` and sends the
+   node's plan (address, MTU, its connections, Nagle, and the congestion
+   control of `tcp.cc` or `tcp-cc`: `reno` or `cubic`; `none`, the
+   default, leaves the namespace's own, Cubic unless `set cc=` changed it);
+2. the agent checks the device's MTU (a smaller one is an error; with a
+   larger one the sockets' MSS is clamped to the run's MTU, so a datagram
+   carrier works on a device of 1500) and address, listens on the servers'
+   ports, opens the TUN device (the device exists, is up and has its
+   address before any process attaches to it; the agent attaches after its
+   listeners exist), and passes the descriptor to `sim` (`SCM_RIGHTS`),
+   closing its own copy;
+3. at the start the agent runs the workload (the same bulk and request
+   semantics as a smoltcp node; with `run.verify` every byte is checked)
+   on tokio sockets in its own process and reports the bytes received
+   every 10 ms; `sim` moves the packets between the descriptor and the
+   carriers: a packet read from the device goes to the node owning its
+   destination address, on the lane of its connection, and packets from
+   the carriers are written to the device. With a carrier that pushes back
+   (`stream`, `datagram`), a packet that finds its queue full is held and
+   the device is not read until there is room: the back-pressure is per
+   device, not per peer. Between the packets it writes, `sim` reads what
+   the kernel sent in answer;
+4. a sender stops writing at the end of its transfer, waits until its
+   socket's send queue is empty (the kernel's figures are taken then),
+   closes its side and waits for the FIN to be acknowledged; a receiver
+   reads to the end. Sockets still open at the stop are reset.
+
+A kernel connection reports what a smoltcp one does (the packets are read at
+the device as for smoltcp: retransmissions are counted, but not classified
+as fast or timeout, and no RTO is emulated) and adds the kernel's own
+figures, `sender_kernel` and `receiver_kernel`: TCP_INFO from sock_diag
+(retransmissions, timeouts and their time, D-SACK duplicates, reordering,
+congestion control, congestion window, RTT, delivery and pacing rate, the
+time limited by the receive window and by the send buffer, windows,
+autotuned buffers), sampled every `run.sample` for maxima and a `series`.
+The node's `kernel` field has the agent's report: the device's settings,
+the namespace's TCP settings, the difference of `/proc/net/netstat` and
+`/proc/net/snmp` over the run (e.g. `TcpExt.TCPLossProbes`,
+`TcpExt.TCPSpuriousRTOs`), the device's counters (`tx_dropped`: packets the
+device dropped because its queue was full) and the queue discipline's,
+the agent's CPU time and memory, and `pump`, the packets `sim` moved and
+how long it held the device. `cpu.agents_cpu_s` and
+`cpu.cpu_s_per_gib_with_agents` add the agents to the process's CPU time;
+the kernel's work for the packets `sim` writes into a device is already in
+`sim`'s.
+
+Ports: with a kernel node, client ports start at a random number per run,
+so a new run does not meet the previous run's connections in TIME_WAIT.
+
 `tcp.poll-tick` (both versions) replaces smoltcp's timers by a fixed tick:
 the stack is polled when packets arrive or the workload moves data, and
 every tick, as yagna's VPN does (250 ms), so a retransmission or a delayed
@@ -259,18 +352,18 @@ workers = 2           # simulator threads
 spin-us = 0           # simulator spin before a packet is due (0: sleep only)
 
 [tcp]                 # all nodes
-stack = "0.14"        # smoltcp version: "0.14" or "0.8.1"
+stack = "0.14"        # "0.14", "0.8.1" (smoltcp) or "kernel" (Linux)
 mtu = 1500            # IP MTU (MSS = MTU - 40); datagram carrier: lowered
 buffer = "4MiB"       # receive and transmit buffer of every socket
 # rx-buffer, tx-buffer to set them separately
-cc = "none"           # "none", "reno", "cubic" (0.14 only)
+cc = "none"           # "none", "reno", "cubic" (0.14 and kernel)
 nagle = true
 ack-delay = "10ms"    # or "off"
 # poll-tick = "250ms" # poll on packets and this tick, not smoltcp's timers
 checksums = true
 
 [carrier]
-kind = "stream"       # "stream", "stream-drop", "datagram"
+kind = "stream"       # "stream", "stream-drop", "datagram", "datagram-drop"
 queue = "256KiB"      # per pair and direction: bytes or packets ("1024p")
 lanes = 1             # streams per pair, or "per-connection"
 
@@ -362,10 +455,17 @@ main fields:
 * `pairs`: per node and peer, QUIC's view of the connection (RTT, congestion
   window, packets sent and lost; RTT and window sampled during the run),
   DATAGRAM frames sent and received, the datagrams dropped (`unsent`: QUIC's
-  send buffer dropped them; `lost`: sent but not received by the peer's
-  QUIC; `receiver`: dropped from the peer's full receive buffer), and the
-  carrier of each lane (packets, queue high-water marks, drops, packets too
-  large for a datagram);
+  send buffer dropped them or still held them at the end; `lost`: sent but
+  not received by the peer's QUIC; `receiver`: dropped from the peer's full
+  receive buffer or still there at the end; `discarded`: read but empty or
+  larger than the MTU), and the carrier of each lane (packets, queue
+  high-water marks, drops, packets too large for a datagram, packets
+  `datagram-drop` dropped (`send_dropped`), and for the datagram carriers
+  `datagram_wait`: the samples, and per queue (`carrier`, `quic`) the
+  packets with a measured wait, those still waiting at the end and the
+  mean, median, 90th and 99th percentile and largest wait, to the
+  millisecond; also the most and mean packets QUIC held unsent and the
+  least room it reported);
 * `nodes`: per node, its smoltcp version (`tcp_stack`), socket buffer
   bytes, the poll loop's busy and idle time, and per lane the packets,
   refused transmit tokens and drops;
@@ -406,6 +506,14 @@ again on smoltcp 0.8.1 over each carrier, the lossy transfer on 0.8.1 over
 the stream and datagram carriers, and a 0.8.1 node and a 0.14 node sending
 to each other, over the stream carrier and over a lossy datagram carrier.
 
+With `--features kernel`, three ignored tests run kernel nodes; they need
+the namespaces (`kernel-netns.sh up 2`) and `GP2PK_DIR`: two kernel nodes
+sending to each other over the stream carrier, every byte checked; a
+smoltcp 0.14 node and a kernel node sending to each other; and two kernel
+nodes (Reno) over a datagram carrier with 1 % loss:
+
+    cargo test -p smoltcp-experiments --features kernel -- --ignored kernel_
+
 ### The measurement matrix
 
 `docs/tcp-over-quic-results.md` has the measurements made with this mode,
@@ -434,3 +542,22 @@ assembler fix, `shipped-fixes` and `patched-fixes` with those two and the
 retransmit fix (`patches/README.md`).
 An interrupted table resumes where it stopped. The tables take between 5
 minutes (G) and an hour and a half (B).
+
+`docs/kernel-tcp-over-quic.md` has the kernel's TCP on one or both ends
+(tables `KD`, `KC`, `K1` to `K8` and `K3L`; `KD` is the datagram carrier
+against the stream, one connection). Their cells name the namespaces'
+settings as a fourth part (`matrix.py cells` prints it after the command
+line), which `run` applies with `kernel-netns.sh set all defaults ...`
+before each cell; `shipped` and `patched` have to be built with
+`--features kernel`, and the namespaces have to be up (two of them):
+
+    export GP2PK_DIR=... TMPDIR=...
+    smoltcp-experiments/kernel-netns.sh up 2 --bin PATH --cpus 0,2,4,6,8,10,12,14
+    python3 smoltcp-experiments/matrix.py run K1 results-K1.jsonl \
+        --cpus 0,2,4,6,8,10,12,14 --bin shipped=PATH --bin patched=PATH
+    python3 smoltcp-experiments/matrix.py summary results-K1.jsonl \
+        steady k_retx k_rto tun_drops cpu_all_gib
+    smoltcp-experiments/kernel-netns.sh down
+
+The agents should run from a copy of the binary that is not rebuilt while
+they run.

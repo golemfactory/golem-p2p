@@ -1,0 +1,884 @@
+//! The agent of a kernel node (`smoltcp-experiments kernel-agent`): runs in
+//! the node's network namespace as the normal user, started by
+//! `kernel-netns.sh up`, and serves `sim`'s runs one at a time.
+//!
+//! Per run it opens the TUN device, listens, passes the device to `sim`,
+//! runs the node's workload on kernel sockets from the start time `sim`
+//! gives, and at the stop sends each connection's result with the kernel's
+//! TCP_INFO and the namespace's counters. Sockets still open at the stop
+//! are reset (`SO_LINGER` 0), so that none outlives the run; connections
+//! that finished stay in TIME_WAIT as usual (client ports differ per run).
+
+use std::{
+    collections::{BTreeMap, HashMap},
+    net::{SocketAddr, SocketAddrV4},
+    os::fd::{AsFd, OwnedFd},
+    path::PathBuf,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context, bail};
+use golem_p2p_sim::stats::{CpuMeter, Memory};
+use serde_json::{Value, json};
+use tokio::{
+    io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader, Lines},
+    net::{
+        TcpListener, TcpSocket, TcpStream, UnixListener, UnixStream,
+        unix::{OwnedReadHalf, OwnedWriteHalf},
+    },
+    sync::{oneshot, watch},
+};
+
+use super::{
+    KernelTcp,
+    diag::{self, Diag, Sock},
+    proto::{FromAgent, Open, ToAgent, read_line, send_fd, send_no_fd, write_line},
+};
+use crate::{
+    router::{ConnOutcome, Work},
+    spec,
+};
+
+#[derive(clap::Args, Debug, Clone)]
+pub struct AgentArgs {
+    /// The TUN device, in this process's network namespace.
+    #[arg(long)]
+    pub device: String,
+    /// The Unix socket to serve `sim` on.
+    #[arg(long)]
+    pub socket: PathBuf,
+    /// Write this process's ID here once the socket listens.
+    #[arg(long)]
+    pub pid_file: Option<PathBuf>,
+}
+
+/// Serves runs until killed.
+pub async fn run_agent(a: &AgentArgs) -> anyhow::Result<()> {
+    let _ = std::fs::remove_file(&a.socket);
+    let listener = UnixListener::bind(&a.socket)
+        .with_context(|| format!("listening on {}", a.socket.display()))?;
+    if let Some(p) = &a.pid_file {
+        std::fs::write(p, format!("{}\n", std::process::id()))?;
+    }
+    eprintln!(
+        "kernel agent: device {} on {}",
+        a.device,
+        a.socket.display()
+    );
+    loop {
+        let (s, _) = listener.accept().await?;
+        if let Err(e) = session(s, a).await {
+            eprintln!("kernel agent: run failed: {e:#}");
+        }
+    }
+}
+
+/// What the run's tasks share.
+struct Shared {
+    open: Open,
+    t0: Instant,
+    /// Bytes received, by connection.
+    received: Vec<AtomicU64>,
+    done: Vec<AtomicBool>,
+    /// The kernel's view of each connection.
+    kernel: Mutex<Vec<Agg>>,
+}
+
+/// Samples of one connection.
+#[derive(Default)]
+struct Agg {
+    last: Option<Sock>,
+    /// The sender's final word (everything acknowledged), or the
+    /// receiver's at the end of its data.
+    fin: Option<Sock>,
+    samples: u64,
+    cwnd_max: u32,
+    delivery_max: u64,
+    snd_wnd_max: u32,
+    rcv_wnd_max: u32,
+    unacked_max: u32,
+    notsent_max: u32,
+    mem_max: [u32; 9],
+    series: Vec<[f64; 5]>,
+}
+
+impl Shared {
+    fn at(&self, t: Instant) -> Option<f64> {
+        Some((t.saturating_duration_since(self.t0).as_secs_f64() * 1e6).round() / 1e6)
+    }
+
+    fn key(&self, i: usize) -> (SocketAddrV4, SocketAddrV4) {
+        let p = &self.open.conns[i];
+        (
+            SocketAddrV4::new(self.open.addr, p.local_port),
+            SocketAddrV4::new(p.peer_addr, p.remote_port),
+        )
+    }
+
+    fn record(&self, i: usize, s: &Sock, fin: bool) {
+        let mut k = self.kernel.lock().expect("poisoned");
+        let a = &mut k[i];
+        if let Some(info) = &s.info {
+            a.samples += 1;
+            a.cwnd_max = a.cwnd_max.max(info.snd_cwnd);
+            a.delivery_max = a.delivery_max.max(info.delivery_rate);
+            a.snd_wnd_max = a.snd_wnd_max.max(info.snd_wnd);
+            a.rcv_wnd_max = a.rcv_wnd_max.max(info.rcv_wnd);
+            a.unacked_max = a.unacked_max.max(info.unacked);
+            a.notsent_max = a.notsent_max.max(info.notsent_bytes);
+            if let Some(m) = s.mem {
+                for (x, y) in a.mem_max.iter_mut().zip(m) {
+                    *x = (*x).max(y);
+                }
+            }
+            if !fin {
+                let t = Instant::now().saturating_duration_since(self.t0);
+                a.series.push([
+                    (t.as_secs_f64() * 1e3).round() / 1e3,
+                    f64::from(info.snd_cwnd),
+                    f64::from(info.rtt_us) / 1e3,
+                    f64::from(info.total_retrans),
+                    f64::from(info.unacked),
+                ]);
+            }
+            a.last = Some(s.clone());
+            if fin {
+                a.fin = Some(s.clone());
+            }
+        } else if a.last.is_none() {
+            a.last = Some(s.clone());
+        }
+    }
+
+    fn kernel_tcp(&self, i: usize) -> Option<KernelTcp> {
+        let k = self.kernel.lock().expect("poisoned");
+        let a = &k[i];
+        let s = a.fin.as_ref().or(a.last.as_ref())?;
+        let mib = |b: u64| b as f64 / f64::from(1u32 << 20);
+        let ms = |us: u64| (us as f64 / 1e3 * 10.0).round() / 10.0;
+        let mut t = KernelTcp {
+            cc: s.cc.clone().unwrap_or_default(),
+            state: diag::STATES
+                .get(usize::from(s.state))
+                .unwrap_or(&"?")
+                .to_string(),
+            samples: a.samples,
+            cwnd_max: a.cwnd_max,
+            delivery_rate_max_mib_s: mib(a.delivery_max),
+            snd_wnd_max: a.snd_wnd_max,
+            rcv_wnd_max: a.rcv_wnd_max,
+            unacked_max: a.unacked_max,
+            notsent_max: a.notsent_max,
+            rmem_alloc_max: a.mem_max[0],
+            rcvbuf_max: a.mem_max[1],
+            sndbuf_max: a.mem_max[3],
+            wmem_queued_max: a.mem_max[5],
+            series: a.series.clone(),
+            ..KernelTcp::default()
+        };
+        if let Some(i) = &s.info {
+            t.retransmits = u64::from(i.total_retrans);
+            t.bytes_retrans = i.bytes_retrans;
+            t.bytes_sent = i.bytes_sent;
+            t.bytes_acked = i.bytes_acked;
+            t.bytes_received = i.bytes_received;
+            t.data_segs_out = u64::from(i.data_segs_out);
+            t.data_segs_in = u64::from(i.data_segs_in);
+            t.dsack_dups = u64::from(i.dsack_dups);
+            t.reord_seen = u64::from(i.reord_seen);
+            t.rcv_ooopack = u64::from(i.rcv_ooopack);
+            t.rto_timeouts = u64::from(i.total_rto);
+            t.rto_recoveries = u64::from(i.total_rto_recoveries);
+            t.rto_time_ms = u64::from(i.total_rto_time_ms);
+            t.rtt_ms = ms(u64::from(i.rtt_us));
+            t.rttvar_ms = ms(u64::from(i.rttvar_us));
+            t.min_rtt_ms = ms(u64::from(i.min_rtt_us));
+            t.rto_ms = ms(u64::from(i.rto_us));
+            t.cwnd = i.snd_cwnd;
+            // 0x7fffffff (TCP_INFINITE_SSTHRESH): never set.
+            t.ssthresh = (i.snd_ssthresh < 0x7fff_ffff).then_some(i.snd_ssthresh);
+            t.snd_mss = i.snd_mss;
+            t.rcv_mss = i.rcv_mss;
+            t.reordering = i.reordering;
+            t.delivery_rate_mib_s = (mib(i.delivery_rate) * 1e3).round() / 1e3;
+            t.pacing_rate_mib_s = (mib(i.pacing_rate) * 1e3).round() / 1e3;
+            t.busy_ms = ms(i.busy_us);
+            t.rwnd_limited_ms = ms(i.rwnd_limited_us);
+            t.sndbuf_limited_ms = ms(i.sndbuf_limited_us);
+            t.snd_wnd = i.snd_wnd;
+            t.rcv_wnd = i.rcv_wnd;
+        }
+        Some(t)
+    }
+
+    /// One look at connection `i` now (`fin`: as its final state).
+    fn look(&self, diag: &mut Diag, i: usize, fin: bool) -> Option<Sock> {
+        let (l, r) = self.key(i);
+        let s = diag.lookup(l, r).ok().flatten()?;
+        self.record(i, &s, fin);
+        Some(s)
+    }
+}
+
+/// The device's counters (`/sys/class/net/<dev>/statistics`).
+fn dev_stats(dev: &str) -> BTreeMap<String, i64> {
+    let mut out = BTreeMap::new();
+    if let Ok(dir) = std::fs::read_dir(format!("/sys/class/net/{dev}/statistics")) {
+        for e in dir.flatten() {
+            if let (Some(n), Ok(v)) = (
+                e.file_name().to_str().map(str::to_string),
+                std::fs::read_to_string(e.path()),
+            ) && let Ok(v) = v.trim().parse()
+            {
+                out.insert(n, v);
+            }
+        }
+    }
+    out
+}
+
+fn read_trim(path: &str) -> Option<String> {
+    std::fs::read_to_string(path)
+        .ok()
+        .map(|s| s.trim().replace('\t', " "))
+}
+
+/// `tc -s -j qdisc show dev <dev>` (unprivileged).
+async fn qdisc(dev: &str) -> Value {
+    let dev = dev.to_string();
+    let o = tokio::task::spawn_blocking(move || {
+        std::process::Command::new("tc")
+            .args(["-s", "-j", "qdisc", "show", "dev", &dev])
+            .output()
+    })
+    .await;
+    match o {
+        Ok(Ok(o)) if o.status.success() => serde_json::from_slice(&o.stdout).unwrap_or(Value::Null),
+        _ => Value::Null,
+    }
+}
+
+/// The root queue discipline's entry.
+fn root_qdisc(v: &Value) -> Option<&Value> {
+    v.as_array()?
+        .iter()
+        .find(|q| q["root"] == json!(true))
+        .or_else(|| v.as_array()?.first())
+}
+
+/// The kernel settings that matter here, as the namespace has them.
+fn sysctls() -> BTreeMap<String, String> {
+    const IPV4: &[&str] = &[
+        "tcp_rmem",
+        "tcp_wmem",
+        "tcp_congestion_control",
+        "tcp_available_congestion_control",
+        "tcp_allowed_congestion_control",
+        "tcp_sack",
+        "tcp_dsack",
+        "tcp_recovery",
+        "tcp_early_retrans",
+        "tcp_frto",
+        "tcp_rto_min_us",
+        "tcp_rto_max_ms",
+        "tcp_timestamps",
+        "tcp_window_scaling",
+        "tcp_adv_win_scale",
+        "tcp_moderate_rcvbuf",
+        "tcp_limit_output_bytes",
+        "tcp_notsent_lowat",
+        "tcp_autocorking",
+        "tcp_slow_start_after_idle",
+        "tcp_ecn",
+        "tcp_no_metrics_save",
+        "tcp_reordering",
+        "tcp_max_reordering",
+        "tcp_comp_sack_nr",
+        "tcp_pacing_ss_ratio",
+        "tcp_pacing_ca_ratio",
+        "tcp_tso_win_divisor",
+        "tcp_min_tso_segs",
+        "tcp_mtu_probing",
+    ];
+    const CORE: &[&str] = &[
+        "rmem_max",
+        "wmem_max",
+        "rmem_default",
+        "wmem_default",
+        "default_qdisc",
+        "netdev_max_backlog",
+    ];
+    let mut out = BTreeMap::new();
+    for k in IPV4 {
+        if let Some(v) = read_trim(&format!("/proc/sys/net/ipv4/{k}")) {
+            out.insert(format!("net.ipv4.{k}"), v);
+        }
+    }
+    for k in CORE {
+        if let Some(v) = read_trim(&format!("/proc/sys/net/core/{k}")) {
+            out.insert(format!("net.core.{k}"), v);
+        }
+    }
+    out
+}
+
+/// Opens the TUN device for passing on (as a plain descriptor).
+fn open_tun(dev: &str) -> anyhow::Result<OwnedFd> {
+    let tun = tokio_tun::Tun::builder()
+        .name(dev)
+        .build_one()
+        .with_context(|| {
+            format!("opening the TUN device {dev} (made by kernel-netns.sh up, owned by this user)")
+        })?;
+    let q: tokio_tun::TunQueue = tun.into();
+    Ok(q.into())
+}
+
+async fn session(s: UnixStream, a: &AgentArgs) -> anyhow::Result<()> {
+    let (rd, mut wr) = s.into_split();
+    let mut lines = BufReader::new(rd).lines();
+    let Some(ToAgent::Open(open)) = read_line(&mut lines).await? else {
+        bail!("expected the run's plan");
+    };
+    let mut open = *open;
+    let prepared = match prepare(&open, a).await {
+        Ok(p) => open_tun(&a.device).map(|fd| (p, fd)),
+        Err(e) => Err(e),
+    };
+    let ((listeners, info, before, mss_clamp), fd) = match prepared {
+        Ok(p) => p,
+        Err(e) => {
+            send_no_fd(&mut wr).await?;
+            write_line(&mut wr, &FromAgent::Failed(format!("{e:#}"))).await?;
+            return Ok(());
+        }
+    };
+    open.mss_clamp = mss_clamp;
+    send_fd(wr.as_ref(), fd.as_fd()).await?;
+    drop(fd);
+    write_line(&mut wr, &FromAgent::Ready(info)).await?;
+    let in_us = match read_line(&mut lines).await? {
+        Some(ToAgent::Start { in_us }) => in_us,
+        _ => return Ok(()),
+    };
+    let t0 = Instant::now() + Duration::from_micros(in_us);
+    run(open, listeners, before, t0, &a.device, &mut lines, &mut wr).await
+}
+
+/// The counters before the run.
+struct Before {
+    counters: BTreeMap<String, i64>,
+    dev: BTreeMap<String, i64>,
+    qdisc: Value,
+}
+
+async fn prepare(
+    open: &Open,
+    a: &AgentArgs,
+) -> anyhow::Result<(Vec<(u16, TcpListener)>, Value, Before, Option<u32>)> {
+    let dev = &a.device;
+    let mtu: usize = read_trim(&format!("/sys/class/net/{dev}/mtu"))
+        .and_then(|m| m.parse().ok())
+        .with_context(|| format!("no device {dev} in this namespace"))?;
+    // A device MTU above the run's (the datagram carrier's floor, say):
+    // the sockets' MSS is clamped to the run's MTU instead.
+    if mtu < open.mtu {
+        bail!(
+            "the TUN device {dev} has MTU {mtu}, the run needs {}: kernel-netns.sh set {} mtu={}",
+            open.mtu,
+            open.node,
+            open.mtu
+        );
+    }
+    let mss_clamp = (mtu > open.mtu).then(|| open.mtu as u32 - 40);
+    std::net::TcpListener::bind((open.addr, 0)).with_context(|| {
+        format!(
+            "namespace {dev} has no address {} (kernel-netns.sh up gives node K 10.99.0.(K+1))",
+            open.addr
+        )
+    })?;
+    let mut listeners = Vec::new();
+    let mut ports: Vec<u16> = open
+        .conns
+        .iter()
+        .filter(|c| !c.client)
+        .map(|c| c.local_port)
+        .collect();
+    ports.sort_unstable();
+    ports.dedup();
+    for port in ports {
+        let s = TcpSocket::new_v4()?;
+        s.set_reuseaddr(true)?;
+        if let Some(cc) = &open.cc {
+            rustix::net::sockopt::set_tcp_congestion(&s, cc)
+                .with_context(|| format!("congestion control {cc}"))?;
+        }
+        if let Some(m) = mss_clamp {
+            socket2::SockRef::from(&s).set_tcp_mss(m)?;
+        }
+        s.bind(SocketAddr::V4(SocketAddrV4::new(open.addr, port)))
+            .with_context(|| format!("listening on port {port}"))?;
+        listeners.push((port, s.listen(1024)?));
+    }
+    let q = qdisc(dev).await;
+    let info = json!({
+        "device": dev,
+        "mtu": mtu,
+        "mss_clamp": mss_clamp,
+        "tx_queue_len": read_trim(&format!("/sys/class/net/{dev}/tx_queue_len")),
+        "qdisc": root_qdisc(&q).map(|r| r["kind"].clone()),
+        "qdisc_options": root_qdisc(&q).map(|r| r["options"].clone()),
+        "kernel": read_trim("/proc/sys/kernel/osrelease"),
+        "sysctl": sysctls(),
+    });
+    let before = Before {
+        counters: diag::counters(),
+        dev: dev_stats(dev),
+        qdisc: q,
+    };
+    Ok((listeners, info, before, mss_clamp))
+}
+
+/// The run: the workload from `t0` until `Stop`, then the result.
+async fn run(
+    open: Open,
+    listeners: Vec<(u16, TcpListener)>,
+    before: Before,
+    t0: Instant,
+    dev: &str,
+    lines: &mut Lines<BufReader<OwnedReadHalf>>,
+    wr: &mut OwnedWriteHalf,
+) -> anyhow::Result<()> {
+    let n = open.conns.len();
+    let sh = Arc::new(Shared {
+        t0,
+        received: (0..n).map(|_| AtomicU64::new(0)).collect(),
+        done: (0..n).map(|_| AtomicBool::new(false)).collect(),
+        kernel: Mutex::new((0..n).map(|_| Agg::default()).collect()),
+        open,
+    });
+    let (stop_tx, stop_rx) = watch::channel(false);
+
+    // Servers: each accepted connection goes to the plan of its client
+    // port.
+    type Waiting = HashMap<(u16, SocketAddrV4), oneshot::Sender<TcpStream>>;
+    let waiting: Arc<Mutex<Waiting>> = Arc::default();
+    let mut accepted = Vec::new();
+    for p in &sh.open.conns {
+        if p.client {
+            accepted.push(None);
+        } else {
+            let (tx, rx) = oneshot::channel();
+            waiting.lock().expect("poisoned").insert(
+                (p.local_port, SocketAddrV4::new(p.peer_addr, p.remote_port)),
+                tx,
+            );
+            accepted.push(Some(rx));
+        }
+    }
+    let mut aux = Vec::new();
+    for (port, l) in listeners {
+        let waiting = waiting.clone();
+        aux.push(tokio::spawn(async move {
+            while let Ok((s, SocketAddr::V4(peer))) = l.accept().await {
+                if let Some(tx) = waiting.lock().expect("poisoned").remove(&(port, peer)) {
+                    let _ = tx.send(s);
+                }
+            }
+        }));
+    }
+
+    tokio::time::sleep_until(t0.into()).await;
+    let cpu = CpuMeter::start();
+    let tasks: Vec<_> = accepted
+        .into_iter()
+        .enumerate()
+        .map(|(i, acc)| tokio::spawn(conn(sh.clone(), i, acc, stop_rx.clone())))
+        .collect();
+    // TCP_INFO of every connection, sampled.
+    {
+        let sh = sh.clone();
+        let mut stop = stop_rx.clone();
+        aux.push(tokio::spawn(async move {
+            let Ok(mut d) = Diag::new() else { return };
+            let mut tick = tokio::time::interval(sh.open.sample);
+            tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+            loop {
+                tokio::select! {
+                    _ = tick.tick() => {}
+                    _ = stop.changed() => return,
+                }
+                let Ok(socks) = d.dump() else { continue };
+                for i in 0..sh.open.conns.len() {
+                    if sh.done[i].load(Ordering::Acquire) {
+                        continue;
+                    }
+                    let (l, r) = sh.key(i);
+                    if let Some(s) = socks
+                        .iter()
+                        .find(|s| s.local == Some(l) && s.remote == Some(r))
+                    {
+                        sh.record(i, s, false);
+                    }
+                }
+            }
+        }));
+    }
+    // The queue discipline's backlog, sampled.
+    let qmax = Arc::new(Mutex::new((0u64, 0u64)));
+    {
+        let qmax = qmax.clone();
+        let dev = dev.to_string();
+        let mut stop = stop_rx.clone();
+        aux.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = tokio::time::sleep(Duration::from_millis(250)) => {}
+                    _ = stop.changed() => return,
+                }
+                let q = qdisc(&dev).await;
+                if let Some(r) = root_qdisc(&q) {
+                    let mut m = qmax.lock().expect("poisoned");
+                    m.0 = m.0.max(r["qlen"].as_u64().unwrap_or(0));
+                    m.1 = m.1.max(r["backlog"].as_u64().unwrap_or(0));
+                }
+            }
+        }));
+    }
+
+    // Progress and `Done` until `Stop` (or `sim` goes away).
+    let mut sent = vec![0u64; n];
+    let mut done_sent = false;
+    let mut tick = tokio::time::interval(Duration::from_millis(10));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            l = read_line::<ToAgent>(lines) => match l {
+                Ok(Some(ToAgent::Stop)) | Ok(None) | Err(_) => break,
+                Ok(Some(_)) => {}
+            },
+            _ = tick.tick() => {}
+        }
+        let mut changed = Vec::new();
+        for (i, s) in sent.iter_mut().enumerate() {
+            let v = sh.received[i].load(Ordering::Relaxed);
+            if v != *s {
+                *s = v;
+                changed.push((i, v));
+            }
+        }
+        if !changed.is_empty() {
+            write_line(wr, &FromAgent::Progress(changed)).await?;
+        }
+        if !done_sent && sh.done.iter().all(|d| d.load(Ordering::Acquire)) {
+            done_sent = true;
+            write_line(wr, &FromAgent::Done).await?;
+        }
+    }
+    let wall = t0.elapsed().as_secs_f64();
+    let cpu = cpu.read();
+    let _ = stop_tx.send(true);
+    let mut conns = Vec::new();
+    for t in tasks {
+        conns.push(t.await.unwrap_or_default());
+    }
+    for t in aux {
+        t.abort();
+    }
+    for (i, c) in conns.iter_mut().enumerate() {
+        c.kernel = sh.kernel_tcp(i);
+    }
+    let counters = diag::delta(&before.counters, &diag::counters());
+    let devd = diag::delta(&before.dev, &dev_stats(dev));
+    let q = qdisc(dev).await;
+    let (qlen_max, backlog_max) = *qmax.lock().expect("poisoned");
+    let qd = |v: &Value, k: &str| root_qdisc(v).and_then(|r| r[k].as_i64()).unwrap_or(0);
+    let mem = Memory::now();
+    let report = json!({
+        "wall_s": (wall * 1e3).round() / 1e3,
+        "cpu_cores": (cpu.cores * 1e3).round() / 1e3,
+        "cpu_s": (cpu.cores * wall * 1e3).round() / 1e3,
+        "max_thread_cores": (cpu.max_thread_cores * 1e3).round() / 1e3,
+        "rss": mem.rss,
+        "counters": counters,
+        "device": devd,
+        "qdisc": {
+            "kind": root_qdisc(&q).map(|r| r["kind"].clone()),
+            "drops": qd(&q, "drops") - qd(&before.qdisc, "drops"),
+            "overlimits": qd(&q, "overlimits") - qd(&before.qdisc, "overlimits"),
+            "requeues": qd(&q, "requeues") - qd(&before.qdisc, "requeues"),
+            "packets": qd(&q, "packets") - qd(&before.qdisc, "packets"),
+            "qlen_max_sampled": qlen_max,
+            "backlog_max_sampled": backlog_max,
+            "after": root_qdisc(&q),
+        },
+    });
+    write_line(wr, &FromAgent::Result { conns, report }).await?;
+    Ok(())
+}
+
+/// One connection, until it finished its part and the stop came; the
+/// socket is reset at the stop if still open.
+async fn conn(
+    sh: Arc<Shared>,
+    i: usize,
+    accepted: Option<oneshot::Receiver<TcpStream>>,
+    mut stop: watch::Receiver<bool>,
+) -> ConnOutcome {
+    let p = sh.open.conns[i].clone();
+    let mut out = ConnOutcome {
+        slot: p.slot,
+        transfer: p.transfer,
+        index: p.index,
+        client: p.client,
+        sends: matches!(p.work, Work::Send { .. }),
+        ..ConnOutcome::default()
+    };
+    let mut stream: Option<TcpStream> = None;
+    {
+        let work = work(&sh, i, &mut out, &mut stream, accepted);
+        tokio::select! {
+            r = work => {
+                if let Err(e) = r {
+                    out.error.get_or_insert(e);
+                    out.done = true;
+                }
+            }
+            _ = stop.wait_for(|s| *s) => {}
+        }
+    }
+    sh.done[i].store(true, Ordering::Release);
+    let _ = stop.wait_for(|s| *s).await;
+    if !out.done && out.error.is_none() {
+        out.error = Some("not complete".into());
+    }
+    if let Some(s) = stream {
+        // No orphan may linger into the next run.
+        let _ = rustix::net::sockopt::set_socket_linger(&s, Some(Duration::ZERO));
+        drop(s);
+    }
+    out
+}
+
+const CHUNK: usize = 256 << 10;
+
+fn io_error(e: &std::io::Error) -> String {
+    match e.kind() {
+        std::io::ErrorKind::ConnectionReset => "connection reset".into(),
+        std::io::ErrorKind::ConnectionRefused => "connection refused".into(),
+        _ => e.to_string(),
+    }
+}
+
+/// The connection's work; `Err`: what went wrong (it is done then).
+async fn work(
+    sh: &Shared,
+    i: usize,
+    out: &mut ConnOutcome,
+    stream: &mut Option<TcpStream>,
+    accepted: Option<oneshot::Receiver<TcpStream>>,
+) -> Result<(), String> {
+    let p = &sh.open.conns[i];
+    let s = match accepted {
+        None => {
+            tokio::time::sleep_until((sh.t0 + p.start).into()).await;
+            out.connect_s = sh.at(Instant::now());
+            let sock = TcpSocket::new_v4().map_err(|e| e.to_string())?;
+            sock.set_reuseaddr(true).map_err(|e| e.to_string())?;
+            if let Some(cc) = &sh.open.cc {
+                rustix::net::sockopt::set_tcp_congestion(&sock, cc)
+                    .map_err(|e| format!("congestion control {cc}: {e}"))?;
+            }
+            if let Some(m) = sh.open.mss_clamp {
+                socket2::SockRef::from(&sock)
+                    .set_tcp_mss(m)
+                    .map_err(|e| format!("TCP_MAXSEG: {e}"))?;
+            }
+            sock.bind(SocketAddr::V4(SocketAddrV4::new(
+                sh.open.addr,
+                p.local_port,
+            )))
+            .map_err(|e| format!("bind: {e}"))?;
+            sock.connect(SocketAddr::V4(SocketAddrV4::new(
+                p.peer_addr,
+                p.remote_port,
+            )))
+            .await
+            .map_err(|e| format!("connect: {}", io_error(&e)))?
+        }
+        Some(rx) => rx.await.map_err(|_| "never accepted".to_string())?,
+    };
+    out.established_s = sh.at(Instant::now());
+    let _ = s.set_nodelay(sh.open.nodelay);
+    let s = stream.insert(s);
+    let end = sh.t0 + p.end;
+    let mut diag = Diag::new().map_err(|e| e.to_string())?;
+    match p.work {
+        Work::Send { amount } => {
+            out.first_s = out.established_s;
+            let mut remaining = amount;
+            let mut buf = vec![0u8; CHUNK];
+            // The pattern of `buf` starts at stream offset `filled`.
+            let mut filled = 0u64;
+            let mut offset = 0u64;
+            if sh.open.verify {
+                spec::fill(&mut buf, 0);
+            }
+            while remaining > 0 && Instant::now() < end {
+                match tokio::time::timeout_at(end.into(), s.writable()).await {
+                    Err(_) => break,
+                    Ok(r) => r.map_err(|e| io_error(&e))?,
+                }
+                if offset - filled >= CHUNK as u64 {
+                    filled = offset;
+                    if sh.open.verify {
+                        spec::fill(&mut buf, filled);
+                    }
+                }
+                let from = (offset - filled) as usize;
+                let n = (CHUNK - from).min(usize::try_from(remaining).unwrap_or(usize::MAX));
+                match s.try_write(&buf[from..from + n]) {
+                    Ok(k) => {
+                        offset += k as u64;
+                        out.bytes += k as u64;
+                        remaining -= k as u64;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+                    Err(e) => return Err(io_error(&e)),
+                }
+            }
+            // Wait until everything written is acknowledged: the kernel's
+            // last word on the connection. Then the FIN; done when it is
+            // acknowledged (as smoltcp's sender: FIN-WAIT-2 or TIME-WAIT).
+            loop {
+                match sh.look(&mut diag, i, true) {
+                    Some(k) if k.wqueue > 0 => {}
+                    _ => break,
+                }
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
+            s.shutdown().await.map_err(|e| io_error(&e))?;
+            wait_fin_acked(sh, &mut diag, i).await?;
+            out.last_s = sh.at(Instant::now());
+            out.done = true;
+        }
+        Work::Receive => {
+            let mut buf = vec![0u8; CHUNK];
+            let mut last: Option<Instant> = None;
+            loop {
+                let n = s.read(&mut buf).await.map_err(|e| io_error(&e))?;
+                let now = Instant::now();
+                if n == 0 {
+                    break;
+                }
+                if sh.open.verify
+                    && let Some(at) = spec::mismatch(&buf[..n], out.bytes)
+                {
+                    out.error
+                        .get_or_insert_with(|| format!("received data differs at offset {at}"));
+                }
+                out.bytes += n as u64;
+                sh.received[i].store(out.bytes, Ordering::Relaxed);
+                if let Some(l) = last {
+                    let gap = now.saturating_duration_since(l);
+                    if gap > sh.open.stall {
+                        out.stalls += 1;
+                        if out.stall_gaps.len() < 20 {
+                            let ms = (gap.as_secs_f64() * 1e4).round() / 10.0;
+                            out.stall_gaps.push((sh.at(now).unwrap_or(0.0), ms));
+                        }
+                    }
+                    out.stall_max_ms = out.stall_max_ms.max(gap.as_secs_f64() * 1e3);
+                }
+                last = Some(now);
+                if out.first_s.is_none() {
+                    out.first_s = sh.at(now);
+                }
+                out.last_s = sh.at(now);
+            }
+            sh.look(&mut diag, i, true);
+            s.shutdown().await.map_err(|e| io_error(&e))?;
+            out.done = true;
+        }
+        Work::Requester {
+            every,
+            request,
+            response,
+        } => {
+            let req = vec![0x5a; request];
+            let mut buf = vec![0u8; CHUNK];
+            let mut next = Instant::now();
+            while next < end {
+                tokio::time::sleep_until(next.into()).await;
+                let sent = Instant::now();
+                if sent.saturating_duration_since(next) > Duration::from_millis(1) {
+                    out.late_requests += 1;
+                }
+                s.write_all(&req).await.map_err(|e| io_error(&e))?;
+                let mut got = 0;
+                while got < response {
+                    let n = s.read(&mut buf).await.map_err(|e| io_error(&e))?;
+                    if n == 0 {
+                        return Err("the responder closed".into());
+                    }
+                    got += n;
+                    out.bytes += n as u64;
+                }
+                out.latencies_ms.push(sent.elapsed().as_secs_f64() * 1e3);
+                next += every;
+                let now = Instant::now();
+                while next <= now {
+                    next += every;
+                }
+            }
+            sh.look(&mut diag, i, true);
+            s.shutdown().await.map_err(|e| io_error(&e))?;
+            wait_fin_acked(sh, &mut diag, i).await?;
+            out.done = true;
+        }
+        Work::Responder { request, response } => {
+            let mut buf = vec![0u8; CHUNK];
+            let answer = vec![0xa5; CHUNK];
+            let mut pending = 0usize;
+            loop {
+                let n = s.read(&mut buf).await.map_err(|e| io_error(&e))?;
+                if n == 0 {
+                    break;
+                }
+                out.bytes += n as u64;
+                pending += n;
+                let mut to_send = 0;
+                while pending >= request {
+                    pending -= request;
+                    to_send += response;
+                }
+                while to_send > 0 {
+                    let k = to_send.min(CHUNK);
+                    s.write_all(&answer[..k]).await.map_err(|e| io_error(&e))?;
+                    to_send -= k;
+                }
+            }
+            sh.look(&mut diag, i, true);
+            s.shutdown().await.map_err(|e| io_error(&e))?;
+            out.done = true;
+        }
+    }
+    Ok(())
+}
+
+/// Until this end's FIN is acknowledged (FIN-WAIT-2, TIME-WAIT or gone).
+async fn wait_fin_acked(sh: &Shared, diag: &mut Diag, i: usize) -> Result<(), String> {
+    loop {
+        let (l, r) = sh.key(i);
+        match diag.lookup(l, r) {
+            Ok(Some(k)) if k.state != diag::FIN_WAIT2 && k.state != diag::TIME_WAIT => {}
+            Ok(_) => return Ok(()),
+            Err(e) => return Err(e.to_string()),
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
