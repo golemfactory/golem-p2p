@@ -1050,7 +1050,7 @@ level in any cell (QUIC repairs its losses).
   and duplicates: 2 500 against 900 at 0.1 %, 90 ms; 10.5 against 12.2
   MiB/s and 14 000 duplicates against none at 0.01 %, 36 ms).
 
-**The ACK direction** (the coordinator's question; ACK datagrams' wait in
+**The ACK direction** (ACK datagrams' wait in
 QUIC's send buffer, 99th percentile and largest, ms, and the ACK
 direction's QUIC congestion window at the end, KiB):
 

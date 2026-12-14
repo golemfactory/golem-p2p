@@ -3,7 +3,7 @@
 Status: measurements, 2026-12-14. Step 7 of `tcp-over-quic-proposal.md`:
 the cases of `tcp-over-quic-results.md` again with the TCP stack that
 yagna's VPN ships, smoltcp 0.8.1 (the crates.io package `ya-smoltcp` 0.1.0),
-next to smoltcp 0.14.0, as the evidence for item 6 of the proposal (moving
+next to smoltcp 0.14.0, as the evidence for item 5 of the proposal (moving
 the VPN to current smoltcp). Same tool, method and conditions as the
 results document; every 0.8.1 cell stands next to the published 0.14 cell
 of the same id. *Measured* marks what the runs show, *inferred* what is

@@ -1,9 +1,39 @@
 # TCP over QUIC: goal and proposal
 
-Status: proposal, 2026-12-14. Nothing here changes yagna or the exe unit. It
-says what we want to achieve with TCP carried over golem-p2p, what the
-measurements showed, what we still have to learn, and how the network
-simulator is used to learn it.
+Status: proposal, 2026-12-14, third version. New in it: TCP in datagrams
+measured with loss recovery that works (section 3.4), the Linux kernel's TCP
+on the stream (section 3.5), and section 6 rewritten around both. The
+kernel on the datagram carrier is still being measured. Nothing here changes
+yagna or the exe unit. It says what we want to achieve with TCP carried over
+golem-p2p, what the measurements showed, what we still have to learn, and
+how the network simulator is used to learn it.
+
+**In short.**
+
+* The shipped VPN is slow for two reasons of our own making, and the path
+  is neither. The requestor's send budget of 512 KiB limits the upload
+  (14 MiB/s at 36 ms). A queue of 1024 frames that drops when it is full
+  limits the download (6.5 MiB/s). In a replica with a real Linux kernel as
+  the VM, waiting instead of dropping alone brings the download to
+  28 MiB/s, and a larger budget and windows bring the upload to the link's
+  rate (section 3.5).
+* The case to design for is a clean path, where packets are lost only when
+  a sender sends faster than the path carries. There one TCP connection
+  reaches the rate of a 1 Gbit/s link through either carrier: a QUIC
+  stream, or QUIC datagrams once TCP's loss recovery works (sections 3.2
+  and 3.4).
+* The two carriers differ in which library has to change. The stream needs
+  QUIC windows of many MiB, which the QUIC library as shipped cannot hold;
+  without them it gives 11 MiB/s at 90 ms. Datagrams need nothing from the
+  QUIC library (93 MiB/s at 90 ms as shipped) but a TCP stack with
+  SACK-based loss recovery. smoltcp does not have it, and the smoltcp 0.8.1
+  the VPN ships fails on datagrams altogether.
+* QUIC's default congestion control (Cubic) stays, and the TCP stack on our
+  side runs without its own. Random loss is a stress case; there QUIC's
+  congestion control decides the rate on either carrier.
+* Open before a choice of carrier is final: the kernel's TCP on datagrams
+  (every VPN connection ends in the VM's kernel), several TCP connections
+  on one pair of nodes in datagrams, and a real network.
 
 ## 1. Goal
 
@@ -177,10 +207,17 @@ At 150 ms QUIC's Cubic overshoots at the start and had not recovered after
 default windows TCP in a stream gives 28.3, 11.4 and 6.8 MiB/s at 36, 90 and
 150 ms, which is the QUIC stream window again. Datagrams start slowly: the
 packets QUIC loses while it finds the link's rate are TCP segments, and
-smoltcp repairs such a burst only by timeouts of a second or more.
+smoltcp as it is repairs such a burst only by timeouts of a second or more.
+Section 3.4 measures datagrams again with that repaired.
 
-**With loss, only the stream with BBR is usable.** 1 Gbit/s link, 16 MiB
-windows, BBR in QUIC, no congestion control in smoltcp:
+**Random loss: a stress case.** A path normally loses packets because a
+sender sends faster than the path carries, and congestion control answers
+that by slowing down. Loss at a fixed random rate, whatever the sender does,
+is the exception (radio links, faulty equipment). These tables show what
+happens when it is there; they are not the case to design for. With QUIC's
+default Cubic every carrier is then slow. With BBR in QUIC the stream stays
+fast. 1 Gbit/s link, 16 MiB windows, BBR in QUIC, no congestion control in
+smoltcp, smoltcp as it is:
 
 | Round trip | Loss | Stream | Dropping queue (1024 packets) | Datagrams |
 |---|---|---|---|---|
@@ -198,12 +235,11 @@ windows, BBR in QUIC, no congestion control in smoltcp:
 * Congestion control in smoltcp on top of a stream only costs. The stream
   hides every loss, so Reno never has a reason to slow down, but it opens
   slowly: 3.2 MiB/s against 56.5 at 90 ms with 1 % loss.
-* TCP in datagrams fails because of smoltcp's loss recovery, not because of
-  datagrams as such: it keeps four out-of-order ranges, resends one segment
-  per fast retransmit and otherwise waits a second and resends the whole
-  window. An experimental patch with SACK-based recovery brought datagrams
-  to the stream's rate at 0.1 % loss (100 MiB/s at 36 ms, 63 at 90 ms) but
-  only to 3.2 and 1.2 MiB/s at 1 %, where the stream gives 90 and 57.
+* TCP in datagrams fails here because of smoltcp's loss recovery, not
+  because of datagrams as such: it keeps four out-of-order ranges, resends
+  one segment per fast retransmit and otherwise waits a second and resends
+  the whole window. Section 3.4 repeats these cases with SACK-based
+  recovery added.
 
 **A dropping queue works only while it never drops.** At 90 ms without any
 loss on the link, with 16 MiB TCP buffers: 111 MiB/s through the stream that
@@ -298,31 +334,238 @@ The upload is the same on both smoltcp versions to the third digit, and it
 falls to 5.6 MiB/s at 90 ms and 3.3 at 150 ms. The download figure needs a
 sender with congestion control (smoltcp 0.14 with Cubic stood in for the
 VM's Linux kernel), so the close match may be partly chance; the cause is
-inferred for the real VPN, not measured there.
+inferred for the real VPN, not measured there. Section 3.5 repeats the
+replica with a real kernel as the VM.
 
 **What the old fork carries.** One fix over upstream 0.8.1, which upstream
 has had since 0.13.1. An upgrade touches 38 lines in yagna and 164 in the
 relay stack library, where the real work is.
 
+### 3.4 TCP in datagrams, with loss recovery that works
+
+Measured on 2026-12-14 in 645 runs. The full tables, commands and limits
+are in `docs/datagram-carrier.md`. Section 3.2 found datagrams slow because
+of smoltcp's loss recovery, not because of datagrams. This section measures
+them with that repaired. The configuration, called *chosen* below:
+
+* each IP packet travels as one QUIC datagram, at most 1161 bytes, which
+  fits the smallest packet QUIC may send on any path;
+* when QUIC's datagram buffer is full the carrier waits and makes TCP wait;
+  nothing is dropped on our side;
+* smoltcp 0.14 without congestion control, with 32 out-of-order ranges in
+  its receiver (a build option; the default is 4) and an experimental patch
+  to its sender that resends exactly the segments the receiver's SACK
+  reports missing;
+* QUIC's default congestion control (Cubic) alone sets the rate.
+
+One TCP connection, 1 Gbit/s link, 32 MiB TCP buffers, median of three
+runs. *Stream* is the stream carrier with 32 MiB QUIC windows on the patched
+QUIC library, the best case of section 3.2:
+
+| | Stream | Datagrams, smoltcp as it is | Datagrams, chosen |
+|---|---|---|---|
+| Average over 12 s, 36 ms, MiB/s | 107 | 76.7 | 103 |
+| Average over 12 s, 90 ms | 98.8 | 66.5 | 91.7 |
+| Average over 12 s, 250 ms | 77.6 | 57.9 | 70.8 |
+| Average over 60 s, 90 ms | 108 | 95.4 | 105 |
+| Steady rate, 90 ms | 111 | 108 | 108 |
+| 10 Gbit/s link, 90 ms | 272 | 318 | 317 |
+| TCP timeouts per run | 0 | 1 to 3 | 0, in some cells 1 |
+| Data sent twice, 90 ms, MiB | 0 | 96 | 65 |
+| TCP's round trip on the 90 ms path, median | 269 ms | 110 ms | 108 ms |
+| The same on a 100 Mbit/s link | 2.6 s | 449 ms | 458 ms |
+| CPU seconds per GiB, 90 ms | 16.6 | 21.4 | 20.4 |
+| Peak memory of the process, MiB | 141 | 87 | 84 |
+
+**On a clean path the chosen configuration reaches the link's rate**, at
+every round trip from 5 to 250 ms, and holds it over 60 s. Over the first
+12 s it is 4 to 7 % behind the stream at 36 and 90 ms. The difference is
+the start: without congestion control TCP sends its whole window at once,
+the link's queue drops what it cannot hold, and TCP sends that part again.
+With a TCP buffer of about the path's size (bandwidth times round trip,
+plus the link's queue: 16 MiB at 90 ms) the resent data falls from 65 to
+18 MiB and the average rises to 95 MiB/s. smoltcp as it is has one to three
+timeouts in every run, each a second of silence.
+
+**It needs no change in the QUIC library.** Datagrams are not subject to a
+stream window, so the limit of section 3.1 does not apply. On the library
+as shipped, with QUIC's default settings and a 16 MiB TCP buffer, the
+chosen configuration carried 102 and 103 MiB/s at 36 ms and 93 and 94 at
+90 ms (two runs each, a probe outside the tables), where TCP in a stream
+gives 28.3 and 11.4.
+
+**TCP's own delay stays near the path's.** In a stream, TCP's whole window
+waits inside QUIC, and TCP measures that as its round trip: 269 ms on a
+90 ms path, 2.6 s on a 100 Mbit/s link. In datagrams the only queue of ours
+is QUIC's datagram buffer. TCP keeps it full, so its size is a delay: on a
+20 Mbit/s path the default of 1 MiB adds 430 ms to every round trip.
+256 KiB adds 107 ms there and costs no rate on the fast path.
+
+**Packet size.** A fixed size of 1161 bytes is the only safe choice with
+the QUIC library as it is. When the link's packet size fell from 1500 to
+1400 bytes during a transfer, the datagram carrier did not notice (91.6
+MiB/s against 91.8), while the stream carrier ran at a quarter of its rate
+for the rest of the run. Letting the datagram size follow the path (1413
+bytes) closed the connection in 5 of 6 runs: the library takes the losses
+of the starting burst for a path that no longer carries large packets.
+Sending the packets that do not fit on a stream instead works (105 MiB/s
+at 36 ms).
+
+**What did not matter**: the minimum retransmission timeout (one second,
+the default, is right; lower values add needless resends under loss), the
+delayed ACK, the direction of the transfer, and the size of the small
+queue in front of QUIC.
+
+**Where it is weaker than the stream.**
+
+* *A receiver that cannot keep up.* When the receiving node reads
+  datagrams slower than they arrive, QUIC drops them after having
+  acknowledged them, so QUIC's congestion control never sees it, and TCP
+  without congestion control resends at full speed: 0.9 to 23 MiB/s where
+  the reader could take 24 or 60. With Cubic in smoltcp the same reader is
+  followed (21.9 of 23.8 MiB/s), but Cubic in smoltcp costs two thirds of
+  the rate on a clean path (30 MiB/s on average at 90 ms, against 92). A
+  stream only slows the sender in this case.
+* *Random loss* (the stress case). With QUIC's Cubic both carriers carry
+  what Cubic allows: 1.95 and 1.62 MiB/s (stream, chosen) at 36 ms with
+  0.1 % loss, 1.07 and 0.82 at 90 ms. With BBR the stream stays fast and
+  datagrams do not: 70.0 against 15.9 at 90 ms with 0.1 %, 86.0 against
+  3.1 at 36 ms with 1 %.
+* *The ACK direction.* TCP's ACKs travel as datagrams under the other
+  direction's QUIC congestion control. With 0.01 % loss, in 7 of 12 runs
+  that direction's window stayed small after an early loss, and in 3 of
+  them ACKs waited more than a second.
+* *CPU*: 17 to 21 against 16 to 17 seconds per GiB.
+* *The patch is an experiment.* A review of its first version found eight
+  defects; the corrected one has 13 tests and gives the same rates. A
+  version fit for production is estimated at 1500 to 2500 lines, and
+  smoltcp's receiver would also have to report more than one missing
+  range per ACK.
+
+**Faults in our own datagram code**, found on the way:
+
+* The QUIC library reports more free room in its datagram buffer than it
+  has (32 bytes per queued datagram). A carrier that trusts the figure
+  makes the library drop the oldest datagrams without a word: a 4 MiB
+  buffer carried 15.7 MiB/s with 127 000 to 182 000 dropped datagrams per
+  run. The tool's carrier now corrects for it.
+* The measuring tool itself slowed down with the length of a run. A first
+  version of the tables showed the datagram carrier losing half its rate
+  after 10 to 30 s; that was the tool, and every datagram cell was measured
+  again after the fix.
+* The experimental datagram path for VPN frames in the yagna fork (off by
+  default) drops a frame when more than 128 KiB wait in QUIC's buffer, and
+  it runs under smoltcp 0.8.1. Sections 3.3 and 3.5 show that neither
+  works: a drop in front of TCP is repaired by timeouts, and 0.8.1 stalls
+  on lost datagrams and sends no SACK on the connections it opens. This is
+  read from the source and from those measurements; that path itself was
+  not measured here.
+
+**Not measured for datagrams**: more than one TCP connection on a pair of
+nodes, a request next to a bulk transfer, reordered datagrams (a path that
+changes from the relay to a direct one), connections with idle periods, a
+real network, and the Linux kernel's TCP (section 3.5).
+
+### 3.5 The Linux kernel's TCP
+
+In progress, 2026-12-14. Every VPN connection ends in a Linux kernel, the
+VM's, and VM-to-VM traffic is kernel to kernel. A node of the simulated
+network can now be the real kernel (a TUN device in its own network
+namespace). Measured so far, in 122 cells: the kernel on the stream
+carriers. The kernel on the datagram carrier is being measured. Tables are
+in `docs/kernel-tcp-over-quic.md`.
+
+**The VPN as shipped, with a real kernel as the VM.** The requestor on
+smoltcp 0.8.1 with the VPN's settings, then the changes of section 6 one
+after another, each on top of the one before; MiB/s:
+
+| Direction | Round trip | Real VPN | As shipped | Waiting instead of dropping | 16 MiB send budget and windows |
+|---|---|---|---|---|---|
+| Upload | 36 ms | 14.3 | 12.8 | 12.7 | 110 |
+| Upload | 90 ms | | 5.00 | 5.05 | 110 |
+| Upload | 150 ms | | 3.33 | 3.32 | 90.3 |
+| Download | 36 ms | 6.5 | 7.50 | 28.2 | 73.5 |
+| Download | 90 ms | | 2.18 | 11.3 | 32.7 |
+| Download | 150 ms | | 4.99 | 5.56 | 7.74 |
+
+* The upload is the send budget of 512 KiB per round trip. Nothing is
+  dropped or resent.
+* The download is limited by the queue of 1024 frames. It dropped 111 to
+  1 758 packets per run, and the kernel repaired every burst by a timeout:
+  2 to 8 timeouts in each 12 s run, with gaps of 0.6 to 1.1 s.
+* The kernel has to use timeouts because of a defect in smoltcp 0.8.1:
+  when it opens a connection it offers SACK and then never sends a SACK
+  block. The kernel has agreed to SACK and waits for it, so it makes no
+  fast retransmission at all (cause read from the source, the missing SACK
+  blocks and fast retransmissions measured).
+* Waiting instead of dropping, with nothing else changed, gives 28.2 and
+  11.3 MiB/s at 36 and 90 ms without one retransmission. That is the
+  default QUIC stream window per round trip.
+* With a 16 MiB send budget and 16 MiB windows the upload reaches the
+  link. The download stops at 73.5 and 32.7 MiB/s: the VM's own send
+  buffer, which the kernel grows to 4 MiB at most with the VM image's
+  settings.
+* smoltcp 0.14 at the requestor on top of all this changes nothing.
+* BBR in QUIC on top lowers the upload on this clean path, from 110, 110
+  and 90 to 98, 59 and 48 MiB/s: it overfills the link's queue.
+
+**QUIC's repair does not disturb the kernel either.** In 96 runs with
+random loss on a stream the kernel had one timeout, which it recognised
+itself as needless and undid, and nine probes for a lost last packet.
+Every segment it resent repaired a drop at its own device.
+
+**A kernel cannot be made to wait.** smoltcp waits when the carrier is
+full. A kernel does not know about the carrier: when we stop taking
+packets, they collect in the queue of its network device, and when that is
+full they are dropped. The kernel repairs such drops well, by SACK, but
+its Cubic slows down for each. With a device queue of 500 packets, kernel
+to kernel with 32 MiB windows carried 15.0, 6.1 and 40.7 MiB/s at 36, 90
+and 150 ms, against 110, 110 and 90 with 10 000 packets.
+
+**A kernel sender starts slowly on top of QUIC.** Its slow start ends
+early, because the first bursts wait behind QUIC's own slow start and the
+kernel reads that delay as a full path. Kernel to kernel with 32 MiB
+windows the average over 12 s was 81, 80 and 56 MiB/s against steady
+rates of 110, 110 and 90.
+
 ## 4. What we do not know yet
 
+* How the Linux kernel's TCP behaves on the datagram carrier. It has its
+  own congestion control and good loss recovery, so it does not need what
+  smoltcp needs, but its packets are dropped at its device when we stop
+  taking them (section 3.5). Being measured.
+* Datagrams with more than one TCP connection on a pair of nodes: how they
+  share, and how long a small request waits next to a bulk transfer. With
+  reordered datagrams, which a change from the relay to a direct path can
+  cause; the experimental loss recovery does not tolerate reordering. Over
+  connections that last longer than 60 s or stay idle in between.
+* Whether smoltcp's authors would take SACK-based loss recovery, or whether
+  we would carry it in the fork.
 * Whether the QUIC library's limit on large stream windows (section 3.1) can
-  be fixed upstream, and what we do until then.
-* Whether BBR is safe as the congestion control. It is what makes lossy
-  paths usable, but its behaviour next to other traffic (other BBR flows,
-  Cubic flows, control messages) is not measured, and at 90 ms it lost 3 to
-  17 % of its own packets by overfilling the link's queue.
-* How the Linux kernel's TCP behaves over the stream. On the VPN path only
-  the requestor runs smoltcp; the other end is the kernel in the VM, and
-  VM-to-VM traffic is kernel to kernel. Every run so far had smoltcp on
-  both ends.
+  be fixed upstream. It decides how far the stream carrier can go.
+* Whether the starting burst is worth removing. Without congestion control
+  TCP sends its whole window at once and resends what the path drops (65
+  MiB at 90 ms with a 32 MiB buffer). The kernel avoids this by leaving
+  slow start when the round trip begins to grow; neither smoltcp nor the
+  QUIC library does. A TCP buffer of the path's size is the remedy
+  measured so far.
+* What a receiver that cannot keep up needs on the datagram carrier: a way
+  for its state to reach the sender, or congestion control in TCP that
+  costs less than smoltcp's does today (section 3.4).
+* Anything on a real network. Sections 3.1 to 3.5 are the simulator; the
+  real path of section 2 was reproduced for streams only.
+* BBR. It is not proposed. On a clean path it is slower than Cubic, because
+  it overfills the link's queue (section 3.5), and its behaviour next to
+  other traffic is not measured. It keeps a stream fast under random loss,
+  and nothing else does.
 * Why the exchange between two providers next to a requestor's uploads was
   uneven, and whether it evens out over a longer time.
-* TCP with jitter, reordering and 10 Gbit/s links; requests next to a bulk
-  transfer under loss; windows set differently on the two ends with TCP on
-  top; many idle TCP connections on one node.
-* Runs were 12 s long, three per case. With BBR under loss, runs of the
-  same case differ by up to 30 %, so smaller differences are not findings.
+* TCP with jitter; requests next to a bulk transfer under loss; windows set
+  differently on the two ends with TCP on top; many idle TCP connections on
+  one node.
+* Most runs were 12 s long, three per case. With BBR under loss, runs of
+  the same case differ by up to 30 %, so smaller differences are not
+  findings.
 
 ## 5. Method
 
@@ -340,7 +583,8 @@ that is off by default (`docs/simulated-network.md`).
 
 The steps, each ending in a table of results. Steps 1 to 4 are done for
 plain streams (section 3.1), steps 5 and 6 for smoltcp 0.14.0 (section
-3.2), and step 7 for the old smoltcp (section 3.3):
+3.2), step 7 for the old smoltcp (section 3.3) and step 9 for datagrams
+(section 3.4); step 8 is half done (section 3.5):
 
 1. golem-p2p streams alone on simulated paths of 36, 90 and 150 ms at
    1 Gbit/s, 10 Gbit/s and unlimited rate, with default and with large QUIC
@@ -360,102 +604,206 @@ plain streams (section 3.1), steps 5 and 6 for smoltcp 0.14.0 (section
    under loss.
 7. Steps 5 and 6 again with the smoltcp 0.8.1 fork that the VPN ships, for
    the comparison of the two versions.
-8. Open: the Linux kernel's TCP on one end and on both ends of the stream,
-   which is what the VPN path carries.
+8. The Linux kernel's TCP on one end and on both ends, which is what the
+   VPN path carries: a node of the simulated network that is the real
+   kernel, behind a TUN device in its own network namespace. Done for the
+   stream carriers and for the VPN's settings as shipped; in progress for
+   the datagram carrier.
+9. TCP in datagrams with loss recovery that works: one connection over
+   round trips of 5 to 250 ms, TCP buffer sizes, packet size policies, the
+   buffers TCP waits on, link rates, transfers of 60 s, random loss.
 
 ## 6. Proposal
 
 These are directions that follow from the measurements. Each says what it
-rests on. The open points of section 4 can still change them.
+rests on. The open points of section 4 can still change them. The case they
+are sized for is a clean path under QUIC's default congestion control.
+Items 1 to 3 do not depend on the carrier and come first. Item 4 is the
+choice of carrier. Items 5 to 9 follow from it.
 
-1. **Size windows by role.** The exe unit gets large windows by default
-   (QUIC stream, connection and send windows, and the TCP buffers of its
-   VPN stack), because it has one or a few connections. The requestor gets
-   them configurable per application, from a small set of presets chosen by
+1. **Never drop between TCP and the carrier; wait.** A drop there says
+   nothing about the path, it comes in bursts, and TCP repairs it by
+   timeouts. Measured without and with loss on the link, with smoltcp and
+   with a real kernel: a dropping queue never helped. With smoltcp and TCP
+   buffers larger than the queue it reduced 111 MiB/s to less than 1
+   (section 3.2). With the VPN's settings and a kernel as the VM, waiting
+   alone raised the download from 7.5 to 28.2 MiB/s at 36 ms and from 2.2
+   to 11.3 at 90 ms (section 3.5). This holds for both carriers: on a
+   stream the layer above waits for the stream, in datagrams it waits for
+   room in QUIC's datagram buffer. Larger TCP buffers and a dropping queue
+   cannot be combined, so this comes before item 2.
+
+   A kernel cannot be made to wait. Its packets collect wherever the VM's
+   traffic waits for us, and are dropped when that place is full. That
+   place has to hold a burst: in the simulator a device queue of 500
+   packets cost a kernel sender up to 94 % of its rate, and one of 10 000
+   packets did not (section 3.5).
+
+2. **Size windows by role.** The exe unit gets large windows by default,
+   because it has one or a few connections. The requestor gets them
+   configurable per application, from a small set of presets chosen by
    target throughput, each with a stated worst-case memory per connection.
    `docs/simulated-network.md`, section 8, has a first table of presets: 50
    Mbit/s (4 MB each way), 500 Mbit/s (24 MiB each way) and as fast as
    possible (64 MiB each way).
 
-   A receive window limits what the other side may send. A large window on
-   the exe unit therefore speeds up uploads to it, up to the requestor's
-   send window: with a default requestor that is 106 MiB/s at 90 ms.
-   Downloads to the requestor are limited by the requestor's own receive
-   window, so a requestor that wants fast downloads has to raise its own
-   setting.
+   Which windows these are depends on the carrier. On a stream: the QUIC
+   stream, connection and send windows and the TCP buffers, all together.
+   In datagrams: the TCP buffers only, since no QUIC window limits
+   datagrams. In both cases the requestor's send budget of 512 KiB is one
+   of them; it is what limits the upload today.
 
-   This needs the QUIC library fixed first (section 3.1). Without the fix
-   the stream window has to stay at about 2 MiB.
+   A receive window limits what the other side may send. A large window on
+   the exe unit therefore speeds up uploads to it, up to what the requestor
+   may send. Downloads to the requestor are limited by the requestor's own
+   receive window, so a requestor that wants fast downloads has to raise
+   its own setting.
 
    QUIC windows are ceilings and cost nothing while unused. The buffers of
    the user-space TCP stack are different: smoltcp allocates them in full
-   per TCP connection. A preset therefore has to state its memory per TCP
-   connection, and should be no larger than the path needs (11 MB fills
-   1 Gbit/s at 90 ms); more only adds delay (section 3.2).
+   per TCP connection (four connections with 16 MiB buffers: about 300
+   MiB). A preset therefore has to state its memory per TCP connection,
+   and should be about the path's size: bandwidth times round trip, plus
+   the queue of the slowest link, which is 9 MiB at 36 ms and 16 MiB at
+   90 ms on 1 Gbit/s. Less limits the rate. More adds delay on a stream,
+   and in datagrams it adds resent data at the start.
 
-2. **Keep the windows consistent.** The TCP send buffer, the TCP receive
-   buffer, the QUIC stream window and the QUIC send window each cap the
-   same transfer. Raising one without the others buys nothing. Whatever
-   sets them should set them together. Measured with TCP on top: a TCP
-   buffer of half the stream window gives 58 % of the rate, and one of
-   twice the stream window adds nothing.
+3. **Keep the windows consistent.** The TCP send buffer, the TCP receive
+   buffer and, on a stream, the QUIC stream window and the QUIC send
+   window each cap the same transfer. Raising one without the others buys
+   nothing. Whatever sets them should set them together. Measured with TCP
+   on top: a TCP buffer of half the stream window gives 58 % of the rate,
+   and one of twice the stream window adds nothing. The VM's end belongs
+   to the same chain: the VM image lets the kernel's send buffer grow to
+   4 MiB, and with everything else raised that is what stops the download
+   at 74 MiB/s at 36 ms and 33 at 90 ms (section 3.5).
 
-3. **Carry control and data on one connection, with a send window twice the
-   stream window.** That keeps control messages prompt next to a bulk
-   transfer (91 ms against 90 ms on an idle path), without the second
-   handshake and second congestion control that a separate connection
-   costs. Measured for plain streams, and with TCP as the bulk traffic
-   (section 3.2), where it also needs item 8.
+4. **The carrier: build both ways, and make datagrams the default only
+   when the conditions below are met.** On a clean path neither carrier is
+   faster (section 3.4). They differ in what they need and in how they
+   fail:
 
-4. **Do not drop between the TCP stack and a reliable carrier.** Where the
-   carrier is a stream, the layer above should wait instead of dropping,
-   because every drop there is repaired by TCP's retransmission timer.
-   Measured with and without loss on the link (section 3.2): a dropping
-   queue never helped, and with TCP buffers larger than the queue it
-   reduced 111 MiB/s to less than 1. Larger TCP buffers and a dropping
-   queue cannot be combined.
+   | | Stream | Datagrams |
+   |---|---|---|
+   | Clean path, 1 Gbit/s, 90 ms, over 60 s | 108 MiB/s | 105 MiB/s |
+   | On the QUIC library as shipped, 90 ms | 11 MiB/s | 93 MiB/s |
+   | Needs from the QUIC library | stream windows of many MiB, which close the connection today (section 3.1) | nothing for the clean path |
+   | Needs from the TCP stack | nothing; smoltcp 0.8.1 does | smoltcp 0.14 with SACK-based loss recovery, which has to be written |
+   | Data sent twice | none | the starting burst (18 to 65 MiB at 90 ms) |
+   | TCP's round trip on a 90 ms path | 269 ms | 108 ms |
+   | A receiver that cannot keep up | the sender slows down | datagrams are dropped and resent at full speed |
+   | Random loss, 0.1 % at 90 ms, QUIC's Cubic | 1.07 MiB/s | 0.82 MiB/s |
+   | The path's packet size falls | a quarter of the rate afterwards | no effect at 1161 bytes |
+   | CPU per GiB at 90 ms | 16.6 s | 20.4 s |
+   | Several TCP connections, several nodes | measured, shared fairly | not measured |
+   | A kernel as the TCP end | measured, undisturbed | being measured |
 
-5. **Carry TCP in streams, not in datagrams.** With smoltcp the stream is
-   as fast as plain QUIC on clean paths and the only usable carrier under
-   loss (section 3.2). Datagrams would need a TCP stack with much better
-   loss recovery than smoltcp has, and would still be behind at 1 % loss.
+   The stream is the carrier that works with what the VPN ships: with item
+   1 alone, and nothing else changed, it gives the default QUIC stream
+   window per round trip (28 MiB/s at 36 ms, 11 at 90 ms). It goes further
+   only with the QUIC library changed. Datagrams go to the link's rate on
+   the QUIC library as it is, and keep TCP's delay low, but they put the
+   whole work of loss recovery on the TCP stack, and the stack we ship
+   cannot do it.
 
-6. **Stop dropping first, then move the VPN to current smoltcp.** The
-   comparison is done (section 3.3). The smoltcp version does not limit
-   the VPN today, so an upgrade alone would not make it faster. The two
-   versions differ only where packets are lost in front of TCP, and there
-   0.14's one-second minimum timeout makes a dropping queue worse than it
-   is with 0.8.1. So the order is: replace the dropping queue by waiting
-   (item 4), which is independent of the version; then move to 0.14 when
-   the relay stack library is reworked. 0.14 is the maintained version,
-   has every fix the old fork carries, and is free of three defects that
-   0.8.1 shows as soon as packets are lost in front of it. The cost is in
-   the relay stack library, not in yagna.
+   Proposed: keep the stream as the carrier that always works, and as the
+   path for packets that do not fit a datagram, as the experimental
+   datagram path in the yagna fork already does. Make datagrams the
+   default for VPN traffic when all of this holds:
 
-7. **Report the stream window limit to the QUIC library's authors**, and
-   the coarse window updates that cost about 10 % on long paths. Both are
-   small changes there, and the first decides item 1. Two smaller findings
-   belong in the same report (the slow send buffer with many small writes,
-   and the dropped full-size datagrams), and one goes to smoltcp (the lost
-   fast retransmit).
+   * the kernel's TCP is measured on the datagram carrier and is not
+     worse than on the stream (in progress);
+   * the requestor runs smoltcp 0.14 (item 5);
+   * SACK-based loss recovery exists in a form fit for production (item
+     5);
+   * the datagram path waits instead of dropping (item 1) and corrects
+     for the QUIC library's count of free room (section 3.4);
+   * a receiver that cannot keep up no longer collapses the transfer
+     (section 4);
+   * several TCP connections on one pair are measured.
 
-8. **Give each TCP connection its own QUIC stream** inside the one
-   connection of the pair. This is not for speed: the rate and the sharing
-   are the same as with one stream. It keeps a small exchange from waiting
-   behind a bulk transfer (102 ms against 133 ms at the median, 111 against
-   178 ms at the 99th percentile), and it halves the longest stall of a
-   connection when many share a lossy path. The carrier then has to sort
-   packets by TCP connection, and the allowed number of streams per
-   connection has to cover the TCP connections of a pair.
+   If the QUIC library's limit on stream windows is fixed first, the
+   stream reaches the same rates with less work on our side, and the
+   choice is then between its higher delay and the datagram carrier's
+   weaker spots.
 
-9. **Run the TCP stack without its own congestion control when it rides on
-   a stream.** QUIC's congestion control is the only one that sees the
-   path. Which one QUIC should use is open: BBR is the only one that keeps
-   a lossy path usable (10 to 300 times Cubic's rate), and it is not yet
-   measured next to other traffic.
+5. **The TCP stack: move to smoltcp 0.14, then add loss recovery.** In a
+   stream that never drops, the version makes no difference, so an upgrade
+   alone would not make the VPN faster (section 3.3). It is needed for
+   datagrams, and it removes a defect that costs today: 0.8.1 offers SACK
+   when it opens a connection and never sends it, so a kernel sender
+   behind any drop falls back to timeouts (section 3.5). 0.14 is the
+   maintained version, has every fix the old fork carries, and is free of
+   three defects that 0.8.1 shows as soon as packets are lost in front of
+   it. The cost is in the relay stack library (164 lines), not in yagna
+   (38 lines).
+
+   On top of 0.14, datagrams need: SACK-based loss recovery in the sender
+   (an experimental patch of 730 lines with 13 tests exists; a version
+   fit for production is estimated at 1500 to 2500 lines), 32
+   out-of-order ranges in the receiver instead of 4 (a build option), and
+   a receiver that reports more than one missing range. The minimum
+   retransmission timeout stays at one second.
+
+6. **Congestion control: QUIC's default, and none in our TCP stack.**
+   QUIC's congestion control is the only one that sees the path, on either
+   carrier. Cubic in QUIC with no congestion control in smoltcp gave the
+   link's rate on every clean path measured. Reno or Cubic in smoltcp on
+   top costs a third to two thirds of the rate in datagrams (60 and 30
+   MiB/s at 90 ms against 92) and only costs on a stream (section 3.2). BBR
+   in QUIC is not proposed: on a clean path it is slower (the upload of
+   section 3.5 falls from 110 to 59 MiB/s at 90 ms), in datagrams it
+   collapses at 1 % loss, and its only gain is a stream under random loss.
+   The kernel in the VM keeps its own congestion control; we do not set
+   it.
+
+7. **Packet size.** In datagrams: a fixed size that fits QUIC's smallest
+   packet (an IP packet of 1161 bytes), and the stream for what does not
+   fit. Do not let the datagram size follow the path until the QUIC
+   library stops taking congestion loss for a change of the path (section
+   3.4). On a stream larger IP packets save CPU: 65535-byte packets cut
+   the CPU per byte by 11 to 28 % (section 3.2). In datagrams, QUIC's
+   datagram buffer at 256 KiB instead of 1 MiB: the same rate, and a
+   quarter of the delay on slow paths.
+
+8. **Control and data on one connection.** On a stream carrier with a
+   send window twice the stream window: that keeps control messages prompt
+   next to a bulk transfer (91 ms against 90 ms on an idle path), without
+   the second handshake and second congestion control that a separate
+   connection costs, and each TCP connection gets its own QUIC stream
+   inside the one connection of the pair. That is not for speed: the rate
+   and the sharing are the same as with one stream. It keeps a small
+   exchange from waiting behind a bulk transfer (102 ms against 133 ms at
+   the median, 111 against 178 ms at the 99th percentile). The carrier
+   then has to sort packets by TCP connection, and the allowed number of
+   streams per connection has to cover the TCP connections of a pair. In
+   datagrams the bulk data is in no stream and takes no send window, so
+   neither measure should be needed; that is inferred, not measured
+   (section 4).
+
+9. **Report what was found to the libraries' authors.** To the QUIC
+   library: the limit on large stream windows, which decides the stream
+   carrier; the coarse window updates that cost about 10 % on long paths;
+   the send buffer that slows down with many small writes; the count of
+   free room in the datagram buffer that is too large; the full-size
+   datagrams dropped when the path's packet size shrinks, and the queued
+   datagrams dropped then without a count; the detection of a shrunken
+   path that fires on congestion loss; no slow-start exit on delay in its
+   Cubic. To smoltcp: the fast retransmit lost when the device is busy,
+   and SACK-based loss recovery. Nothing has been sent yet.
+
+**Order of work**, as far as it does not depend on the choice of carrier:
+
+1. Waiting instead of dropping on the VPN's path, and the send budget and
+   windows by role (items 1 to 3). Gain measured in the replica, with
+   today's TCP stack and QUIC library: download from 7.5 to 28 MiB/s at
+   36 ms.
+2. smoltcp 0.14 in the relay stack library (item 5).
+3. Then either the QUIC library's window limit, which opens the stream
+   carrier to the link's rate, or loss recovery in smoltcp and the
+   conditions of item 4, which open the datagram carrier to it.
 
 Not proposed: more connections or more streams per pair of nodes to gain
-speed (item 8 is about waiting times and leaves the rate unchanged), a
-change of the congestion control before BBR is measured next to
-other traffic, and any change to yagna or the exe unit before the
-measurements are in.
+speed (item 8 is about waiting times and leaves the rate unchanged), BBR
+as the congestion control, a datagram size that follows the path, and any
+change to yagna or the exe unit before the measurements are in.
