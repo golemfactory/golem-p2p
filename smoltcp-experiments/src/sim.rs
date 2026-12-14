@@ -1,0 +1,1369 @@
+//! The `sim` mode: a whole scenario in this process. The nodes are
+//! golem-p2p endpoints on a simulated network (golem-p2p-sim), each with
+//! one smoltcp interface; their IP packets travel between them over the
+//! QUIC connection of each pair, by the scenario's carrier (`carrier.rs`);
+//! the scenario's TCP transfers run between the interfaces (`router.rs`).
+//!
+//! A run: start the simulator, bind one endpoint per node, connect every
+//! pair that has a transfer (unless `run.preconnect = false`), start the
+//! stacks, let the clients connect at their start times, wait until every
+//! connection finished (or the last transfer's end plus `run.grace`), then
+//! collect: per TCP connection the bytes, rates, time to the first byte,
+//! stalls and the TCP counters from the packets; per pair the QUIC
+//! statistics and what the carriers dropped; per run the simulator's
+//! counters, the CPU time and the peak memory. One JSON line per run on
+//! stdout, a summary for people on stderr.
+
+use std::{
+    collections::{BTreeSet, HashMap},
+    path::{Path, PathBuf},
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicU64, Ordering},
+    },
+    time::{Duration, Instant},
+};
+
+use anyhow::{Context as _, bail};
+use clap::Args;
+use golem_p2p::NodeId;
+use golem_p2p_sim::{
+    DEFAULT_PORT, SimNet, SimNode,
+    bulk::{jain, mib_s},
+    gns,
+    stats::{CpuMeter, CpuUse, Memory, QuicStats, SimSummary},
+};
+use serde::Serialize;
+use serde_json::{Value, json};
+use tokio::sync::{oneshot, watch};
+
+use crate::{
+    carrier::{CarrierStats, NodeShared},
+    link::FlowStats,
+    report::round,
+    router::{self, ConnOutcome, ConnPlan, Meter, NodeOutcome, NodePlan, Work},
+    scenario::{CarrierKind, Dir, Kind, Lanes, Scenario},
+};
+
+/// Arguments of `sim`.
+#[derive(Args, Debug, Clone)]
+pub struct SimArgs {
+    /// The scenario (TOML), see README.md and `scenarios/`.
+    #[arg(long)]
+    pub scenario: PathBuf,
+    /// Changes a value of the scenario: `key=value` with a dotted key, e.g.
+    /// `--set tcp.buffer=8MiB --set transfer.0.connections=4`. Repeatable,
+    /// applied in order.
+    #[arg(long = "set", value_name = "KEY=VALUE")]
+    pub sets: Vec<String>,
+    /// Runs of the scenario, each on a new simulated network.
+    #[arg(long, default_value_t = 1)]
+    pub repeat: u32,
+    /// Free text copied into the JSON lines (e.g. the cell of a matrix).
+    #[arg(long)]
+    pub label: Option<String>,
+}
+
+impl SimArgs {
+    pub fn load(&self) -> anyhow::Result<(Scenario, PathBuf)> {
+        crate::scenario::load(&self.scenario, &self.sets)
+    }
+}
+
+/// Runs the scenario `args.repeat` times; `Ok(false)` if a run did not
+/// complete or the simulator could not keep up.
+pub async fn run(args: &SimArgs) -> anyhow::Result<bool> {
+    let (sc, base) = args.load()?;
+    let mut all_ok = true;
+    let mut totals = Vec::new();
+    for rep in 0..args.repeat.max(1) {
+        let v = run_once(&sc, &base, rep, args.label.as_deref()).await?;
+        all_ok &= v["complete"] == json!(true) && v["valid"] == json!(true);
+        if let Some(t) = v["total"]["steady_mib_s"].as_f64() {
+            totals.push(t);
+        }
+        println!("{v}");
+        eprintln!("{}", human(&v));
+    }
+    if totals.len() > 1 {
+        let (med, lo, hi) = median_range(&totals);
+        eprintln!(
+            "{} runs: total steady {med:.1} MiB/s (median), range {lo:.1} .. {hi:.1}",
+            totals.len()
+        );
+    }
+    Ok(all_ok)
+}
+
+/// Median, minimum and maximum.
+pub fn median_range(v: &[f64]) -> (f64, f64, f64) {
+    let mut s = v.to_vec();
+    s.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
+    let n = s.len();
+    let med = if n % 2 == 1 {
+        s[n / 2]
+    } else {
+        (s[n / 2 - 1] + s[n / 2]) / 2.0
+    };
+    (med, s[0], s[n - 1])
+}
+
+/// The error of a connection that had data on its way at the deadline.
+const NOT_FINISHED: &str = "did not finish before the deadline";
+
+/// One TCP connection of the run.
+#[derive(Debug, Clone)]
+struct Planned {
+    slot: usize,
+    transfer: usize,
+    index: usize,
+    client: usize,
+    server: usize,
+    client_port: u16,
+    server_port: u16,
+    lane: u32,
+}
+
+/// First port of the servers (plus the transfer's index) and of the
+/// clients (plus the connection's slot).
+const SERVER_PORT: u16 = 5001;
+const CLIENT_PORT: u16 = 20000;
+
+fn plan(sc: &Scenario) -> anyhow::Result<(Vec<Planned>, Vec<Vec<ConnPlan>>)> {
+    let mut conns = Vec::new();
+    let mut per_node = vec![Vec::new(); sc.nodes.len()];
+    let mut pair_count: HashMap<(usize, usize), u32> = HashMap::new();
+    let addr = |i: usize| sc.nodes[i].addr.expect("addresses are filled in");
+    for (ti, t) in sc.transfers.iter().enumerate() {
+        let client = sc.node_index(&t.client).expect("checked");
+        let server = sc.node_index(&t.server).expect("checked");
+        let amount_total = t.amount.unwrap_or(u64::MAX);
+        for k in 0..t.connections {
+            let slot = conns.len();
+            let client_port = u16::try_from(usize::from(CLIENT_PORT) + slot)
+                .ok()
+                .filter(|p| *p < u16::MAX)
+                .ok_or_else(|| anyhow::anyhow!("too many connections"))?;
+            let server_port = u16::try_from(usize::from(SERVER_PORT) + ti)
+                .ok()
+                .filter(|p| *p < CLIENT_PORT)
+                .ok_or_else(|| anyhow::anyhow!("too many transfers"))?;
+            let n = pair_count
+                .entry((client.min(server), client.max(server)))
+                .or_insert(0);
+            let lane = match (sc.carrier.kind, sc.carrier.lanes) {
+                (CarrierKind::Datagram, _) => 0,
+                (_, Lanes::Fixed(l)) => *n % l,
+                (_, Lanes::PerConnection) => *n,
+            };
+            *n += 1;
+            let amount = if amount_total == u64::MAX {
+                u64::MAX
+            } else {
+                let per = amount_total / t.connections as u64;
+                per + if k == 0 {
+                    amount_total % t.connections as u64
+                } else {
+                    0
+                }
+            };
+            let (cw, sw) = match (t.kind, t.direction) {
+                (Kind::Bulk, Dir::Upload) => (Work::Send { amount }, Work::Receive),
+                (Kind::Bulk, Dir::Download) => (Work::Receive, Work::Send { amount }),
+                (Kind::Requests, _) => (
+                    Work::Requester {
+                        every: t.every,
+                        request: t.request,
+                        response: t.response,
+                    },
+                    Work::Responder {
+                        request: t.request,
+                        response: t.response,
+                    },
+                ),
+            };
+            let base = ConnPlan {
+                slot,
+                transfer: ti,
+                index: k,
+                peer: server,
+                peer_addr: addr(server),
+                lane,
+                client: true,
+                local_port: client_port,
+                remote_port: server_port,
+                start: t.start,
+                end: t.start + t.duration,
+                work: cw,
+            };
+            per_node[server].push(ConnPlan {
+                peer: client,
+                peer_addr: addr(client),
+                client: false,
+                local_port: server_port,
+                remote_port: client_port,
+                work: sw,
+                ..base.clone()
+            });
+            per_node[client].push(base);
+            conns.push(Planned {
+                slot,
+                transfer: ti,
+                index: k,
+                client,
+                server,
+                client_port,
+                server_port,
+                lane,
+            });
+        }
+    }
+    Ok((conns, per_node))
+}
+
+/// Received bytes per connection slot over time.
+#[derive(Debug, Default)]
+struct Timeline {
+    /// Seconds since the start of the run, and the bytes of every slot.
+    samples: Vec<(f64, Vec<u64>)>,
+}
+
+impl Timeline {
+    /// Bytes of `slot` at `t` (linear between samples).
+    fn at(&self, slot: usize, t: f64) -> f64 {
+        let s = &self.samples;
+        if s.is_empty() || t <= s[0].0 {
+            return 0.0;
+        }
+        let i = s.partition_point(|x| x.0 < t);
+        if i >= s.len() {
+            return s.last().expect("non-empty").1[slot] as f64;
+        }
+        let (t0, v0) = (s[i - 1].0, s[i - 1].1[slot] as f64);
+        let (t1, v1) = (s[i].0, s[i].1[slot] as f64);
+        if t1 <= t0 {
+            return v1;
+        }
+        v0 + (v1 - v0) * (t - t0) / (t1 - t0)
+    }
+
+    /// Bytes per second of `slots` together from `a` to `b`.
+    fn rate(&self, slots: &[usize], a: f64, b: f64) -> f64 {
+        if b <= a {
+            return 0.0;
+        }
+        slots
+            .iter()
+            .map(|&s| self.at(s, b) - self.at(s, a))
+            .sum::<f64>()
+            / (b - a)
+    }
+}
+
+/// QUIC's view of a pair's connection over the run (sampled).
+#[derive(Debug, Clone, Default, Serialize)]
+struct QuicSampled {
+    rtt_min_ms: f64,
+    rtt_max_ms: f64,
+    rtt_mean_ms: f64,
+    cwnd_max: u64,
+    samples: u64,
+}
+
+#[derive(Debug, Default)]
+struct QuicAgg {
+    rtt_min: f64,
+    rtt_max: f64,
+    rtt_sum: f64,
+    cwnd_max: u64,
+    n: u64,
+}
+
+/// Samples the receive meter and QUIC's RTT and window until `stop`.
+async fn sample(
+    t0: Instant,
+    every: Duration,
+    meter: Meter,
+    nodes: Vec<SimNode>,
+    agg: Arc<Mutex<HashMap<(usize, usize), QuicAgg>>>,
+    mut stop: watch::Receiver<bool>,
+) -> Timeline {
+    let mut tl = Timeline::default();
+    let read = |m: &Meter| m.iter().map(|a| a.load(Ordering::Relaxed)).collect();
+    let start = tokio::time::Instant::from_std(t0);
+    tokio::time::sleep_until(start).await;
+    tl.samples.push((0.0, read(&meter)));
+    let mut tick = tokio::time::interval_at(start + every, every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = stop.changed() => {}
+        }
+        let now = Instant::now();
+        tl.samples.push((
+            now.saturating_duration_since(t0).as_secs_f64(),
+            read(&meter),
+        ));
+        {
+            let mut agg = agg.lock().expect("poisoned");
+            for (i, n) in nodes.iter().enumerate() {
+                for c in n.endpoint().connections() {
+                    let q = QuicStats::of(c.iroh_connection());
+                    if q.rtt_ms <= 0.0 {
+                        continue;
+                    }
+                    let a = agg.entry((i, c.stable_id())).or_default();
+                    if a.n == 0 || q.rtt_ms < a.rtt_min {
+                        a.rtt_min = q.rtt_ms;
+                    }
+                    a.rtt_max = a.rtt_max.max(q.rtt_ms);
+                    a.rtt_sum += q.rtt_ms;
+                    a.cwnd_max = a.cwnd_max.max(q.cwnd);
+                    a.n += 1;
+                }
+            }
+        }
+        if *stop.borrow() {
+            return tl;
+        }
+    }
+}
+
+/// One side of a pair's QUIC connection at the end of the run.
+#[derive(Debug, Clone, Serialize)]
+struct PairSide {
+    node: String,
+    peer: String,
+    /// Connections this node has to the peer (more than one: both dialed
+    /// at once, and packets may take either).
+    connections: usize,
+    dialed: bool,
+    quic: QuicStats,
+    sampled: Option<QuicSampled>,
+    /// DATAGRAM frames sent and received.
+    datagram_frames_tx: u64,
+    datagram_frames_rx: u64,
+    stream_frames_tx: u64,
+    stream_frames_rx: u64,
+    /// Datagram carrier, the packets this node sent to the peer: handed to
+    /// QUIC but never sent (QUIC's send buffer dropped them), sent but not
+    /// received by the peer's QUIC (lost on the way: QUIC does not resend
+    /// datagrams), and received by the peer's QUIC but not by its carrier
+    /// (dropped from its full receive buffer).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    datagrams_dropped: Option<DatagramDrops>,
+    /// The carrier of each lane to the peer.
+    carrier: Vec<CarrierStats>,
+}
+
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+struct DatagramDrops {
+    unsent: u64,
+    lost: u64,
+    receiver: u64,
+}
+
+pub async fn run_once(
+    sc: &Scenario,
+    base: &Path,
+    rep: u32,
+    label: Option<&str>,
+) -> anyhow::Result<Value> {
+    let mut sc = sc.clone();
+    let topo = sc.network.topology(base)?;
+    sc.resolve_nodes(&topo)?;
+    let _ = Memory::reset_peak();
+    let mem_before = Memory::now();
+    let sim = SimNet::start(
+        topo,
+        gns::RtConfig {
+            workers: sc.network.workers.max(1),
+            spin: Duration::from_micros(sc.network.spin_us),
+            ..Default::default()
+        },
+    )?;
+    let mut nodes: Vec<SimNode> = Vec::new();
+    let mut shared: Vec<Arc<NodeShared>> = Vec::new();
+    let r = run_bound(&sc, &sim, &mut nodes, &mut shared, rep, label, mem_before).await;
+    for s in &shared {
+        s.shutdown();
+    }
+    let closing: Vec<_> = nodes
+        .iter()
+        .map(|n| {
+            let ep = n.endpoint().clone();
+            tokio::spawn(async move { ep.close().await })
+        })
+        .collect();
+    for c in closing {
+        let _ = tokio::time::timeout(Duration::from_secs(5), c).await;
+    }
+    drop(nodes);
+    let snap = tokio::task::spawn_blocking(move || sim.shutdown(Duration::from_secs(2)))
+        .await
+        .context("stopping the simulator")?;
+    let mut v = r?;
+    let summary = SimSummary::of(&snap);
+    v["valid"] = json!(summary.is_valid());
+    v["simulator"] = sim_json(&summary);
+    Ok(v)
+}
+
+fn sim_json(s: &SimSummary) -> Value {
+    json!({
+        "overload_drops": s.overload_drops,
+        "host_drops": s.host_drops,
+        "release_error_p50_us": round(s.release_error_p50_ns as f64 / 1e3, 1),
+        "release_error_p999_us": round(s.release_error_p999_ns as f64 / 1e3, 1),
+        "release_error_max_us": round(s.release_error_max_ns as f64 / 1e3, 1),
+        "directions": s.directions.iter().map(|d| json!({
+            "name": d.name,
+            "offered": d.offered_packets,
+            "delivered": d.delivered_packets,
+            "delivered_bytes": d.delivered_bytes,
+            "drops": d.drops,
+            "queue_max_packets": d.queue_max_packets,
+            "queue_max_bytes": d.queue_max_bytes,
+        })).collect::<Vec<_>>(),
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn run_bound(
+    sc: &Scenario,
+    sim: &SimNet,
+    nodes: &mut Vec<SimNode>,
+    shared: &mut Vec<Arc<NodeShared>>,
+    rep: u32,
+    label: Option<&str>,
+    mem_before: Memory,
+) -> anyhow::Result<Value> {
+    // Endpoints, each on its host (several on one host get their own
+    // ports).
+    let mut ports: HashMap<String, u16> = HashMap::new();
+    for (i, n) in sc.nodes.iter().enumerate() {
+        let host = n.host.clone().unwrap_or_else(|| n.name.clone());
+        let port = ports.entry(host.clone()).or_insert(DEFAULT_PORT);
+        let node = sim
+            .node(&host)
+            .port(*port)
+            .tuning(sc.tuning(i)?)
+            .bind()
+            .await
+            .with_context(|| format!("binding node {}", n.name))?;
+        *port += 1;
+        nodes.push(node);
+    }
+    let ids: Vec<NodeId> = nodes.iter().map(SimNode::node_id).collect();
+    let (conns, mut per_node) = plan(sc)?;
+    let pairs: BTreeSet<(usize, usize)> = conns
+        .iter()
+        .map(|c| (c.client.min(c.server), c.client.max(c.server)))
+        .collect();
+
+    // The QUIC connections, before the clock starts: the lower index
+    // dials, the other side waits until it sees the connection too.
+    let datagram = sc.carrier.kind == CarrierKind::Datagram;
+    let preconnect = sc.run.preconnect || datagram;
+    let handshake_start = Instant::now();
+    if preconnect {
+        let dials: Vec<_> = pairs
+            .iter()
+            .map(|&(a, b)| {
+                let ep = nodes[a].endpoint().clone();
+                let to = ids[b];
+                tokio::spawn(async move { ep.connect(to).await })
+            })
+            .collect();
+        for (d, (a, b)) in dials.into_iter().zip(&pairs) {
+            d.await?.with_context(|| {
+                format!("connecting {} to {}", sc.nodes[*a].name, sc.nodes[*b].name)
+            })?;
+        }
+        let deadline = Instant::now() + Duration::from_secs(10);
+        for &(a, b) in &pairs {
+            while !nodes[b]
+                .endpoint()
+                .connections()
+                .iter()
+                .any(|c| c.peer().contains(&ids[a]))
+            {
+                if Instant::now() > deadline {
+                    bail!(
+                        "{} does not see the connection from {}",
+                        sc.nodes[b].name,
+                        sc.nodes[a].name
+                    );
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        }
+    }
+    let handshake_s = handshake_start.elapsed().as_secs_f64();
+
+    // The interface MTU: the scenario's, and with datagrams at most the
+    // largest datagram at QUIC's initial path MTU (1200 bytes; path MTU
+    // discovery may raise the limit later and black-hole detection lower it
+    // back to that floor, never below), less one byte: when black-hole
+    // detection lowers the MTU, noq-proto drops every queued datagram that
+    // is not strictly smaller than the new limit (`drop_oversized`), so
+    // datagrams of exactly the floor would all be lost (up to its whole
+    // 1 MiB send buffer at once).
+    let mut mtu = sc.tcp.mtu;
+    let mut dgram_info = Vec::new();
+    if datagram {
+        for &(a, b) in &pairs {
+            let c = nodes[a]
+                .endpoint()
+                .connections()
+                .into_iter()
+                .find(|c| c.peer().contains(&ids[b]))
+                .ok_or_else(|| anyhow::anyhow!("no connection after connecting"))?;
+            let ic = c.iroh_connection();
+            let max = ic
+                .max_datagram_size()
+                .ok_or_else(|| anyhow::anyhow!("the peer does not accept datagrams"))?;
+            let path_mtu = usize::from(QuicStats::of(ic).mtu);
+            let floor = max
+                .saturating_sub(path_mtu.saturating_sub(1200))
+                .saturating_sub(1);
+            dgram_info.push(json!({
+                "pair": [sc.nodes[a].name, sc.nodes[b].name],
+                "max_datagram_size": max,
+                "path_mtu": path_mtu,
+                "floor": floor,
+            }));
+            mtu = mtu.min(floor);
+        }
+    }
+
+    // Carriers and stacks.
+    let limit = sc.carrier.limit()?;
+    for (i, n) in nodes.iter().enumerate() {
+        let s = NodeShared::new(
+            i,
+            n.endpoint().clone(),
+            ids.clone(),
+            sc.carrier.kind,
+            limit,
+            mtu,
+        );
+        if datagram {
+            s.start_datagram_readers();
+        } else {
+            s.start_accepting();
+        }
+        shared.push(s);
+    }
+    let slots = conns.len();
+    let meter: Meter = Arc::new((0..slots).map(|_| AtomicU64::new(0)).collect());
+    let (stop_tx, stop_rx) = watch::channel(false);
+    let t0 = Instant::now() + Duration::from_millis(100);
+    let mut stacks = Vec::new();
+    let mut dones = Vec::new();
+    for (i, s) in shared.iter().enumerate() {
+        let p = NodePlan {
+            addr: sc.nodes[i].addr.expect("filled in"),
+            tcp: sc.tcp_of(i),
+            mtu,
+            conns: std::mem::take(&mut per_node[i]),
+            verify: sc.run.verify,
+            stall: sc.run.stall,
+            seed: crate::rand_u64(),
+        };
+        let (done_tx, done_rx) = oneshot::channel();
+        dones.push(done_rx);
+        stacks.push(tokio::spawn(router::run(
+            s.clone(),
+            p,
+            t0,
+            meter.clone(),
+            stop_rx.clone(),
+            done_tx,
+        )));
+    }
+    let agg = Arc::new(Mutex::new(HashMap::new()));
+    let sampler = tokio::spawn(sample(
+        t0,
+        sc.run.sample,
+        meter.clone(),
+        nodes.clone(),
+        agg.clone(),
+        stop_rx.clone(),
+    ));
+    tokio::time::sleep_until(t0.into()).await;
+    let cpu = CpuMeter::start();
+
+    // Until every node is done, or the deadline.
+    let deadline = t0 + sc.end() + sc.run.grace;
+    let mut timed_out = false;
+    for d in dones {
+        if tokio::time::timeout_at(deadline.into(), d).await.is_err() {
+            timed_out = true;
+            break;
+        }
+    }
+    let wall = t0.elapsed().as_secs_f64();
+    let cpu_use = cpu.read();
+    let _ = stop_tx.send(true);
+    let mut outcomes: Vec<NodeOutcome> = Vec::new();
+    for s in stacks {
+        outcomes.push(s.await.context("a node's stack failed")?);
+    }
+    let tl = sampler.await.context("the sampler failed")?;
+    let mem = Memory::now();
+
+    // Per pair, both sides.
+    let agg = agg.lock().expect("poisoned");
+    let mut pair_sides = Vec::new();
+    for &(a, b) in &pairs {
+        for (me, peer) in [(a, b), (b, a)] {
+            let cs: Vec<_> = nodes[me]
+                .endpoint()
+                .connections()
+                .into_iter()
+                .filter(|c| c.peer().contains(&ids[peer]))
+                .collect();
+            let Some(c) = cs
+                .iter()
+                .max_by_key(|c| c.iroh_connection().stats().udp_tx.datagrams)
+            else {
+                continue;
+            };
+            let ic = c.iroh_connection();
+            let st = ic.stats();
+            let sampled = agg.get(&(me, c.stable_id())).map(|a| QuicSampled {
+                rtt_min_ms: round(a.rtt_min, 2),
+                rtt_max_ms: round(a.rtt_max, 2),
+                rtt_mean_ms: round(a.rtt_sum / a.n.max(1) as f64, 2),
+                cwnd_max: a.cwnd_max,
+                samples: a.n,
+            });
+            let carrier = shared[me]
+                .links()
+                .iter()
+                .filter(|l| l.peer == peer)
+                .map(|l| l.stats())
+                .collect();
+            pair_sides.push(PairSide {
+                node: sc.nodes[me].name.clone(),
+                peer: sc.nodes[peer].name.clone(),
+                connections: cs.len(),
+                dialed: c.direction() == golem_p2p::Direction::Outgoing,
+                quic: QuicStats::of(ic),
+                sampled,
+                datagram_frames_tx: st.frame_tx.datagram,
+                datagram_frames_rx: st.frame_rx.datagram,
+                stream_frames_tx: st.frame_tx.stream,
+                stream_frames_rx: st.frame_rx.stream,
+                datagrams_dropped: None,
+                carrier,
+            });
+        }
+    }
+    drop(agg);
+    if datagram {
+        let find = |a: &str, b: &str| {
+            pair_sides
+                .iter()
+                .find(|p| p.node == a && p.peer == b)
+                .map(|p| {
+                    let handed: u64 = p.carrier.iter().map(|c| c.packets_out).sum();
+                    let taken: u64 = p.carrier.iter().map(|c| c.packets_in).sum();
+                    (handed, taken, p.datagram_frames_tx, p.datagram_frames_rx)
+                })
+        };
+        let drops: Vec<Option<DatagramDrops>> = pair_sides
+            .iter()
+            .map(|p| {
+                let (handed, _, tx, _) = find(&p.node, &p.peer)?;
+                let (_, taken, _, rx) = find(&p.peer, &p.node)?;
+                Some(DatagramDrops {
+                    unsent: handed.saturating_sub(tx),
+                    lost: tx.saturating_sub(rx),
+                    receiver: rx.saturating_sub(taken),
+                })
+            })
+            .collect();
+        for (p, d) in pair_sides.iter_mut().zip(drops) {
+            p.datagrams_dropped = d;
+        }
+    }
+
+    Ok(assemble(
+        sc,
+        &conns,
+        &outcomes,
+        &tl,
+        pair_sides,
+        Assembly {
+            rep,
+            label,
+            mtu,
+            dgram_info,
+            handshake_s,
+            wall,
+            timed_out,
+            cpu: cpu_use,
+            mem_before,
+            mem,
+        },
+    ))
+}
+
+struct Assembly<'a> {
+    rep: u32,
+    label: Option<&'a str>,
+    mtu: usize,
+    dgram_info: Vec<Value>,
+    handshake_s: f64,
+    wall: f64,
+    timed_out: bool,
+    cpu: CpuUse,
+    mem_before: Memory,
+    mem: Memory,
+}
+
+/// The result of one connection, both ends together.
+#[derive(Debug, Clone, Serialize)]
+struct ConnResult {
+    transfer: String,
+    index: usize,
+    /// Who sends the data (bulk) or the requests.
+    from: String,
+    to: String,
+    lane: u32,
+    /// Client and server port.
+    ports: [u16; 2],
+    complete: bool,
+    error: Option<String>,
+    /// Bytes the sender handed to TCP and the receiver got.
+    bytes_sent: u64,
+    bytes_received: u64,
+    /// MiB/s: from `run.steady-from` of the transfer to its end, and from
+    /// the client's connect to its end. The end is the last byte received
+    /// for a transfer with an amount, else the transfer's end (data the
+    /// sender's TCP buffer still held then is not counted).
+    steady_mib_s: f64,
+    avg_mib_s: f64,
+    /// From the client's connect to the first byte at the receiver.
+    ttfb_ms: Option<f64>,
+    /// From the client's connect until a 0.5 s window reached 90 % of the
+    /// steady rate.
+    ramp_s: Option<f64>,
+    connect_s: Option<f64>,
+    last_s: Option<f64>,
+    /// Receiver: the longest gap without data, and the gaps over
+    /// `run.stall`.
+    stall_max_ms: f64,
+    stalls: u64,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    stall_gaps: Vec<(f64, f64)>,
+    /// Requests: completed, answer time percentiles, late requests.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    requests: Option<Value>,
+    /// TCP counters of the sending and the receiving end.
+    sender: Option<FlowStats>,
+    receiver: Option<FlowStats>,
+}
+
+/// Where the rates of a bulk connection are measured to (seconds since the
+/// start): the last byte received if the transfer has an amount, else the
+/// transfer's end (the sender stops writing then; what its TCP buffer still
+/// holds arrives later and is not counted). `None` if nothing arrived.
+fn measured_end(t: &crate::scenario::Transfer, last: Option<f64>) -> Option<f64> {
+    let last = last?;
+    Some(match t.amount {
+        Some(_) => last,
+        None => last.min((t.start + t.duration).as_secs_f64()),
+    })
+}
+
+fn pct(sorted: &[f64], q: f64) -> f64 {
+    if sorted.is_empty() {
+        return 0.0;
+    }
+    let i = ((sorted.len() - 1) as f64 * q).round() as usize;
+    sorted[i]
+}
+
+fn latency_json(lat: &[f64], late: u64) -> Value {
+    let mut s = lat.to_vec();
+    s.sort_by(|a, b| a.partial_cmp(b).expect("finite"));
+    json!({
+        "count": s.len(),
+        "late": late,
+        "p50_ms": round(pct(&s, 0.5), 2),
+        "p90_ms": round(pct(&s, 0.9), 2),
+        "p99_ms": round(pct(&s, 0.99), 2),
+        "max_ms": round(s.last().copied().unwrap_or(0.0), 2),
+        "over_200ms": s.iter().filter(|v| **v > 200.0).count(),
+        "over_1s": s.iter().filter(|v| **v > 1000.0).count(),
+    })
+}
+
+fn assemble(
+    sc: &Scenario,
+    conns: &[Planned],
+    outcomes: &[NodeOutcome],
+    tl: &Timeline,
+    pairs: Vec<PairSide>,
+    a: Assembly<'_>,
+) -> Value {
+    let find = |node: usize, slot: usize, client: bool| -> Option<&ConnOutcome> {
+        outcomes[node]
+            .conns
+            .iter()
+            .find(|c| c.slot == slot && c.client == client)
+    };
+    let f = sc.run.steady_from;
+    let mut results = Vec::new();
+    for p in conns {
+        let t = &sc.transfers[p.transfer];
+        let cl = find(p.client, p.slot, true);
+        let sv = find(p.server, p.slot, false);
+        let (snd, rcv, snd_i, rcv_i) = match (t.kind, t.direction) {
+            (Kind::Bulk, Dir::Download) => (sv, cl, p.server, p.client),
+            _ => (cl, sv, p.client, p.server),
+        };
+        let errors: Vec<String> = [cl, sv]
+            .iter()
+            .flatten()
+            .filter_map(|c| c.error.clone())
+            .collect();
+        let bytes_sent = snd.map_or(0, |c| c.bytes);
+        let bytes_received = rcv.map_or(0, |c| c.bytes);
+        let done = cl.is_some_and(|c| c.done) && sv.is_some_and(|c| c.done);
+        let bulk = t.kind == Kind::Bulk;
+        let complete = done && errors.is_empty() && (!bulk || bytes_sent == bytes_received);
+        let connect = cl.and_then(|c| c.connect_s);
+        let first = rcv.and_then(|c| c.first_s);
+        let last = rcv.and_then(|c| c.last_s);
+        let (mut steady, mut avg, mut ramp) = (0.0, 0.0, None);
+        let end = measured_end(t, last);
+        if bulk && let (Some(c0), Some(l)) = (connect, end) {
+            let from = c0 + f * (l - c0);
+            steady = mib_s(tl.rate(&[p.slot], from, l));
+            avg = mib_s(tl.at(p.slot, l) / (l - c0).max(1e-9));
+            let target = steady * 0.9;
+            let mut t = c0;
+            while t + 0.5 <= l {
+                if mib_s(tl.rate(&[p.slot], t, t + 0.5)) >= target {
+                    ramp = Some(round(t + 0.5 - c0, 2));
+                    break;
+                }
+                t += sc.run.sample.as_secs_f64().max(0.01);
+            }
+        }
+        let ttfb = match (connect, first) {
+            (Some(c), Some(f)) => Some(round((f - c) * 1e3, 2)),
+            _ => None,
+        };
+        let requests = (t.kind == Kind::Requests)
+            .then(|| cl.map(|c| latency_json(&c.latencies_ms, c.late_requests)))
+            .flatten();
+        results.push(ConnResult {
+            transfer: t.label(),
+            index: p.index,
+            from: sc.nodes[snd_i].name.clone(),
+            to: sc.nodes[rcv_i].name.clone(),
+            lane: p.lane,
+            ports: [p.client_port, p.server_port],
+            complete,
+            error: errors
+                .iter()
+                .find(|e| *e != "not complete")
+                .or(errors.first())
+                .cloned()
+                .or_else(|| (!done).then(|| NOT_FINISHED.to_string())),
+            bytes_sent,
+            bytes_received,
+            steady_mib_s: round(steady, 3),
+            avg_mib_s: round(avg, 3),
+            ttfb_ms: ttfb,
+            ramp_s: ramp,
+            connect_s: connect,
+            last_s: last,
+            stall_max_ms: round(rcv.map_or(0.0, |c| c.stall_max_ms), 1),
+            stalls: rcv.map_or(0, |c| c.stalls),
+            stall_gaps: rcv.map(|c| c.stall_gaps.clone()).unwrap_or_default(),
+            requests,
+            sender: snd.and_then(|c| c.tcp.clone()),
+            receiver: rcv.and_then(|c| c.tcp.clone()),
+        });
+    }
+
+    // Per transfer and in total.
+    let mut transfers = Vec::new();
+    let mut steady_all = Vec::new();
+    let mut steady_transfers = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut total_steady = 0.0;
+    for (ti, t) in sc.transfers.iter().enumerate() {
+        let rs: Vec<&ConnResult> = conns
+            .iter()
+            .zip(&results)
+            .filter(|(p, _)| p.transfer == ti)
+            .map(|(_, r)| r)
+            .collect();
+        let slots: Vec<usize> = conns
+            .iter()
+            .filter(|p| p.transfer == ti)
+            .map(|p| p.slot)
+            .collect();
+        let bytes: u64 = rs.iter().map(|r| r.bytes_received).sum();
+        let steady: f64 = rs.iter().map(|r| r.steady_mib_s).sum();
+        let mut v = json!({
+            "name": t.label(),
+            "kind": t.kind,
+            "direction": t.direction,
+            "connections": t.connections,
+            "complete": rs.iter().all(|r| r.complete),
+            "bytes": bytes,
+        });
+        if t.kind == Kind::Bulk {
+            total_bytes += bytes;
+            total_steady += steady;
+            steady_transfers.push(steady);
+            steady_all.extend(rs.iter().map(|r| r.steady_mib_s));
+            let c0 = rs
+                .iter()
+                .filter_map(|r| r.connect_s)
+                .fold(f64::MAX, f64::min);
+            let l =
+                measured_end(t, rs.iter().filter_map(|r| r.last_s).reduce(f64::max)).unwrap_or(0.0);
+            let per_s: Vec<f64> = if c0 < l {
+                (0..(l.ceil() as usize))
+                    .map(|k| round(mib_s(tl.rate(&slots, k as f64, k as f64 + 1.0)), 2))
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            v["steady_mib_s"] = json!(round(steady, 3));
+            let in_window: f64 = slots.iter().map(|&s| tl.at(s, l)).sum();
+            v["avg_mib_s"] = json!(round(
+                if l > c0 {
+                    mib_s(in_window / (l - c0))
+                } else {
+                    0.0
+                },
+                3
+            ));
+            v["jain"] = json!(round(
+                jain(&rs.iter().map(|r| r.steady_mib_s).collect::<Vec<_>>()),
+                4
+            ));
+            v["retransmits"] = json!(
+                rs.iter()
+                    .filter_map(|r| r.sender.as_ref())
+                    .map(|s| s.retransmits)
+                    .sum::<u64>()
+            );
+            v["rto_events"] = json!(
+                rs.iter()
+                    .filter_map(|r| r.sender.as_ref())
+                    .map(|s| s.rto_events)
+                    .sum::<u64>()
+            );
+            v["stalls"] = json!(rs.iter().map(|r| r.stalls).sum::<u64>());
+            v["stall_max_ms"] = json!(rs.iter().map(|r| r.stall_max_ms).fold(0.0, f64::max));
+            v["mib_s_per_second"] = json!(per_s);
+        } else {
+            let mut lat = Vec::new();
+            let mut late = 0;
+            for p in conns.iter().filter(|p| p.transfer == ti) {
+                if let Some(c) = outcomes[p.client]
+                    .conns
+                    .iter()
+                    .find(|c| c.slot == p.slot && c.client)
+                {
+                    lat.extend_from_slice(&c.latencies_ms);
+                    late += c.late_requests;
+                }
+            }
+            v["requests"] = latency_json(&lat, late);
+        }
+        transfers.push(v);
+    }
+
+    let complete = !a.timed_out && results.iter().all(|r| r.complete);
+    // Errors other than data still on its way at the deadline.
+    let failed = results.iter().any(|r| {
+        r.error
+            .as_deref()
+            .is_some_and(|e| e != NOT_FINISHED && e != "not complete")
+    });
+    let gib = total_bytes as f64 / (1u64 << 30) as f64;
+    let cpu_s = a.cpu.cores * a.wall;
+    let nodes: Vec<Value> = sc
+        .nodes
+        .iter()
+        .zip(outcomes)
+        .map(|(n, o)| {
+            json!({
+                "name": n.name,
+                "addr": n.addr,
+                "socket_buffers": o.socket_buffers,
+                "busy_s": o.busy_s,
+                "idle_s": o.idle_s,
+                "polls": o.polls,
+                "waits": o.waits,
+                "spin_guards": o.spin_guards,
+                "lanes": o.lanes,
+                "error": o.error,
+            })
+        })
+        .collect();
+    json!({
+        "mode": "sim",
+        "label": a.label,
+        "description": sc.description,
+        "rep": a.rep,
+        "complete": complete,
+        "failed": failed,
+        "timed_out": a.timed_out,
+        "carrier": sc.carrier.kind,
+        "mtu": a.mtu,
+        "datagram": a.dgram_info,
+        "handshake_s": round(a.handshake_s, 3),
+        "wall_s": round(a.wall, 3),
+        "total": {
+            "bytes": total_bytes,
+            "steady_mib_s": round(total_steady, 3),
+            "avg_mib_s": round(if a.wall > 0.0 { mib_s(total_bytes as f64 / a.wall) } else { 0.0 }, 3),
+            "jain_connections": round(jain(&steady_all), 4),
+            "jain_transfers": round(jain(&steady_transfers), 4),
+        },
+        "cpu": {
+            "cores": round(a.cpu.cores, 3),
+            "simulator_cores": round(a.cpu.simulator_cores, 3),
+            "tokio_cores": round(a.cpu.tokio_cores, 3),
+            "max_thread_cores": round(a.cpu.max_thread_cores, 3),
+            "cpu_s_per_gib": if gib > 0.0 { json!(round(cpu_s / gib, 3)) } else { Value::Null },
+            "tokio_cpu_s_per_gib": if gib > 0.0 { json!(round(a.cpu.tokio_cores * a.wall / gib, 3)) } else { Value::Null },
+        },
+        "memory": {
+            "rss_before": a.mem_before.rss,
+            "rss_end": a.mem.rss,
+            "peak_rss": a.mem.peak_rss,
+        },
+        "transfers": transfers,
+        "connections": results,
+        "pairs": pairs,
+        "nodes": nodes,
+        "scenario": sc,
+    })
+}
+
+/// A summary of a run's JSON for people.
+pub fn human(v: &Value) -> String {
+    let f = |x: &Value| x.as_f64().unwrap_or(0.0);
+    let mut out = format!(
+        "sim{} rep {}: carrier {} mtu {} complete={} valid={} wall {:.1}s cpu {:.2} cores (simulator {:.2}, tokio {:.2}, busiest thread {:.2}), {} s/GiB, peak rss {} MiB\n",
+        v["label"]
+            .as_str()
+            .map(|l| format!(" [{l}]"))
+            .unwrap_or_default(),
+        v["rep"],
+        v["carrier"].as_str().unwrap_or("?"),
+        v["mtu"],
+        v["complete"],
+        v["valid"],
+        f(&v["wall_s"]),
+        f(&v["cpu"]["cores"]),
+        f(&v["cpu"]["simulator_cores"]),
+        f(&v["cpu"]["tokio_cores"]),
+        f(&v["cpu"]["max_thread_cores"]),
+        v["cpu"]["cpu_s_per_gib"],
+        v["memory"]["peak_rss"].as_u64().unwrap_or(0) >> 20,
+    );
+    out.push_str(&format!(
+        "  total: steady {:.1} MiB/s, avg {:.1} MiB/s, jain {:.3} (connections) {:.3} (transfers)\n",
+        f(&v["total"]["steady_mib_s"]),
+        f(&v["total"]["avg_mib_s"]),
+        f(&v["total"]["jain_connections"]),
+        f(&v["total"]["jain_transfers"]),
+    ));
+    for t in v["transfers"].as_array().into_iter().flatten() {
+        if t["kind"] == json!("requests") {
+            let r = &t["requests"];
+            out.push_str(&format!(
+                "  {} (requests): {} answers, p50 {:.1} ms, p90 {:.1} ms, p99 {:.1} ms, max {:.1} ms, late {}\n",
+                t["name"].as_str().unwrap_or("?"),
+                r["count"],
+                f(&r["p50_ms"]),
+                f(&r["p90_ms"]),
+                f(&r["p99_ms"]),
+                f(&r["max_ms"]),
+                r["late"],
+            ));
+        } else {
+            out.push_str(&format!(
+                "  {} ({}, {} conn): steady {:.1} MiB/s, avg {:.1} MiB/s, jain {:.3}, retransmits {}, RTOs {}, stalls {} (longest {:.0} ms){}\n",
+                t["name"].as_str().unwrap_or("?"),
+                t["direction"].as_str().unwrap_or("?"),
+                t["connections"],
+                f(&t["steady_mib_s"]),
+                f(&t["avg_mib_s"]),
+                f(&t["jain"]),
+                t["retransmits"],
+                t["rto_events"],
+                t["stalls"],
+                f(&t["stall_max_ms"]),
+                if t["complete"] == json!(true) { "" } else { ", INCOMPLETE" },
+            ));
+        }
+    }
+    for c in v["connections"].as_array().into_iter().flatten() {
+        if c["complete"] != json!(true) {
+            out.push_str(&format!(
+                "  connection {} #{}: {}\n",
+                c["transfer"].as_str().unwrap_or("?"),
+                c["index"],
+                c["error"].as_str().unwrap_or("incomplete"),
+            ));
+        }
+    }
+    for p in v["pairs"].as_array().into_iter().flatten() {
+        let q = &p["quic"];
+        let dropped: u64 = p["carrier"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .map(|c| {
+                c["out_queue"]["dropped"].as_u64().unwrap_or(0)
+                    + c["too_large"].as_u64().unwrap_or(0)
+            })
+            .sum();
+        let d = &p["datagrams_dropped"];
+        let datagrams = if d.is_object() {
+            format!(
+                ", datagrams sent {} (dropped: unsent {}, lost {}, at the receiver {})",
+                p["datagram_frames_tx"], d["unsent"], d["lost"], d["receiver"]
+            )
+        } else {
+            String::new()
+        };
+        out.push_str(&format!(
+            "  {}->{}: quic rtt {:.1} ms (sampled {:.1}..{:.1}), cwnd {} B, lost {}/{} packets{}, carrier drops {}{}\n",
+            p["node"].as_str().unwrap_or("?"),
+            p["peer"].as_str().unwrap_or("?"),
+            f(&q["rtt_ms"]),
+            f(&p["sampled"]["rtt_min_ms"]),
+            f(&p["sampled"]["rtt_max_ms"]),
+            q["cwnd"],
+            q["lost_packets"],
+            q["sent_packets"],
+            datagrams,
+            dropped,
+            if p["connections"].as_u64().unwrap_or(1) > 1 {
+                ", SEVERAL CONNECTIONS"
+            } else {
+                ""
+            },
+        ));
+    }
+    let s = &v["simulator"];
+    out.push_str(&format!(
+        "  simulator: overload drops {}, release error p99.9 {} us, max {} us",
+        s["overload_drops"], s["release_error_p999_us"], s["release_error_max_us"]
+    ));
+    out
+}
+
+/// Counters by name, for tests.
+#[cfg(test)]
+fn by_transfer(v: &Value) -> std::collections::BTreeMap<String, Value> {
+    v["transfers"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .map(|t| (t["name"].as_str().unwrap_or("").to_string(), t.clone()))
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::scenario::parse;
+
+    /// Three nodes on a star; every byte checked.
+    const THREE: &str = r#"
+        [network]
+        topology = "star"
+        hosts = 3
+        delay = "5ms"
+        rate = "200mbit"
+        queue = "1000p"
+
+        [tcp]
+        buffer = "512KiB"
+        cc = "reno"
+
+        [run]
+        verify = true
+        threads = 4
+        grace = "60s"
+
+        [[transfer]]
+        client = "h1"
+        server = "h2"
+        amount = "3MiB"
+        duration = "30s"
+
+        [[transfer]]
+        client = "h2"
+        server = "h3"
+        direction = "download"
+        amount = "2MiB"
+        duration = "30s"
+
+        [[transfer]]
+        client = "h3"
+        server = "h1"
+        connections = 2
+        amount = "1MiB"
+        duration = "30s"
+    "#;
+
+    /// A lossy pair.
+    const LOSSY: &str = r#"
+        [network]
+        topology = "pair"
+        delay = "10ms"
+        rate = "100mbit"
+        queue = "1000p"
+        loss = "1%"
+
+        [tcp]
+        buffer = "256KiB"
+        cc = "reno"
+
+        [run]
+        verify = true
+        grace = "120s"
+
+        [[transfer]]
+        client = "a"
+        server = "b"
+        amount = "1MiB"
+        duration = "60s"
+    "#;
+
+    async fn check(text: &str, carrier: &str) -> Value {
+        let sc = parse(text, &[format!("carrier.kind={carrier:?}")]).unwrap();
+        let v = run_once(&sc, Path::new("."), 0, None).await.unwrap();
+        let t = by_transfer(&v);
+        assert_eq!(v["complete"], json!(true), "{}", human(&v));
+        for c in v["connections"].as_array().unwrap() {
+            assert_eq!(c["bytes_sent"], c["bytes_received"], "{}", human(&v));
+            assert!(c["bytes_received"].as_u64().unwrap() > 0);
+            assert!(c["error"].is_null(), "{c}");
+        }
+        assert!(!t.is_empty());
+        v
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn three_nodes_stream() {
+        let v = check(THREE, "stream").await;
+        let t = by_transfer(&v);
+        assert_eq!(t["h1->h2"]["bytes"], json!(3 << 20));
+        assert_eq!(t["h2->h3"]["bytes"], json!(2 << 20));
+        assert_eq!(t["h3->h1"]["bytes"], json!(1 << 20));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn three_nodes_stream_drop() {
+        check(THREE, "stream-drop").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn three_nodes_datagram() {
+        let v = check(THREE, "datagram").await;
+        assert!(v["mtu"].as_u64().unwrap() < 1200, "{}", v["mtu"]);
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn three_nodes_two_lanes() {
+        let sc = parse(
+            THREE,
+            &["carrier.lanes=2".into(), "transfer.2.connections=4".into()],
+        )
+        .unwrap();
+        let v = run_once(&sc, Path::new("."), 0, None).await.unwrap();
+        assert_eq!(v["complete"], json!(true), "{}", human(&v));
+        let lanes: BTreeSet<u64> = v["connections"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["lane"].as_u64().unwrap())
+            .collect();
+        assert_eq!(lanes, BTreeSet::from([0, 1]));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lossy_stream() {
+        let v = check(LOSSY, "stream").await;
+        // QUIC repairs the loss: TCP sees none.
+        let c = &v["connections"][0];
+        assert_eq!(c["receiver"]["ooo_segments_in"], json!(0), "{c}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lossy_stream_drop() {
+        check(LOSSY, "stream-drop").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lossy_datagram() {
+        let v = check(LOSSY, "datagram").await;
+        // TCP repairs the loss itself.
+        let c = &v["connections"][0];
+        assert!(c["sender"]["retransmits"].as_u64().unwrap() > 0, "{c}");
+    }
+
+    #[test]
+    fn plans_ports_and_lanes() {
+        let mut sc = parse(THREE, &["carrier.lanes=per-connection".into()]).unwrap();
+        let topo = sc.network.topology(Path::new(".")).unwrap();
+        sc.resolve_nodes(&topo).unwrap();
+        let (conns, per_node) = plan(&sc).unwrap();
+        assert_eq!(conns.len(), 4);
+        assert_eq!(per_node.iter().map(Vec::len).sum::<usize>(), 8);
+        let lanes: Vec<u32> = conns.iter().map(|c| c.lane).collect();
+        assert_eq!(lanes, [0, 0, 0, 1]);
+        assert_eq!(conns[3].server_port, SERVER_PORT + 2);
+        let ports: BTreeSet<u16> = conns.iter().map(|c| c.client_port).collect();
+        assert_eq!(ports.len(), 4);
+    }
+
+    #[test]
+    fn shipped_scenarios_are_valid() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("scenarios");
+        let mut n = 0;
+        for e in std::fs::read_dir(&dir).unwrap() {
+            let p = e.unwrap().path();
+            let (mut sc, base) = crate::scenario::load(&p, &[]).unwrap();
+            let topo = sc.network.topology(&base).unwrap();
+            sc.resolve_nodes(&topo)
+                .unwrap_or_else(|e| panic!("{}: {e:#}", p.display()));
+            plan(&sc).unwrap();
+            n += 1;
+        }
+        assert!(n >= 5);
+    }
+
+    #[test]
+    fn timeline_interpolates() {
+        let tl = Timeline {
+            samples: vec![(0.0, vec![0]), (1.0, vec![100]), (2.0, vec![300])],
+        };
+        assert_eq!(tl.at(0, 0.5), 50.0);
+        assert_eq!(tl.at(0, 1.5), 200.0);
+        assert_eq!(tl.at(0, 5.0), 300.0);
+        assert_eq!(tl.rate(&[0], 1.0, 2.0), 200.0);
+        assert_eq!(median_range(&[3.0, 1.0, 2.0]), (2.0, 1.0, 3.0));
+    }
+}

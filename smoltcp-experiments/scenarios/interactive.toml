@@ -1,0 +1,34 @@
+# A small request/response connection (100 bytes each way, five per second)
+# beside a bulk upload between the same two nodes, 90 ms apart on a
+# 1 Gbit/s link. The answer times show how long the interactive
+# connection waits behind the bulk one.
+description = "interactive requests beside a bulk upload"
+
+[network]
+topology = "pair"
+delay = "45ms"
+rate = "1gbit"
+queue = "4MiB"
+
+[tcp]
+buffer = "1250kB"
+
+[carrier]
+kind = "stream"
+
+[[transfer]]
+name = "bulk"
+client = "a"
+server = "b"
+duration = "15s"
+
+[[transfer]]
+name = "interactive"
+client = "a"
+server = "b"
+kind = "requests"
+every = "200ms"
+request = 100
+response = 100
+start = "1s"
+duration = "13s"

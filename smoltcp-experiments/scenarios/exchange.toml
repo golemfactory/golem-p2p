@@ -1,0 +1,55 @@
+# Two providers exchanging data both ways while a requestor uploads to both,
+# on a star of three hosts (90 ms apart, 1 Gbit/s access links with 4 MiB
+# queues). Each provider's access link carries the other provider's data
+# and the requestor's.
+description = "two providers exchange, a requestor uploads to both"
+
+[network]
+topology = "star"
+hosts = 3
+delay = "22500us"
+rate = "1gbit"
+queue = "4MiB"
+
+[tcp]
+buffer = "1250kB"
+
+[run]
+threads = 4
+
+[[node]]
+name = "requestor"
+host = "h1"
+
+[[node]]
+name = "p1"
+host = "h2"
+
+[[node]]
+name = "p2"
+host = "h3"
+
+[[transfer]]
+name = "p1-to-p2"
+client = "p1"
+server = "p2"
+duration = "15s"
+
+[[transfer]]
+name = "p2-to-p1"
+client = "p1"
+server = "p2"
+direction = "download"
+duration = "15s"
+
+[[transfer]]
+name = "requestor-to-p1"
+client = "requestor"
+server = "p1"
+duration = "15s"
+
+[[transfer]]
+name = "requestor-to-p2"
+client = "requestor"
+server = "p2"
+duration = "15s"

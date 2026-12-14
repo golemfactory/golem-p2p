@@ -7,15 +7,20 @@
 //! smoltcp-experiments listen --relay https://relay.example:443 > ready.json
 //! smoltcp-experiments dial --relay https://relay.example:443 --peer-record @record.hex \
 //!     --carrier stream --mtu 9000 --buffer 4MiB --direction both
+//! smoltcp-experiments sim --scenario scenarios/pair.toml --set carrier.kind=datagram
 //! ```
 
 #![forbid(unsafe_code)]
 
+mod carrier;
 mod link;
 mod local;
 mod node;
 mod raw;
 mod report;
+mod router;
+mod scenario;
+mod sim;
 mod spec;
 mod stack;
 
@@ -31,9 +36,10 @@ use crate::spec::{Carrier, Cc, Direction, RunSpec, Tcp};
 struct Cli {
     /// Worker threads of the tokio runtime. One thread runs the stack, the
     /// carrier and QUIC with the fewest cross-thread wakeups (on loopback,
-    /// 32 workers cost several times the CPU per byte).
-    #[arg(long, global = true, default_value_t = 1)]
-    threads: usize,
+    /// 32 workers cost several times the CPU per byte). Default 1; `sim`:
+    /// the scenario's `run.threads`.
+    #[arg(long, global = true)]
+    threads: Option<usize>,
     #[command(subcommand)]
     cmd: Cmd,
 }
@@ -75,6 +81,11 @@ enum Cmd {
         #[command(flatten)]
         run: RunArgs,
     },
+    /// A whole scenario in this process: nodes on a simulated network, each
+    /// with a smoltcp interface, their packets carried over golem-p2p
+    /// between them, and TCP transfers between the nodes. One JSON line per
+    /// run on stdout.
+    Sim(sim::SimArgs),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
@@ -191,7 +202,7 @@ fn parse_ack_delay(s: &str) -> Result<AckDelay, String> {
 }
 
 /// A random run ID (from the standard library's randomly keyed hasher).
-fn rand_u64() -> u64 {
+pub(crate) fn rand_u64() -> u64 {
     use std::hash::{BuildHasher, Hasher};
     let mut h = std::collections::hash_map::RandomState::new().build_hasher();
     h.write_u128(
@@ -218,7 +229,17 @@ pub(crate) async fn shutdown_signal() {
 
 fn main() -> ExitCode {
     let cli = Cli::parse();
-    let threads = cli.threads.max(1);
+    let threads = match (&cli.cmd, cli.threads) {
+        (_, Some(t)) => t.max(1),
+        (Cmd::Sim(args), None) => match args.load() {
+            Ok((sc, _)) => sc.run.threads,
+            Err(e) => {
+                eprintln!("Error: {e:#}");
+                return ExitCode::FAILURE;
+            }
+        },
+        (_, None) => 1,
+    };
     let _ = report::THREADS.set(threads);
     let rt = tokio::runtime::Builder::new_multi_thread()
         .worker_threads(threads)
@@ -300,6 +321,7 @@ async fn run(cmd: Cmd) -> anyhow::Result<bool> {
                 .collect();
             node::dial(&dial, specs).await
         }
+        Cmd::Sim(args) => sim::run(&args).await,
     }
 }
 

@@ -1,0 +1,844 @@
+//! Carriers between the nodes of a `sim` run: what takes a node's IP
+//! packets to another node over the one golem-p2p (QUIC) connection of the
+//! pair.
+//!
+//! ```text
+//!  stack ─► PairLink.out ─► writer task ─► QUIC stream or datagrams ─► reader task ─► PairLink.in ─► stack
+//! ```
+//!
+//! A [`PairLink`] exists per node, peer and lane (lanes > 1 only for stream
+//! carriers with several streams per pair). It is created on demand: by
+//! the node's stack when it first sends to the peer (then the node also
+//! opens the carrier), or by the node's accept loop or datagram reader when
+//! the peer's carrier arrives first.
+//!
+//! * `stream`: packets with a 4-byte length prefix on one bidirectional
+//!   stream. The stack is refused transmit tokens while `out` is full, so
+//!   nothing is dropped and TCP keeps unsent data in its buffers.
+//! * `stream-drop`: the same stream, but `out` drops the newest packet when
+//!   full (the stack is never refused).
+//! * `datagram`: each packet in one QUIC datagram, sent with
+//!   `send_datagram_wait` (back-pressure from QUIC's datagram send buffer);
+//!   packets larger than the connection's datagram limit are dropped and
+//!   counted.
+//!
+//! Readers stop reading while `in` is full (a stream's flow control then
+//! pushes back; datagrams wait in QUIC's receive buffer, which drops the
+//! oldest when it overflows).
+//!
+//! When both nodes open a stream for the same lane at once, the stream
+//! opened by the node with the lower index carries the lane both ways: each
+//! node sends on that one and finishes the other, and reads both until they
+//! end.
+
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    io,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    },
+};
+
+use bytes::{Bytes, BytesMut};
+use golem_p2p::{Connection, Endpoint, NodeId, RecvStream, SendStream};
+use serde::Serialize;
+use tokio::{
+    io::AsyncReadExt,
+    sync::{Notify, mpsc, watch},
+    task::JoinHandle,
+};
+
+use crate::{
+    link::next_frame,
+    scenario::{CarrierKind, Limit},
+};
+
+/// First byte of a carrier stream; then the lane (4 bytes, big endian).
+pub const TAG_CARRIER: u8 = b'T';
+
+/// Packets between a stack and a carrier task, with a limit in packets or
+/// bytes. One kind of producer and one consumer; the consumer releases
+/// what it took once it is written or processed, so the limit counts
+/// packets in the consumer's hands too.
+#[derive(Debug)]
+pub struct PacketQueue {
+    items: Mutex<VecDeque<Bytes>>,
+    bytes: AtomicUsize,
+    packets: AtomicUsize,
+    max_bytes: AtomicUsize,
+    max_packets: AtomicUsize,
+    limit: Limit,
+    dropped: AtomicU64,
+    dropped_bytes: AtomicU64,
+    /// Woken on every push (and close).
+    consumer: Arc<Notify>,
+    /// Woken on a release while the producer waits for room.
+    producer: Arc<Notify>,
+    producer_waiting: AtomicBool,
+    closed: AtomicBool,
+}
+
+impl PacketQueue {
+    pub fn new(limit: Limit, consumer: Arc<Notify>, producer: Arc<Notify>) -> Arc<Self> {
+        Arc::new(Self {
+            items: Mutex::new(VecDeque::new()),
+            bytes: AtomicUsize::new(0),
+            packets: AtomicUsize::new(0),
+            max_bytes: AtomicUsize::new(0),
+            max_packets: AtomicUsize::new(0),
+            limit,
+            dropped: AtomicU64::new(0),
+            dropped_bytes: AtomicU64::new(0),
+            consumer,
+            producer,
+            producer_waiting: AtomicBool::new(false),
+            closed: AtomicBool::new(false),
+        })
+    }
+
+    /// Whether `packets` more packets of `bytes` bytes stay below the limit.
+    pub fn has_room(&self, packets: usize, bytes: usize) -> bool {
+        match self.limit {
+            Limit::Packets(n) => self.packets.load(Ordering::Acquire) + packets < n,
+            Limit::Bytes(n) => self.bytes.load(Ordering::Acquire) + bytes < n,
+        }
+    }
+
+    pub fn is_full(&self) -> bool {
+        !self.has_room(0, 0)
+    }
+
+    /// Queues `packets`. With `drop_when_full`, a packet that finds the
+    /// queue full is dropped (the newest is lost); otherwise everything is
+    /// queued (the producer checks for room first). Returns the dropped
+    /// count.
+    pub fn push(&self, packets: impl IntoIterator<Item = Bytes>, drop_when_full: bool) -> usize {
+        let (mut n, mut b, mut dropped, mut dropped_b) = (0, 0, 0, 0);
+        {
+            let mut q = self.items.lock().expect("poisoned");
+            for p in packets {
+                if drop_when_full && !self.has_room(n, b) {
+                    dropped += 1;
+                    dropped_b += p.len();
+                    continue;
+                }
+                n += 1;
+                b += p.len();
+                q.push_back(p);
+            }
+            // Counted under the lock, so that `has_room` above sees the
+            // packets of this call.
+            let pk = self.packets.fetch_add(n, Ordering::AcqRel) + n;
+            let by = self.bytes.fetch_add(b, Ordering::AcqRel) + b;
+            self.max_packets.fetch_max(pk, Ordering::Relaxed);
+            self.max_bytes.fetch_max(by, Ordering::Relaxed);
+        }
+        if dropped > 0 {
+            self.dropped.fetch_add(dropped as u64, Ordering::Relaxed);
+            self.dropped_bytes
+                .fetch_add(dropped_b as u64, Ordering::Relaxed);
+        }
+        if n > 0 {
+            self.consumer.notify_one();
+        }
+        dropped
+    }
+
+    /// Moves every queued packet to `into`; returns (packets, bytes).
+    pub fn take_all(&self, into: &mut Vec<Bytes>) -> (usize, usize) {
+        let mut q = self.items.lock().expect("poisoned");
+        let b = q.iter().map(Bytes::len).sum();
+        let n = q.len();
+        into.extend(q.drain(..));
+        (n, b)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.items.lock().expect("poisoned").is_empty()
+    }
+
+    /// Frees the room of packets taken and done with.
+    pub fn release(&self, packets: usize, bytes: usize) {
+        if packets == 0 && bytes == 0 {
+            return;
+        }
+        self.packets.fetch_sub(packets, Ordering::AcqRel);
+        self.bytes.fetch_sub(bytes, Ordering::AcqRel);
+        if self.producer_waiting.swap(false, Ordering::AcqRel) {
+            self.producer.notify_one();
+        }
+    }
+
+    /// The producer is about to wait for room: the next release wakes it.
+    /// Check for room again after calling this, before waiting.
+    pub fn want_room(&self) {
+        self.producer_waiting.store(true, Ordering::Release);
+    }
+
+    /// Waits until there is room (for a producer task with its own notify).
+    pub async fn wait_room(&self) {
+        while self.is_full() && !self.is_closed() {
+            self.want_room();
+            if !self.is_full() {
+                break;
+            }
+            self.producer.notified().await;
+        }
+    }
+
+    pub fn close(&self) {
+        self.closed.store(true, Ordering::Release);
+        self.consumer.notify_one();
+        self.producer.notify_one();
+    }
+
+    pub fn is_closed(&self) -> bool {
+        self.closed.load(Ordering::Acquire)
+    }
+
+    pub fn stats(&self) -> QueueStats {
+        QueueStats {
+            max_packets: self.max_packets.load(Ordering::Relaxed),
+            max_bytes: self.max_bytes.load(Ordering::Relaxed),
+            dropped: self.dropped.load(Ordering::Relaxed),
+            dropped_bytes: self.dropped_bytes.load(Ordering::Relaxed),
+        }
+    }
+}
+
+/// High-water marks and drops of a queue.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct QueueStats {
+    pub max_packets: usize,
+    pub max_bytes: usize,
+    pub dropped: u64,
+    pub dropped_bytes: u64,
+}
+
+/// Counters of one side of a carrier.
+#[derive(Debug, Default)]
+pub struct CarrierCounters {
+    /// Packets and bytes handed to QUIC (stream writes or datagrams).
+    pub packets_out: AtomicU64,
+    pub bytes_out: AtomicU64,
+    /// Packets and bytes taken from QUIC.
+    pub packets_in: AtomicU64,
+    pub bytes_in: AtomicU64,
+    /// Datagram carrier: packets larger than the connection's datagram
+    /// limit (dropped).
+    pub too_large: AtomicU64,
+    /// Packets dropped because the connection or stream failed.
+    pub lost_on_error: AtomicU64,
+    /// Streams this side opened and accepted, and how often its writer
+    /// moved to another stream (simultaneous opens).
+    pub streams_opened: AtomicU64,
+    pub streams_accepted: AtomicU64,
+    pub switches: AtomicU64,
+}
+
+/// A snapshot of [`CarrierCounters`] and the queues.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct CarrierStats {
+    pub packets_out: u64,
+    pub bytes_out: u64,
+    pub packets_in: u64,
+    pub bytes_in: u64,
+    pub too_large: u64,
+    pub lost_on_error: u64,
+    pub streams_opened: u64,
+    pub streams_accepted: u64,
+    pub switches: u64,
+    pub out_queue: QueueStats,
+    pub in_queue: QueueStats,
+    pub error: Option<String>,
+}
+
+/// The carrier of one node to one peer (one lane).
+pub struct PairLink {
+    pub peer: usize,
+    pub lane: u32,
+    /// Packets from this node's stack to the peer, and from the peer.
+    pub out: Arc<PacketQueue>,
+    pub inq: Arc<PacketQueue>,
+    pub counters: CarrierCounters,
+    /// The QUIC connection carrying it (the first one used).
+    conn: Mutex<Option<Connection>>,
+    conn_ready: watch::Sender<Option<Connection>>,
+    /// Stream carriers: who opened the stream the writer uses, and the
+    /// channel that hands the writer a (better) stream.
+    writer: Mutex<(Option<usize>, Option<mpsc::UnboundedSender<SendStream>>)>,
+    error: Mutex<Option<String>>,
+}
+
+impl PairLink {
+    fn set_connection(&self, c: &Connection) {
+        let mut g = self.conn.lock().expect("poisoned");
+        if g.is_none() {
+            *g = Some(c.clone());
+            // Stored even before the writer subscribes.
+            self.conn_ready.send_replace(Some(c.clone()));
+        }
+    }
+
+    fn fail(&self, e: String) {
+        let mut g = self.error.lock().expect("poisoned");
+        if g.is_none() {
+            tracing::debug!(peer = self.peer, lane = self.lane, "carrier: {e}");
+            *g = Some(e);
+        }
+    }
+
+    /// Offers `send` (a stream opened by node `opener`) to the writer: it
+    /// is used if no stream is, or if `opener` is lower than the current
+    /// stream's opener; otherwise it is finished at once.
+    fn offer_send(&self, mut send: SendStream, opener: usize) {
+        let mut w = self.writer.lock().expect("poisoned");
+        let (current, tx) = &mut *w;
+        if current.is_none_or(|cur| opener < cur)
+            && let Some(tx) = tx
+        {
+            if current.is_some() {
+                self.counters.switches.fetch_add(1, Ordering::Relaxed);
+            }
+            *current = Some(opener);
+            // A writer that ended drops the stream.
+            let _ = tx.send(send);
+            return;
+        }
+        let _ = send.finish();
+    }
+
+    fn has_stream(&self) -> bool {
+        self.writer.lock().expect("poisoned").0.is_some()
+    }
+
+    pub fn stats(&self) -> CarrierStats {
+        let c = &self.counters;
+        let l = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        CarrierStats {
+            packets_out: l(&c.packets_out),
+            bytes_out: l(&c.bytes_out),
+            packets_in: l(&c.packets_in),
+            bytes_in: l(&c.bytes_in),
+            too_large: l(&c.too_large),
+            lost_on_error: l(&c.lost_on_error),
+            streams_opened: l(&c.streams_opened),
+            streams_accepted: l(&c.streams_accepted),
+            switches: l(&c.switches),
+            out_queue: self.out.stats(),
+            in_queue: self.inq.stats(),
+            error: self.error.lock().expect("poisoned").clone(),
+        }
+    }
+}
+
+/// What the carriers of one node share with its stack.
+pub struct NodeShared {
+    pub index: usize,
+    pub endpoint: Endpoint,
+    /// Node IDs of all nodes, by index.
+    pub ids: Vec<NodeId>,
+    pub kind: CarrierKind,
+    pub limit: Limit,
+    /// Largest IP packet the stack sends or accepts.
+    pub mtu: usize,
+    /// Links by (peer, lane).
+    links: Mutex<HashMap<(usize, u32), Arc<PairLink>>>,
+    /// Bumped when a link is added.
+    pub links_version: AtomicU64,
+    /// Wakes the node's stack: packets arrived, or room in a queue it
+    /// waits for.
+    pub wake: Arc<Notify>,
+    tasks: Mutex<Vec<JoinHandle<()>>>,
+    /// Connections with a datagram reader (by stable ID).
+    reading: Mutex<HashSet<usize>>,
+}
+
+impl NodeShared {
+    pub fn new(
+        index: usize,
+        endpoint: Endpoint,
+        ids: Vec<NodeId>,
+        kind: CarrierKind,
+        limit: Limit,
+        mtu: usize,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            index,
+            endpoint,
+            ids,
+            kind,
+            limit,
+            mtu,
+            links: Mutex::new(HashMap::new()),
+            links_version: AtomicU64::new(0),
+            wake: Arc::new(Notify::new()),
+            tasks: Mutex::new(Vec::new()),
+            reading: Mutex::new(HashSet::new()),
+        })
+    }
+
+    fn spawn(&self, f: impl Future<Output = ()> + Send + 'static) {
+        let h = tokio::spawn(f);
+        let mut t = self.tasks.lock().expect("poisoned");
+        t.retain(|h| !h.is_finished());
+        t.push(h);
+    }
+
+    /// Stops every carrier task of this node.
+    pub fn shutdown(&self) {
+        for h in self.tasks.lock().expect("poisoned").drain(..) {
+            h.abort();
+        }
+        for l in self.links.lock().expect("poisoned").values() {
+            l.out.close();
+            l.inq.close();
+        }
+    }
+
+    pub fn links(&self) -> Vec<Arc<PairLink>> {
+        let mut v: Vec<_> = self
+            .links
+            .lock()
+            .expect("poisoned")
+            .values()
+            .cloned()
+            .collect();
+        v.sort_by_key(|l| (l.peer, l.lane));
+        v
+    }
+
+    /// The link to `peer` on `lane`, created if needed. `open`: this node
+    /// needs it to send, so it also opens the carrier (dials and opens the
+    /// stream, unless the peer's arrives first).
+    pub fn ensure_link(self: &Arc<Self>, peer: usize, lane: u32, open: bool) -> Arc<PairLink> {
+        let mut links = self.links.lock().expect("poisoned");
+        if let Some(l) = links.get(&(peer, lane)) {
+            return l.clone();
+        }
+        // Inbound: enough for a burst of the largest packets; the stack
+        // empties it every round.
+        let in_limit = Limit::Bytes((1 << 20).max(16 * self.mtu));
+        let writer_wake = Arc::new(Notify::new());
+        let reader_wake = Arc::new(Notify::new());
+        let (tx, rx) = mpsc::unbounded_channel();
+        let link = Arc::new(PairLink {
+            peer,
+            lane,
+            out: PacketQueue::new(self.limit, writer_wake, self.wake.clone()),
+            inq: PacketQueue::new(in_limit, self.wake.clone(), reader_wake),
+            counters: CarrierCounters::default(),
+            conn: Mutex::new(None),
+            conn_ready: watch::channel(None).0,
+            writer: Mutex::new((None, Some(tx))),
+            error: Mutex::new(None),
+        });
+        links.insert((peer, lane), link.clone());
+        drop(links);
+        self.links_version.fetch_add(1, Ordering::AcqRel);
+        match self.kind {
+            CarrierKind::Stream | CarrierKind::StreamDrop => {
+                self.spawn(stream_writer(link.clone(), rx));
+                if open {
+                    self.spawn(open_stream(self.clone(), link.clone()));
+                }
+            }
+            CarrierKind::Datagram => {
+                self.spawn(datagram_writer(link.clone()));
+                if open {
+                    self.spawn(open_datagrams(self.clone(), link.clone()));
+                }
+            }
+        }
+        link
+    }
+
+    fn peer_of(&self, id: &NodeId) -> Option<usize> {
+        self.ids.iter().position(|n| n == id)
+    }
+
+    /// Accepts the peers' carrier streams (stream carriers), until the
+    /// endpoint closes.
+    pub fn start_accepting(self: &Arc<Self>) {
+        let node = self.clone();
+        self.spawn(async move {
+            while let Some(inc) = node.endpoint.accept().await {
+                let node = node.clone();
+                tokio::spawn(async move {
+                    if let Err(e) = accept_stream(&node, inc).await {
+                        tracing::debug!(node = node.index, "accepting a carrier: {e:#}");
+                    }
+                });
+            }
+        });
+    }
+
+    /// Reads the datagrams of every connection of this node (datagram
+    /// carrier), including connections that appear later.
+    pub fn start_datagram_readers(self: &Arc<Self>) {
+        let node = self.clone();
+        let mut events = self.endpoint.subscribe();
+        self.spawn(async move {
+            loop {
+                for c in node.endpoint.connections() {
+                    node.read_datagrams_of(&c);
+                }
+                tokio::select! {
+                    e = events.recv() => {
+                        if matches!(e, Err(tokio::sync::broadcast::error::RecvError::Closed)) {
+                            return;
+                        }
+                    }
+                    _ = tokio::time::sleep(std::time::Duration::from_millis(50)) => {}
+                }
+            }
+        });
+    }
+
+    fn read_datagrams_of(self: &Arc<Self>, c: &Connection) {
+        if !self.reading.lock().expect("poisoned").insert(c.stable_id()) {
+            return;
+        }
+        let Some(peer) = c.peer().identities().iter().find_map(|id| self.peer_of(id)) else {
+            return;
+        };
+        let (node, c) = (self.clone(), c.clone());
+        self.spawn(async move {
+            if let Err(e) = datagram_reader(&node, peer, &c).await {
+                tracing::debug!(node = node.index, peer, "datagram reader: {e:#}");
+            }
+        });
+    }
+}
+
+async fn accept_stream(
+    node: &Arc<NodeShared>,
+    inc: golem_p2p::IncomingStream,
+) -> anyhow::Result<()> {
+    let peer = node
+        .peer_of(&inc.from())
+        .ok_or_else(|| anyhow::anyhow!("stream from an unknown node"))?;
+    let conn = inc.connection().clone();
+    let (send, mut recv) = inc.into_streams();
+    let mut head = [0u8; 5];
+    recv.read_exact(&mut head).await?;
+    anyhow::ensure!(head[0] == TAG_CARRIER, "not a carrier stream");
+    let lane = u32::from_be_bytes(head[1..].try_into().expect("4 bytes"));
+    let link = node.ensure_link(peer, lane, false);
+    link.counters
+        .streams_accepted
+        .fetch_add(1, Ordering::Relaxed);
+    link.set_connection(&conn);
+    let (n, l) = (node.clone(), link.clone());
+    node.spawn(async move { stream_reader(&n, &l, recv).await });
+    link.offer_send(send, peer);
+    Ok(())
+}
+
+/// Dials the peer (or reuses the connection) and opens the lane's stream,
+/// unless the peer's stream for the lane arrived meanwhile.
+async fn open_stream(node: Arc<NodeShared>, link: Arc<PairLink>) {
+    let r = async {
+        let to = node.ids[link.peer];
+        let conn = node.endpoint.connect(to).await?;
+        link.set_connection(&conn);
+        if link.has_stream() {
+            return Ok(());
+        }
+        let (mut send, recv) = conn.open_bi(node.endpoint.node_id(), to).await?;
+        let mut head = vec![TAG_CARRIER];
+        head.extend_from_slice(&link.lane.to_be_bytes());
+        send.write_all(&head).await?;
+        link.counters.streams_opened.fetch_add(1, Ordering::Relaxed);
+        let (n, l) = (node.clone(), link.clone());
+        node.spawn(async move { stream_reader(&n, &l, recv).await });
+        link.offer_send(send, node.index);
+        anyhow::Ok(())
+    }
+    .await;
+    if let Err(e) = r {
+        link.fail(format!("opening the stream: {e:#}"));
+    }
+}
+
+/// Writes `link.out` to the stream it is given, moving to a newer stream
+/// when one is offered (finishing the old one).
+async fn stream_writer(link: Arc<PairLink>, mut streams: mpsc::UnboundedReceiver<SendStream>) {
+    let Some(mut stream) = streams.recv().await else {
+        return;
+    };
+    let mut batch = Vec::new();
+    loop {
+        while let Ok(newer) = streams.try_recv() {
+            let _ = stream.finish();
+            stream = newer;
+        }
+        let (n, b) = link.out.take_all(&mut batch);
+        if n == 0 {
+            if link.out.is_closed() {
+                return;
+            }
+            tokio::select! {
+                _ = link.out.consumer.notified() => {}
+                s = streams.recv() => match s {
+                    Some(newer) => {
+                        let _ = stream.finish();
+                        stream = newer;
+                    }
+                    None => return,
+                },
+            }
+            continue;
+        }
+        // One contiguous write per batch, not one chunk per packet: QUIC's
+        // send buffer keeps every written chunk larger than 1452 bytes as a
+        // segment of its own, and finds the data of each frame it sends by
+        // walking its segments from the oldest unacknowledged one. With a
+        // chunk per packet and a large window that walk costs more than the
+        // rest of sending (`docs/tcp-over-quic-results.md`, table A).
+        let mut joined = BytesMut::with_capacity(b);
+        for p in batch.drain(..) {
+            joined.extend_from_slice(&p);
+        }
+        if let Err(e) = stream.write_chunk(joined.freeze()).await {
+            link.counters
+                .lost_on_error
+                .fetch_add(n as u64, Ordering::Relaxed);
+            link.fail(format!("writing the stream: {e}"));
+            batch.clear();
+            link.out.release(n, b);
+            return;
+        }
+        batch.clear();
+        link.counters
+            .packets_out
+            .fetch_add(n as u64, Ordering::Relaxed);
+        link.counters
+            .bytes_out
+            .fetch_add(b as u64, Ordering::Relaxed);
+        link.out.release(n, b);
+    }
+}
+
+/// Bytes read from a stream at once (at most).
+const READ_CHUNK: usize = 256 * 1024;
+
+/// Reads length-prefixed packets from `recv` into `link.inq` until the
+/// stream ends, waiting while `inq` is full.
+async fn stream_reader(node: &NodeShared, link: &PairLink, mut recv: RecvStream) {
+    let mut buf = BytesMut::new();
+    let r: io::Result<()> = async {
+        loop {
+            let mut packets = Vec::new();
+            while let Some(p) = next_frame(&mut buf, node.mtu)? {
+                packets.push(p);
+            }
+            if !packets.is_empty() {
+                let bytes: usize = packets.iter().map(Bytes::len).sum();
+                link.counters
+                    .packets_in
+                    .fetch_add(packets.len() as u64, Ordering::Relaxed);
+                link.counters
+                    .bytes_in
+                    .fetch_add(bytes as u64, Ordering::Relaxed);
+                link.inq.push(packets, false);
+            }
+            link.inq.wait_room().await;
+            if link.inq.is_closed() {
+                return Ok(());
+            }
+            if buf.capacity() - buf.len() < node.mtu.min(READ_CHUNK / 4) + 4 {
+                buf.reserve(READ_CHUNK);
+            }
+            if recv.read_buf(&mut buf).await? == 0 {
+                return if buf.is_empty() {
+                    Ok(())
+                } else {
+                    Err(io::Error::new(
+                        io::ErrorKind::UnexpectedEof,
+                        "stream ended inside a packet",
+                    ))
+                };
+            }
+        }
+    }
+    .await;
+    if let Err(e) = r {
+        link.fail(format!("reading the stream: {e}"));
+    }
+}
+
+/// Dials the peer (or reuses the connection) for datagrams.
+async fn open_datagrams(node: Arc<NodeShared>, link: Arc<PairLink>) {
+    match node.endpoint.connect(node.ids[link.peer]).await {
+        Ok(conn) => {
+            link.set_connection(&conn);
+            node.read_datagrams_of(&conn);
+        }
+        Err(e) => link.fail(format!("connecting: {e}")),
+    }
+}
+
+/// Room a datagram takes in QUIC's send buffer beyond its payload: the
+/// buffer counts 32 bytes of bookkeeping per datagram, which
+/// `datagram_send_buffer_space` leaves out for those already queued.
+const DATAGRAM_OVERHEAD: usize = 32;
+
+/// Part of QUIC's datagram send buffer (1 MiB) left unused by batches, for
+/// the bookkeeping of datagrams already queued that the reported space
+/// does not include (32 bytes each: 64 KiB is 2048 of them).
+const DATAGRAM_MARGIN: usize = 64 * 1024;
+
+/// Sends `link.out` as datagrams once the link has a connection, waiting
+/// for room in QUIC's datagram send buffer.
+async fn datagram_writer(link: Arc<PairLink>) {
+    let mut ready = link.conn_ready.subscribe();
+    let conn = loop {
+        if let Some(c) = ready.borrow_and_update().clone() {
+            break c;
+        }
+        if ready.changed().await.is_err() {
+            return;
+        }
+    };
+    let ic = conn.iroh_connection().clone();
+    let mut batch = Vec::new();
+    loop {
+        let (n, b) = link.out.take_all(&mut batch);
+        if n == 0 {
+            if link.out.is_closed() {
+                return;
+            }
+            link.out.consumer.notified().await;
+            continue;
+        }
+        let max = ic.max_datagram_size().unwrap_or(0);
+        let mut sent = 0u64;
+        let mut sent_bytes = 0u64;
+        let mut rest: &[Bytes] = &batch;
+        let mut failed = None;
+        while !rest.is_empty() {
+            if rest[0].len() > max {
+                link.counters.too_large.fetch_add(1, Ordering::Relaxed);
+                rest = &rest[1..];
+                continue;
+            }
+            // As many as fit into the send buffer without displacing
+            // queued datagrams, in one call (`send_many_datagrams` drops the
+            // oldest to make room); else wait for room for one.
+            let space = ic
+                .datagram_send_buffer_space()
+                .saturating_sub(DATAGRAM_MARGIN);
+            let mut k = 0;
+            let mut used = 0;
+            while k < rest.len()
+                && rest[k].len() <= max
+                && used + rest[k].len() + DATAGRAM_OVERHEAD <= space
+            {
+                used += rest[k].len() + DATAGRAM_OVERHEAD;
+                k += 1;
+            }
+            let r = if k > 0 {
+                ic.send_many_datagrams(&rest[..k]).map(|_| k)
+            } else {
+                ic.send_datagram_wait(rest[0].clone()).await.map(|_| 1)
+            };
+            match r {
+                Ok(k) => {
+                    sent += k as u64;
+                    sent_bytes += rest[..k].iter().map(|p| p.len() as u64).sum::<u64>();
+                    rest = &rest[k..];
+                }
+                Err(e) => {
+                    failed = Some((rest.len(), e.to_string()));
+                    break;
+                }
+            }
+        }
+        link.counters.packets_out.fetch_add(sent, Ordering::Relaxed);
+        link.counters
+            .bytes_out
+            .fetch_add(sent_bytes, Ordering::Relaxed);
+        batch.clear();
+        link.out.release(n, b);
+        if let Some((lost, e)) = failed {
+            link.counters
+                .lost_on_error
+                .fetch_add(lost as u64, Ordering::Relaxed);
+            link.fail(format!("sending datagrams: {e}"));
+            return;
+        }
+    }
+}
+
+/// Moves the datagrams of `conn` (from node `peer`) into the link's
+/// inbound queue, waiting while it is full.
+async fn datagram_reader(
+    node: &Arc<NodeShared>,
+    peer: usize,
+    conn: &Connection,
+) -> anyhow::Result<()> {
+    let ic = conn.iroh_connection().clone();
+    let mut buf = vec![Bytes::new(); 64];
+    let mut link: Option<Arc<PairLink>> = None;
+    loop {
+        let n = ic.read_many_datagrams(&mut buf).await?;
+        let l = link.get_or_insert_with(|| {
+            let l = node.ensure_link(peer, 0, false);
+            l.set_connection(conn);
+            l
+        });
+        let packets: Vec<Bytes> = buf[..n]
+            .iter_mut()
+            .map(std::mem::take)
+            .filter(|p| !p.is_empty() && p.len() <= node.mtu)
+            .collect();
+        let bytes: usize = packets.iter().map(Bytes::len).sum();
+        l.counters
+            .packets_in
+            .fetch_add(packets.len() as u64, Ordering::Relaxed);
+        l.counters
+            .bytes_in
+            .fetch_add(bytes as u64, Ordering::Relaxed);
+        l.inq.push(packets, false);
+        l.inq.wait_room().await;
+        if l.inq.is_closed() {
+            return Ok(());
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn queue_limits_and_drops() {
+        let (c, p) = (Arc::new(Notify::new()), Arc::new(Notify::new()));
+        let q = PacketQueue::new(Limit::Packets(3), c, p);
+        let pk = |n: usize| Bytes::from(vec![0u8; n]);
+        assert_eq!(q.push([pk(10), pk(10)], true), 0);
+        assert!(q.has_room(0, 0));
+        assert!(!q.has_room(1, 0));
+        assert_eq!(q.push([pk(10), pk(10), pk(10)], true), 2);
+        assert!(q.is_full());
+        let mut v = Vec::new();
+        assert_eq!(q.take_all(&mut v), (3, 30));
+        // Taken but not released: still counted.
+        assert!(q.is_full());
+        q.release(3, 30);
+        assert!(!q.is_full());
+        let s = q.stats();
+        assert_eq!((s.max_packets, s.dropped, s.dropped_bytes), (3, 2, 20));
+
+        let q = PacketQueue::new(
+            Limit::Bytes(1024),
+            Arc::new(Notify::new()),
+            Arc::new(Notify::new()),
+        );
+        q.push([pk(1000)], false);
+        assert!(q.has_room(0, 23));
+        assert!(!q.has_room(0, 24));
+    }
+}

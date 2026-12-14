@@ -19,7 +19,7 @@ use std::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicUsize, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use bytes::{Buf, BufMut, Bytes, BytesMut};
@@ -352,7 +352,7 @@ pub async fn read_frames<R: AsyncRead + Unpin>(
 }
 
 /// The next complete packet at the start of `buf`, if any.
-fn next_frame(buf: &mut BytesMut, max_packet: usize) -> io::Result<Option<Bytes>> {
+pub(crate) fn next_frame(buf: &mut BytesMut, max_packet: usize) -> io::Result<Option<Bytes>> {
     if buf.len() < 4 {
         return Ok(None);
     }
@@ -402,6 +402,13 @@ where
 }
 
 /// TCP counters of one connection, from the packets that pass the device.
+///
+/// The sending side's counters (retransmissions, duplicate ACKs received,
+/// fast retransmits, timeouts, RTT) describe the data this end sends; the
+/// receiving side's (segments in, out of order, duplicates, duplicate ACKs
+/// sent) the data it receives. smoltcp 0.14 does not expose its own
+/// counters, so these are inferred from the packets with smoltcp's rules
+/// (see `Sniffer`).
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct FlowStats {
     /// Segments sent, and those of them without data (pure ACKs and window
@@ -421,7 +428,230 @@ pub struct FlowStats {
     pub max_peer_window: u64,
     /// Segments from the peer advertising a zero window.
     pub zero_windows_in: u64,
+    /// Duplicate ACKs received, as smoltcp counts them (no data, same
+    /// acknowledgement and window as the previous segment, data
+    /// outstanding).
+    #[serde(default)]
+    pub dup_acks_in: u64,
+    /// Retransmissions of the first unacknowledged segment right after the
+    /// third duplicate ACK (smoltcp's fast retransmit: one segment).
+    #[serde(default)]
+    pub fast_retransmits: u64,
+    /// Retransmission timeouts: a retransmission of the first
+    /// unacknowledged segment without three duplicate ACKs shortly before
+    /// it. After one, smoltcp sends everything from that segment again.
+    #[serde(default)]
+    pub rto_events: u64,
+    /// Third duplicate ACKs not followed by a fast retransmit within
+    /// `FAST_RETRANSMIT_WITHIN` (the next retransmission came from a
+    /// timeout). smoltcp 0.14 loses the fast retransmit when the device
+    /// refuses to take the segment at that moment.
+    #[serde(default)]
+    pub fast_retransmits_missed: u64,
+    /// Segments this end sent with a zero window.
+    #[serde(default)]
+    pub zero_windows_out: u64,
+    /// Data segments received; of them, out of order (beyond the next
+    /// expected byte) and duplicates (entirely acknowledged before: a
+    /// spurious retransmission, or one after a lost ACK).
+    #[serde(default)]
+    pub data_segments_in: u64,
+    #[serde(default)]
+    pub ooo_segments_in: u64,
+    #[serde(default)]
+    pub dup_segments_in: u64,
+    #[serde(default)]
+    pub dup_bytes_in: u64,
+    /// Pure ACKs sent that repeat the previous acknowledgement and window
+    /// (this end reporting a hole or a duplicate).
+    #[serde(default)]
+    pub dup_acks_out: u64,
+    /// Round-trip times of this end's data (every segment sent once, from
+    /// sending to the first ACK covering it), ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rtt_ms: Option<RttSummary>,
+    /// smoltcp's retransmission timeout, emulated from the same samples
+    /// smoltcp takes (one segment per round trip, RFC 6298, at least 1 s):
+    /// at the end and the largest, ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rto_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rto_max_ms: Option<f64>,
+    /// smoltcp's smoothed RTT and its variation (emulated), ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub srtt_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rttvar_ms: Option<f64>,
+    /// Largest data in flight in each second since this end first sent
+    /// data: the congestion window in use, as far as the packets show it.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub inflight_per_s: Vec<u64>,
 }
+
+/// Percentiles of round-trip samples.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RttSummary {
+    pub samples: u64,
+    pub min: f64,
+    pub p50: f64,
+    pub p90: f64,
+    pub p99: f64,
+    pub max: f64,
+    /// Samples of 1 s or more (smoltcp's minimum RTO).
+    pub over_1s: u64,
+}
+
+/// Round-trip samples in buckets 2 % wide from 10 µs, enough for
+/// percentiles without keeping every sample.
+#[derive(Debug, Clone, Default)]
+struct RttHistogram {
+    buckets: Vec<u64>,
+    count: u64,
+    min: f64,
+    max: f64,
+    over_1s: u64,
+}
+
+const RTT_BASE_MS: f64 = 0.01;
+const RTT_STEP: f64 = 1.02;
+
+impl RttHistogram {
+    fn add(&mut self, ms: f64) {
+        let i = if ms <= RTT_BASE_MS {
+            0
+        } else {
+            ((ms / RTT_BASE_MS).ln() / RTT_STEP.ln()) as usize + 1
+        };
+        if self.buckets.len() <= i {
+            self.buckets.resize(i + 1, 0);
+        }
+        self.buckets[i] += 1;
+        if self.count == 0 || ms < self.min {
+            self.min = ms;
+        }
+        self.max = self.max.max(ms);
+        self.count += 1;
+        if ms >= 1000.0 {
+            self.over_1s += 1;
+        }
+    }
+
+    fn quantile(&self, q: f64) -> f64 {
+        let target = ((self.count as f64 - 1.0) * q).round() as u64;
+        let mut seen = 0;
+        for (i, n) in self.buckets.iter().enumerate() {
+            seen += n;
+            if seen > target {
+                // The bucket's upper bound, within the observed range.
+                let upper = RTT_BASE_MS * RTT_STEP.powi(i as i32);
+                return upper.clamp(self.min, self.max);
+            }
+        }
+        self.max
+    }
+
+    fn summary(&self) -> Option<RttSummary> {
+        if self.count == 0 {
+            return None;
+        }
+        let r = |v: f64| (v * 100.0).round() / 100.0;
+        Some(RttSummary {
+            samples: self.count,
+            min: r(self.min),
+            p50: r(self.quantile(0.5)),
+            p90: r(self.quantile(0.9)),
+            p99: r(self.quantile(0.99)),
+            max: r(self.max),
+            over_1s: self.over_1s,
+        })
+    }
+}
+
+/// smoltcp 0.14's retransmission timer (`RttEstimator` in its
+/// `socket/tcp.rs`), fed with the same events: one timed segment at a time,
+/// sampling abandoned on any retransmission, the timeout doubled on each
+/// expiry.
+#[derive(Debug, Clone)]
+struct RtoEmulation {
+    have: bool,
+    srtt: u32,
+    rttvar: u32,
+    rto: u32,
+    timing: Option<(Instant, u32)>,
+    max_seq_sent: Option<u32>,
+    rto_count: u8,
+    rto_max: u32,
+}
+
+impl Default for RtoEmulation {
+    fn default() -> Self {
+        Self {
+            have: false,
+            srtt: 0,
+            rttvar: 0,
+            rto: 1000,
+            timing: None,
+            max_seq_sent: None,
+            rto_count: 0,
+            rto_max: 1000,
+        }
+    }
+}
+
+impl RtoEmulation {
+    fn sample(&mut self, rtt: u32) {
+        if self.have {
+            let diff = (self.srtt as i32 - rtt as i32).unsigned_abs();
+            self.rttvar = (self.rttvar * 3 + diff).div_ceil(4);
+            self.srtt = (self.srtt * 7 + rtt).div_ceil(8);
+        } else {
+            self.have = true;
+            self.srtt = rtt;
+            self.rttvar = rtt / 2;
+        }
+        let margin = 5u32.max(self.rttvar * 4);
+        self.rto = (self.srtt + margin).clamp(1000, 60_000);
+        self.rto_max = self.rto_max.max(self.rto);
+        self.rto_count = 0;
+    }
+
+    fn on_send(&mut self, now: Instant, end: u32) {
+        if self.max_seq_sent.is_none_or(|m| seq_lt(m, end)) {
+            self.max_seq_sent = Some(end);
+            if self.timing.is_none() {
+                self.timing = Some((now, end));
+            }
+        }
+    }
+
+    fn on_ack(&mut self, now: Instant, ack: u32) {
+        if let Some((t, seq)) = self.timing
+            && !seq_lt(ack, seq)
+        {
+            self.sample(now.saturating_duration_since(t).as_millis() as u32);
+            self.timing = None;
+        }
+    }
+
+    fn on_rto(&mut self) {
+        self.rto = (self.rto * 2).min(60_000);
+        self.rto_max = self.rto_max.max(self.rto);
+        self.rto_count += 1;
+        if self.rto_count >= 3 {
+            self.rto_count = 0;
+            self.have = false;
+        }
+    }
+
+    fn on_retransmit(&mut self) {
+        self.timing = None;
+    }
+}
+
+/// A retransmission of the first unacknowledged segment this soon after
+/// the third duplicate ACK is a fast retransmit; later, it comes from the
+/// retransmission timer (at least 1 s in smoltcp, unless lowered).
+const FAST_RETRANSMIT_WITHIN: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
 struct Flow {
@@ -430,18 +660,48 @@ struct Flow {
     snd_max: Option<u32>,
     /// Highest acknowledgement received.
     snd_una: Option<u32>,
+    /// smoltcp's `remote_last_seq`: the end of the highest segment sent
+    /// since the last timeout (a timeout rewinds it to `snd_una`). An ACK
+    /// below it with data outstanding can be a duplicate.
+    rls: Option<u32>,
     local_scale: bool,
     peer_scale: Option<u8>,
+    /// Acknowledgement and (scaled) window of the last segment received,
+    /// and the duplicate ACKs counted since the last new acknowledgement.
+    last_ack_in: Option<u32>,
+    last_win_in: Option<u64>,
+    dup_acks: u32,
+    /// When the third duplicate ACK arrived, if no retransmission followed
+    /// yet.
+    fast_armed: Option<Instant>,
+    /// Acknowledgement and window of the last segment sent.
+    last_ack_out: Option<u32>,
+    /// The next byte expected from the peer: the end of the in-order data
+    /// received, or this end's latest acknowledgement if higher (a filled
+    /// hole).
+    rcv_nxt: Option<u32>,
+    last_win_out: Option<u16>,
+    /// Segments sent once and not yet acknowledged: end sequence number,
+    /// time sent, whether sent again since.
+    unacked: VecDeque<(u32, Instant, bool)>,
+    rtt: RttHistogram,
+    rto: RtoEmulation,
+    first_send: Option<Instant>,
 }
 
 /// Reads the TCP headers of the packets that pass a device.
 #[derive(Default)]
 pub struct Sniffer {
-    /// By (local port, remote port).
-    flows: HashMap<(u16, u16), Flow>,
+    /// By (remote IPv4 address, local port, remote port).
+    flows: HashMap<(u32, u16, u16), Flow>,
+    /// The time of the packets now passing (the stack's clock of this
+    /// round); `None`: read the clock per packet.
+    now: Option<Instant>,
 }
 
 struct Segment {
+    src_ip: u32,
+    dst_ip: u32,
     src: u16,
     dst: u16,
     seq: u32,
@@ -470,6 +730,7 @@ fn parse_tcp(p: &[u8]) -> Option<Segment> {
     }
     let be16 = |i: usize| u16::from_be_bytes([t[i], t[i + 1]]);
     let be32 = |i: usize| u32::from_be_bytes([t[i], t[i + 1], t[i + 2], t[i + 3]]);
+    let ip32 = |i: usize| u32::from_be_bytes([p[i], p[i + 1], p[i + 2], p[i + 3]]);
     let off = usize::from(t[12] >> 4) * 4;
     let flags = t[13];
     let mut window_scale = None;
@@ -491,6 +752,8 @@ fn parse_tcp(p: &[u8]) -> Option<Segment> {
         }
     }
     Some(Segment {
+        src_ip: ip32(12),
+        dst_ip: ip32(16),
         src: be16(0),
         dst: be16(2),
         seq: be32(4),
@@ -504,64 +767,211 @@ fn parse_tcp(p: &[u8]) -> Option<Segment> {
 }
 
 impl Sniffer {
-    fn outbound(&mut self, packet: &[u8]) {
+    /// Sets the time of the packets that pass until the next call.
+    pub fn set_now(&mut self, now: Instant) {
+        self.now = Some(now);
+    }
+
+    fn now(&self) -> Instant {
+        self.now.unwrap_or_else(Instant::now)
+    }
+
+    pub(crate) fn outbound(&mut self, packet: &[u8]) {
         let Some(s) = parse_tcp(packet) else { return };
-        let f = self.flows.entry((s.src, s.dst)).or_default();
+        let now = self.now();
+        let f = self.flows.entry((s.dst_ip, s.src, s.dst)).or_default();
         f.stats.segments_out += 1;
         if s.syn {
             f.local_scale = s.window_scale.is_some();
         }
+        if s.window == 0 && !s.syn {
+            f.stats.zero_windows_out += 1;
+        }
         if s.payload == 0 {
             f.stats.acks_out += 1;
+            if !s.syn
+                && !s.fin
+                && s.ack.is_some()
+                && s.ack == f.last_ack_out
+                && Some(s.window) == f.last_win_out
+            {
+                f.stats.dup_acks_out += 1;
+            }
+        }
+        if let Some(ack) = s.ack {
+            f.last_ack_out = Some(ack);
+            f.last_win_out = Some(s.window);
+            if f.rcv_nxt.is_none_or(|n| seq_lt(n, ack)) {
+                f.rcv_nxt = Some(ack);
+            }
         }
         f.stats.data_bytes_out += s.payload as u64;
         let len = s.payload as u32 + u32::from(s.syn) + u32::from(s.fin);
         let end = s.seq.wrapping_add(len);
+        if len > 0 {
+            f.first_send.get_or_insert(now);
+            f.rto.on_send(now, end);
+        }
         if len > 0
             && let Some(max) = f.snd_max
             && seq_lt(s.seq, max)
         {
             f.stats.retransmits += 1;
             f.stats.retransmitted_bytes += u64::from(len.min(max.wrapping_sub(s.seq)));
+            // Classify as smoltcp decides: the fast retransmit resends the
+            // first unacknowledged segment once, right after the third
+            // duplicate ACK; a timeout resends from there on.
+            if Some(s.seq) == f.snd_una {
+                let armed = f.fast_armed.take();
+                if armed.is_some_and(|t| now.saturating_duration_since(t) <= FAST_RETRANSMIT_WITHIN)
+                {
+                    f.stats.fast_retransmits += 1;
+                } else {
+                    if armed.is_some() {
+                        f.stats.fast_retransmits_missed += 1;
+                    }
+                    f.stats.rto_events += 1;
+                    f.rto.on_rto();
+                    f.rls = Some(s.seq);
+                }
+                f.rto.on_retransmit();
+            }
+            // Segments sent again give no RTT sample (Karn).
+            for u in f.unacked.iter_mut() {
+                if seq_lt(s.seq, u.0) && !seq_lt(end, u.0.wrapping_sub(1)) {
+                    u.2 = true;
+                }
+            }
+        } else if len > 0 && f.snd_max.is_none_or(|m| seq_lt(m, end)) {
+            f.unacked.push_back((end, now, false));
         }
         if f.snd_max.is_none_or(|m| seq_lt(m, end)) {
             f.snd_max = Some(end);
+        }
+        if len > 0 && f.rls.is_none_or(|r| seq_lt(r, end)) {
+            f.rls = Some(end);
         }
         if let (Some(max), Some(una)) = (f.snd_max, f.snd_una) {
             let inflight = u64::from(max.wrapping_sub(una));
             if inflight < 1 << 31 {
                 f.stats.max_inflight = f.stats.max_inflight.max(inflight);
+                if let Some(t0) = f.first_send {
+                    let sec = now.saturating_duration_since(t0).as_secs() as usize;
+                    if sec < 3600 {
+                        let v = &mut f.stats.inflight_per_s;
+                        if v.len() <= sec {
+                            v.resize(sec + 1, 0);
+                        }
+                        v[sec] = v[sec].max(inflight);
+                    }
+                }
             }
         }
     }
 
-    fn inbound(&mut self, packet: &[u8]) {
+    pub(crate) fn inbound(&mut self, packet: &[u8]) {
         let Some(s) = parse_tcp(packet) else { return };
-        let f = self.flows.entry((s.dst, s.src)).or_default();
+        let now = self.now();
+        let f = self.flows.entry((s.src_ip, s.dst, s.src)).or_default();
         if s.syn {
             f.peer_scale = s.window_scale;
-        }
-        if let Some(ack) = s.ack
-            && f.snd_una.is_none_or(|u| seq_lt(u, ack))
-        {
-            f.snd_una = Some(ack);
         }
         // Windows in SYN segments are never scaled.
         let shift = match (s.syn, f.local_scale, f.peer_scale) {
             (false, true, Some(p)) => p.min(14),
             _ => 0,
         };
-        f.stats.max_peer_window = f.stats.max_peer_window.max(u64::from(s.window) << shift);
+        let win = u64::from(s.window) << shift;
+        if let Some(ack) = s.ack {
+            // smoltcp's duplicate ACK: no data, the same acknowledgement as
+            // the last one, data outstanding, and the window unchanged.
+            let dup = s.payload == 0
+                && Some(ack) == f.last_ack_in
+                && f.rls.is_some_and(|m| seq_lt(ack, m))
+                && Some(win) == f.last_win_in;
+            if dup {
+                f.stats.dup_acks_in += 1;
+                f.dup_acks += 1;
+                if f.dup_acks == 3 {
+                    f.fast_armed = Some(now);
+                }
+            } else {
+                f.dup_acks = 0;
+                f.last_ack_in = Some(ack);
+            }
+            if f.rls.is_some_and(|r| seq_lt(r, ack)) {
+                f.rls = Some(ack);
+            }
+            if f.snd_una.is_none_or(|u| seq_lt(u, ack)) {
+                f.snd_una = Some(ack);
+                f.fast_armed = None;
+                f.rto.on_ack(now, ack);
+                while let Some(&(end, sent, again)) = f.unacked.front() {
+                    if seq_lt(ack, end) {
+                        break;
+                    }
+                    if !again {
+                        f.rtt
+                            .add(now.saturating_duration_since(sent).as_secs_f64() * 1e3);
+                    }
+                    f.unacked.pop_front();
+                }
+            }
+        }
+        f.last_win_in = Some(win);
+        f.stats.max_peer_window = f.stats.max_peer_window.max(win);
         if s.window == 0 && !s.syn {
             f.stats.zero_windows_in += 1;
         }
+        let start = s.seq.wrapping_add(u32::from(s.syn));
+        let end = start.wrapping_add(s.payload as u32);
+        if s.syn {
+            f.rcv_nxt = Some(end);
+        } else if s.payload > 0 {
+            f.stats.data_segments_in += 1;
+            match f.rcv_nxt {
+                Some(next) if !seq_lt(next, end) => {
+                    f.stats.dup_segments_in += 1;
+                    f.stats.dup_bytes_in += s.payload as u64;
+                }
+                Some(next) if seq_lt(next, start) => f.stats.ooo_segments_in += 1,
+                _ => f.rcv_nxt = Some(end),
+            }
+        }
     }
 
-    /// The counters of the connection between these ports.
+    fn finish(f: &Flow) -> FlowStats {
+        let mut st = f.stats.clone();
+        st.rtt_ms = f.rtt.summary();
+        if f.rto.have {
+            st.rto_ms = Some(f64::from(f.rto.rto));
+            st.srtt_ms = Some(f64::from(f.rto.srtt));
+            st.rttvar_ms = Some(f64::from(f.rto.rttvar));
+        }
+        if f.first_send.is_some() {
+            st.rto_max_ms = Some(f64::from(f.rto.rto_max));
+        }
+        st
+    }
+
+    /// The counters of the connection between these ports (any peer).
     pub fn flow(&self, local_port: u16, remote_port: u16) -> Option<FlowStats> {
         self.flows
-            .get(&(local_port, remote_port))
-            .map(|f| f.stats.clone())
+            .iter()
+            .find(|((_, l, r), _)| *l == local_port && *r == remote_port)
+            .map(|(_, f)| Self::finish(f))
+    }
+
+    /// The counters of the connection with `remote` between these ports.
+    pub fn flow_with(
+        &self,
+        remote: [u8; 4],
+        local_port: u16,
+        remote_port: u16,
+    ) -> Option<FlowStats> {
+        self.flows
+            .get(&(u32::from_be_bytes(remote), local_port, remote_port))
+            .map(Self::finish)
     }
 }
 
@@ -609,6 +1019,106 @@ mod tests {
         writer.await.unwrap().unwrap();
         reader.await.unwrap().unwrap();
         assert_eq!((out.bytes(), inq.bytes()), (0, 0));
+    }
+
+    /// An IPv4 TCP packet from `src` to `dst` (addresses 10.0.0.x, ports
+    /// 1000 + x) without checksums.
+    fn tcp(src: u8, dst: u8, seq: u32, ack: Option<u32>, flags: u8, payload: usize) -> Vec<u8> {
+        let mut p = vec![0u8; 40 + payload];
+        let total = p.len() as u16;
+        p[0] = 0x45;
+        p[2..4].copy_from_slice(&total.to_be_bytes());
+        p[9] = 6;
+        p[12..16].copy_from_slice(&[10, 0, 0, src]);
+        p[16..20].copy_from_slice(&[10, 0, 0, dst]);
+        let t = &mut p[20..];
+        t[0..2].copy_from_slice(&(1000 + u16::from(src)).to_be_bytes());
+        t[2..4].copy_from_slice(&(1000 + u16::from(dst)).to_be_bytes());
+        t[4..8].copy_from_slice(&seq.to_be_bytes());
+        t[8..12].copy_from_slice(&ack.unwrap_or(0).to_be_bytes());
+        t[12] = 5 << 4;
+        t[13] = flags | if ack.is_some() { 0x10 } else { 0 };
+        t[14..16].copy_from_slice(&1000u16.to_be_bytes());
+        p
+    }
+
+    #[test]
+    fn sniffer_tells_fast_retransmits_from_timeouts() {
+        const SYN: u8 = 0x02;
+        let (mut snd, mut rcv) = (Sniffer::default(), Sniffer::default());
+        // A packet both ends see.
+        fn pass(snd: &mut Sniffer, rcv: &mut Sniffer, p: Vec<u8>, from_sender: bool) {
+            if from_sender {
+                snd.outbound(&p);
+                rcv.inbound(&p);
+            } else {
+                rcv.outbound(&p);
+                snd.inbound(&p);
+            }
+        }
+        macro_rules! both {
+            ($p:expr, $from_sender:expr) => {
+                pass(&mut snd, &mut rcv, $p, $from_sender)
+            };
+        }
+        both!(tcp(1, 2, 99, None, SYN, 0), true);
+        both!(tcp(2, 1, 499, Some(100), SYN, 0), false);
+        // Five segments of 100 bytes; the first is lost.
+        for i in 0..5 {
+            snd.outbound(&tcp(1, 2, 100 + i * 100, Some(500), 0, 100));
+            if i > 0 {
+                rcv.inbound(&tcp(1, 2, 100 + i * 100, Some(500), 0, 100));
+            }
+        }
+        // Four duplicate ACKs, then the fast retransmit, which fills the
+        // hole.
+        for _ in 0..4 {
+            both!(tcp(2, 1, 500, Some(100), 0, 0), false);
+        }
+        both!(tcp(1, 2, 100, Some(500), 0, 100), true);
+        both!(tcp(2, 1, 500, Some(600), 0, 0), false);
+        // The next segment is lost and resent after a timeout, together
+        // with the one after it (go-back-N): the receiver gets the second
+        // one twice.
+        snd.outbound(&tcp(1, 2, 600, Some(500), 0, 100));
+        both!(tcp(1, 2, 700, Some(500), 0, 100), true);
+        both!(tcp(2, 1, 500, Some(600), 0, 0), false);
+        both!(tcp(1, 2, 600, Some(500), 0, 100), true);
+        both!(tcp(2, 1, 500, Some(800), 0, 0), false);
+        both!(tcp(1, 2, 700, Some(500), 0, 100), true);
+        both!(tcp(2, 1, 500, Some(800), 0, 0), false);
+
+        let s = snd.flow(1001, 1002).unwrap();
+        assert_eq!(s.dup_acks_in, 5);
+        assert_eq!(s.fast_retransmits, 1);
+        assert_eq!(s.rto_events, 1);
+        assert_eq!(s.retransmits, 3);
+        assert_eq!(s.rto_max_ms, Some(2000.0));
+        let r = rcv.flow(1002, 1001).unwrap();
+        assert_eq!(r.data_segments_in, 8);
+        assert_eq!(r.ooo_segments_in, 5);
+        assert_eq!(r.dup_segments_in, 1);
+        // Four for the first hole, one for the second, one answering the
+        // duplicate.
+        assert_eq!(r.dup_acks_out, 6);
+
+        // A third loss: three duplicate ACKs, but no fast retransmit (the
+        // device refused it); the timeout resends 1.2 s later.
+        let t = Instant::now();
+        snd.set_now(t);
+        for i in 0..4 {
+            snd.outbound(&tcp(1, 2, 800 + i * 100, Some(500), 0, 100));
+        }
+        for _ in 0..3 {
+            snd.inbound(&tcp(2, 1, 500, Some(800), 0, 0));
+        }
+        snd.set_now(t + Duration::from_millis(1200));
+        snd.outbound(&tcp(1, 2, 800, Some(500), 0, 100));
+        let s = snd.flow(1001, 1002).unwrap();
+        assert_eq!(s.dup_acks_in, 8);
+        assert_eq!(s.fast_retransmits, 1);
+        assert_eq!(s.fast_retransmits_missed, 1);
+        assert_eq!(s.rto_events, 2);
     }
 
     #[test]

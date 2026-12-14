@@ -1,0 +1,941 @@
+//! The scenario of a `sim` run: a simulated network, the nodes on it (each a
+//! golem-p2p endpoint with one smoltcp interface), how their IP packets are
+//! carried, and the TCP transfers between them. Read from a TOML file,
+//! optionally changed from the command line (`--set key=value`). See
+//! README.md for the format and `smoltcp-experiments/scenarios/` for
+//! examples.
+
+use std::{
+    net::Ipv4Addr,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+use anyhow::{Context as _, anyhow, bail, ensure};
+use golem_p2p::{CongestionController, TransportTuning};
+use golem_p2p_sim::{
+    gns::core::{LinkOverrides, NodeKind, QueueLimit, Selector, Topology, units},
+    topology,
+};
+use serde::{Deserialize, Deserializer, Serialize, de};
+
+/// The whole scenario, after defaults and overrides.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Scenario {
+    /// Free text.
+    #[serde(default)]
+    pub description: String,
+    pub network: Network,
+    #[serde(default)]
+    pub tcp: Tcp,
+    #[serde(default)]
+    pub carrier: CarrierConfig,
+    #[serde(default)]
+    pub quic: Quic,
+    #[serde(default)]
+    pub run: RunConfig,
+    /// Nodes; default one per host of the topology, named as the host.
+    #[serde(default, rename = "node")]
+    pub nodes: Vec<Node>,
+    #[serde(rename = "transfer")]
+    pub transfers: Vec<Transfer>,
+}
+
+/// The simulated network.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Network {
+    /// `pair` (hosts `a` and `b` on one link), `dumbbell` (clients `c1`..
+    /// and servers `s1`.. on both sides of one bottleneck link), `star`
+    /// (hosts `h1`.. each on its own link to one router). Ignored with
+    /// `file`.
+    #[serde(default = "default_topology")]
+    pub topology: String,
+    /// A topology in the simulator's TOML format instead, relative to the
+    /// scenario file.
+    #[serde(default)]
+    pub file: Option<PathBuf>,
+    /// One-way delay of the link (pair), the bottleneck (dumbbell) or each
+    /// access link (star).
+    #[serde(default = "zero_duration", with = "duration_str")]
+    pub delay: Duration,
+    #[serde(default = "default_rate")]
+    pub rate: String,
+    /// Queue limit of those links: packets (`1000p`), bytes (`4MiB`) or
+    /// time (`50ms`).
+    #[serde(default = "default_link_queue")]
+    pub queue: String,
+    /// Random loss of those links in both directions: `"0.1%"`, or
+    /// `{ model = "gilbert-elliott", p = "0.1%", r = "30%" }` (optional
+    /// `loss-good`, `loss-bad`).
+    #[serde(default)]
+    pub loss: Option<Loss>,
+    /// Uniform jitter of those links.
+    #[serde(default = "zero_duration", with = "duration_str")]
+    pub jitter: Duration,
+    /// Clients and servers of `dumbbell`.
+    #[serde(default = "one")]
+    pub clients: usize,
+    #[serde(default = "one")]
+    pub servers: usize,
+    /// Hosts of `star`.
+    #[serde(default = "two")]
+    pub hosts: usize,
+    /// Worker threads of the simulator.
+    #[serde(default = "two")]
+    pub workers: usize,
+    /// How long before a packet is due a simulator worker stops sleeping and
+    /// spins, microseconds (0: never spins).
+    #[serde(default)]
+    pub spin_us: u64,
+}
+
+/// A loss model of the scenario's links.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(untagged)]
+pub enum Loss {
+    /// Bernoulli, `"0.1%"`.
+    Percent(String),
+    /// Gilbert-Elliott.
+    Model(LossModel),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct LossModel {
+    /// `gilbert-elliott` or `bernoulli`.
+    pub model: String,
+    pub p: String,
+    #[serde(default)]
+    pub r: Option<String>,
+    #[serde(default)]
+    pub loss_good: Option<String>,
+    #[serde(default)]
+    pub loss_bad: Option<String>,
+}
+
+/// smoltcp settings, of all nodes unless a node overrides them.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Tcp {
+    /// IP MTU of the interfaces (the MSS is 40 bytes less). With the
+    /// datagram carrier it is lowered to the largest QUIC datagram.
+    pub mtu: usize,
+    /// Receive and transmit buffer of every TCP socket (unless the two
+    /// below are given).
+    #[serde(with = "size_str")]
+    pub buffer: u64,
+    #[serde(
+        default,
+        with = "opt_size_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub rx_buffer: Option<u64>,
+    #[serde(
+        default,
+        with = "opt_size_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tx_buffer: Option<u64>,
+    /// `none`, `reno` or `cubic`.
+    pub cc: crate::spec::Cc,
+    pub nagle: bool,
+    /// Delayed ACK timeout (`"10ms"`), or `"off"`.
+    pub ack_delay: String,
+    pub checksums: bool,
+}
+
+impl Default for Tcp {
+    fn default() -> Self {
+        Self {
+            mtu: 1500,
+            buffer: 4 << 20,
+            rx_buffer: None,
+            tx_buffer: None,
+            cc: crate::spec::Cc::None,
+            nagle: true,
+            ack_delay: "10ms".into(),
+            checksums: true,
+        }
+    }
+}
+
+impl Tcp {
+    pub fn rx(&self) -> usize {
+        self.rx_buffer.unwrap_or(self.buffer) as usize
+    }
+
+    pub fn tx(&self) -> usize {
+        self.tx_buffer.unwrap_or(self.buffer) as usize
+    }
+
+    pub fn ack_delay(&self) -> anyhow::Result<Option<Duration>> {
+        if self.ack_delay == "off" {
+            return Ok(None);
+        }
+        Ok(Some(parse_duration(&self.ack_delay)?))
+    }
+
+    fn check(&self) -> anyhow::Result<()> {
+        ensure!(
+            (576..=65535).contains(&self.mtu),
+            "tcp.mtu must be 576 to 65535"
+        );
+        for (name, v) in [("receive", self.rx()), ("transmit", self.tx())] {
+            ensure!(
+                (1024..=(256 << 20)).contains(&v),
+                "TCP {name} buffer must be 1 KiB to 256 MiB"
+            );
+        }
+        self.ack_delay()?;
+        Ok(())
+    }
+}
+
+/// What carries the IP packets between two nodes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum CarrierKind {
+    /// Length-prefixed packets on one bidirectional QUIC stream per pair
+    /// (per lane), back-pressure, nothing dropped.
+    Stream,
+    /// The same stream behind a queue that drops the newest packet when
+    /// full.
+    StreamDrop,
+    /// Each packet in one QUIC datagram; only TCP repairs loss.
+    Datagram,
+}
+
+/// How TCP connections between a pair of nodes are spread over streams.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lanes {
+    /// This many streams per pair; a connection's stream is fixed by its
+    /// client port.
+    Fixed(u32),
+    /// One stream per TCP connection.
+    PerConnection,
+}
+
+impl Serialize for Lanes {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        match self {
+            Lanes::Fixed(n) => s.serialize_u32(*n),
+            Lanes::PerConnection => s.serialize_str("per-connection"),
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Lanes {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        match Raw::deserialize(d)? {
+            Raw::Int(n) if (1..=64).contains(&n) => Ok(Lanes::Fixed(n as u32)),
+            Raw::Str(s) if s == "per-connection" => Ok(Lanes::PerConnection),
+            Raw::Str(s) => match s.parse::<u32>() {
+                Ok(n) if (1..=64).contains(&n) => Ok(Lanes::Fixed(n)),
+                _ => Err(de::Error::custom(format!(
+                    "lanes: 1 to 64 or \"per-connection\", not {s:?}"
+                ))),
+            },
+            _ => Err(de::Error::custom("lanes: 1 to 64 or \"per-connection\"")),
+        }
+    }
+}
+
+/// The carrier of all pairs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct CarrierConfig {
+    pub kind: CarrierKind,
+    /// Limit of the queue between a stack and its carrier, per pair and
+    /// direction: packets (`"1024p"`) or bytes (`"256KiB"`). Default 256 KiB
+    /// for `stream` and `datagram`, 1024 packets for `stream-drop`.
+    #[serde(default)]
+    pub queue: Option<String>,
+    /// Streams per pair (stream carriers only).
+    #[serde(default = "one_lane")]
+    pub lanes: Lanes,
+}
+
+impl Default for CarrierConfig {
+    fn default() -> Self {
+        Self {
+            kind: CarrierKind::Stream,
+            queue: None,
+            lanes: Lanes::Fixed(1),
+        }
+    }
+}
+
+/// A queue limit of the carrier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Limit {
+    Packets(usize),
+    Bytes(usize),
+}
+
+impl CarrierConfig {
+    pub fn limit(&self) -> anyhow::Result<Limit> {
+        let s = match (&self.queue, self.kind) {
+            (Some(q), _) => q.clone(),
+            (None, CarrierKind::StreamDrop) => "1024p".into(),
+            (None, _) => "256KiB".into(),
+        };
+        match units::parse_queue_limit(&s).map_err(anyhow::Error::msg)? {
+            QueueLimit::Packets(n) if n > 0 => Ok(Limit::Packets(n as usize)),
+            QueueLimit::Bytes(n) if n >= 1024 => Ok(Limit::Bytes(n as usize)),
+            _ => bail!("carrier.queue: at least 1 packet or 1 KiB, not {s:?}"),
+        }
+    }
+}
+
+/// QUIC settings (golem-p2p's `TransportTuning`). Sizes accept units.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Quic {
+    #[serde(
+        default,
+        with = "opt_size_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub stream_window: Option<u64>,
+    #[serde(
+        default,
+        with = "opt_size_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub conn_window: Option<u64>,
+    #[serde(
+        default,
+        with = "opt_size_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub send_window: Option<u64>,
+    /// `cubic`, `new-reno` or `bbr`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cc: Option<String>,
+    #[serde(
+        default,
+        with = "opt_size_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub initial_window: Option<u64>,
+}
+
+impl Quic {
+    /// `self` with the fields `over` sets replaced.
+    pub fn merged(&self, over: &Quic) -> Quic {
+        Quic {
+            stream_window: over.stream_window.or(self.stream_window),
+            conn_window: over.conn_window.or(self.conn_window),
+            send_window: over.send_window.or(self.send_window),
+            cc: over.cc.clone().or_else(|| self.cc.clone()),
+            initial_window: over.initial_window.or(self.initial_window),
+        }
+    }
+
+    pub fn tuning(&self) -> anyhow::Result<TransportTuning> {
+        let mut t = TransportTuning::default();
+        if let Some(w) = self.stream_window {
+            t.stream_receive_window = w;
+        }
+        t.receive_window = self.conn_window;
+        if let Some(w) = self.send_window {
+            t.send_window = w;
+        }
+        t.congestion_controller = match self.cc.as_deref() {
+            None | Some("cubic") => CongestionController::Cubic,
+            Some("new-reno") => CongestionController::NewReno,
+            Some("bbr") => CongestionController::Bbr,
+            Some(c) => bail!("quic.cc: cubic, new-reno or bbr, not {c:?}"),
+        };
+        t.initial_window = self.initial_window;
+        Ok(t)
+    }
+}
+
+/// How a run is driven and measured.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
+pub struct RunConfig {
+    /// tokio worker threads (all nodes share one runtime).
+    pub threads: usize,
+    /// The steady rate of a transfer is measured from this fraction of its
+    /// duration to its end.
+    pub steady_from: f64,
+    /// How long a run may take beyond the last transfer's end.
+    #[serde(with = "duration_str")]
+    pub grace: Duration,
+    /// Send a known pattern and check every byte received.
+    pub verify: bool,
+    /// Sampling interval of the received bytes.
+    #[serde(with = "duration_str")]
+    pub sample: Duration,
+    /// Gaps without progress longer than this count as stalls.
+    #[serde(with = "duration_str")]
+    pub stall: Duration,
+    /// Connect every pair of nodes that has a transfer (QUIC handshake)
+    /// before the transfers start. The carrier itself is always opened on
+    /// demand, by the first packet.
+    pub preconnect: bool,
+}
+
+impl Default for RunConfig {
+    fn default() -> Self {
+        Self {
+            threads: 4,
+            steady_from: 0.5,
+            grace: Duration::from_secs(30),
+            verify: false,
+            sample: Duration::from_millis(100),
+            stall: Duration::from_millis(200),
+            preconnect: true,
+        }
+    }
+}
+
+/// One node: a golem-p2p endpoint on a host and one smoltcp interface.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Node {
+    pub name: String,
+    /// The simulated host (default: the node's name).
+    #[serde(default)]
+    pub host: Option<String>,
+    /// The virtual IPv4 address of the node's interface (default
+    /// 10.99.x.y by position).
+    #[serde(default)]
+    pub addr: Option<Ipv4Addr>,
+    /// QUIC settings of this node over `[quic]`.
+    #[serde(default)]
+    pub quic: Quic,
+    /// TCP buffers of the sockets on this node, over `[tcp]`.
+    #[serde(
+        default,
+        with = "opt_size_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub tcp_buffer: Option<u64>,
+}
+
+/// What a transfer does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Kind {
+    /// Data one way for `duration` (or until `amount`).
+    Bulk,
+    /// A request of `request` bytes every `every`, answered with `response`
+    /// bytes; the time to the whole answer is measured.
+    Requests,
+}
+
+/// Which way a bulk transfer's data goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Dir {
+    /// The client sends.
+    Upload,
+    /// The server sends.
+    Download,
+}
+
+/// TCP connections from `client` to `server`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields, rename_all = "kebab-case")]
+pub struct Transfer {
+    /// Name in the output (default `client->server`).
+    #[serde(default)]
+    pub name: Option<String>,
+    pub client: String,
+    pub server: String,
+    #[serde(default = "default_kind")]
+    pub kind: Kind,
+    #[serde(default = "default_dir")]
+    pub direction: Dir,
+    /// Parallel TCP connections.
+    #[serde(default = "one")]
+    pub connections: usize,
+    /// When the client connects, from the start of the run.
+    #[serde(default = "zero_duration", with = "duration_str")]
+    pub start: Duration,
+    /// How long data is sent (bulk) or requests are made.
+    #[serde(default = "default_duration", with = "duration_str")]
+    pub duration: Duration,
+    /// Stop earlier once all connections together sent this much (bulk).
+    #[serde(
+        default,
+        with = "opt_size_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub amount: Option<u64>,
+    /// Requests: interval, request and response size.
+    #[serde(default = "default_every", with = "duration_str")]
+    pub every: Duration,
+    #[serde(default = "default_small")]
+    pub request: usize,
+    #[serde(default = "default_small")]
+    pub response: usize,
+}
+
+impl Transfer {
+    pub fn label(&self) -> String {
+        self.name
+            .clone()
+            .unwrap_or_else(|| format!("{}->{}", self.client, self.server))
+    }
+}
+
+fn default_topology() -> String {
+    "pair".into()
+}
+fn default_rate() -> String {
+    "unlimited".into()
+}
+fn default_link_queue() -> String {
+    "1000p".into()
+}
+fn zero_duration() -> Duration {
+    Duration::ZERO
+}
+fn default_duration() -> Duration {
+    Duration::from_secs(10)
+}
+fn default_every() -> Duration {
+    Duration::from_millis(200)
+}
+fn default_small() -> usize {
+    100
+}
+fn one() -> usize {
+    1
+}
+fn two() -> usize {
+    2
+}
+fn one_lane() -> Lanes {
+    Lanes::Fixed(1)
+}
+fn default_kind() -> Kind {
+    Kind::Bulk
+}
+fn default_dir() -> Dir {
+    Dir::Upload
+}
+
+/// An integer or a string, for values that take either.
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum Raw {
+    Int(u64),
+    Str(String),
+}
+
+/// A size: an integer (bytes) or a string with a unit (`"4MiB"`, `"1250kB"`).
+pub fn parse_size(s: &str) -> anyhow::Result<u64> {
+    if let Ok(n) = s.trim().parse::<u64>() {
+        return Ok(n);
+    }
+    units::parse_size(s).map_err(anyhow::Error::msg)
+}
+
+/// A duration with a unit (`"45ms"`, `"10s"`).
+pub fn parse_duration(s: &str) -> anyhow::Result<Duration> {
+    units::parse_duration(s)
+        .map(Duration::from_nanos)
+        .map_err(anyhow::Error::msg)
+}
+
+fn fmt_duration(d: &Duration) -> String {
+    units::format_duration(d.as_nanos() as u64)
+}
+
+mod size_str {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(v: &u64, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_u64(*v)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<u64, D::Error> {
+        match Raw::deserialize(d)? {
+            Raw::Int(n) => Ok(n),
+            Raw::Str(s) => parse_size(&s).map_err(de::Error::custom),
+        }
+    }
+}
+
+mod opt_size_str {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(v: &Option<u64>, s: S) -> Result<S::Ok, S::Error> {
+        match v {
+            Some(n) => s.serialize_u64(*n),
+            None => s.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Option<u64>, D::Error> {
+        super::size_str::deserialize(d).map(Some)
+    }
+}
+
+mod duration_str {
+    use super::*;
+
+    pub fn serialize<S: serde::Serializer>(v: &Duration, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&fmt_duration(v))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Duration, D::Error> {
+        let s = String::deserialize(d)?;
+        parse_duration(&s).map_err(de::Error::custom)
+    }
+}
+
+fn percent(s: &str) -> anyhow::Result<f64> {
+    units::parse_percent(s).map_err(anyhow::Error::msg)
+}
+
+impl Loss {
+    pub fn selector(&self) -> anyhow::Result<Selector> {
+        Ok(match self {
+            Loss::Percent(p) => Selector::bernoulli(percent(p)?),
+            Loss::Model(m) => match m.model.as_str() {
+                "bernoulli" => Selector::bernoulli(percent(&m.p)?),
+                "gilbert-elliott" => Selector::GilbertElliott {
+                    p: percent(&m.p)?,
+                    r: percent(m.r.as_deref().ok_or_else(|| anyhow!("loss.r is missing"))?)?,
+                    loss_good: m.loss_good.as_deref().map_or(Ok(0.0), percent)?,
+                    loss_bad: m.loss_bad.as_deref().map_or(Ok(1.0), percent)?,
+                },
+                other => bail!("loss.model: bernoulli or gilbert-elliott, not {other:?}"),
+            },
+        })
+    }
+}
+
+impl Network {
+    /// The link parameters the built-in topologies use.
+    pub fn link(&self) -> anyhow::Result<LinkOverrides> {
+        let mut l = LinkOverrides::default()
+            .delay(self.delay)
+            .rate(units::parse_rate(&self.rate).map_err(anyhow::Error::msg)?)
+            .queue(units::parse_queue_limit(&self.queue).map_err(anyhow::Error::msg)?);
+        if let Some(loss) = &self.loss {
+            l = l.loss(loss.selector()?);
+        }
+        if !self.jitter.is_zero() {
+            l = l.jitter(self.jitter);
+        }
+        Ok(l)
+    }
+
+    /// Builds the topology (`base`: the directory of the scenario file).
+    pub fn topology(&self, base: &Path) -> anyhow::Result<Topology> {
+        if let Some(f) = &self.file {
+            return topology::load(&base.join(f));
+        }
+        match self.topology.as_str() {
+            "pair" => topology::two_hosts(self.link()?),
+            "dumbbell" => topology::dumbbell(self.clients, self.servers, self.link()?, None),
+            "star" => topology::star(self.hosts, self.link()?),
+            t => bail!("network.topology: pair, dumbbell or star, not {t:?}"),
+        }
+    }
+}
+
+/// Reads a scenario file and applies `sets` (`a.b.c=value`, in order).
+/// Returns the scenario and the directory relative paths are taken from.
+pub fn load(path: &Path, sets: &[String]) -> anyhow::Result<(Scenario, PathBuf)> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let base = path
+        .parent()
+        .map(Path::to_path_buf)
+        .unwrap_or_else(|| PathBuf::from("."));
+    Ok((parse(&text, sets)?, base))
+}
+
+/// Parses a scenario and applies `sets`.
+pub fn parse(text: &str, sets: &[String]) -> anyhow::Result<Scenario> {
+    let mut doc: toml::Table = toml::from_str(text).context("parsing the scenario")?;
+    for s in sets {
+        apply_set(&mut doc, s).with_context(|| format!("--set {s}"))?;
+    }
+    let mut sc: Scenario = toml::Value::Table(doc)
+        .try_into()
+        .context("reading the scenario")?;
+    sc.complete()?;
+    Ok(sc)
+}
+
+/// Sets `path=value` in `doc`. The path is dot-separated; a number selects
+/// an element of an array of tables (`transfer.0.connections=4`). The value
+/// is read as TOML (`4`, `true`, `"x"`, `{ ... }`) or else taken as a
+/// string (`4MiB`, `45ms`).
+fn apply_set(doc: &mut toml::Table, set: &str) -> anyhow::Result<()> {
+    let (path, value) = set
+        .split_once('=')
+        .ok_or_else(|| anyhow!("expected key=value"))?;
+    let value: toml::Value = match toml::from_str::<toml::Table>(&format!("v = {value}")) {
+        Ok(mut t) => t.remove("v").expect("parsed"),
+        Err(_) => toml::Value::String(value.to_string()),
+    };
+    let keys: Vec<&str> = path.trim().split('.').collect();
+    ensure!(keys.iter().all(|k| !k.is_empty()), "empty key in {path:?}");
+    let mut root = toml::Value::Table(std::mem::take(doc));
+    let r = set_in(&mut root, &keys, value);
+    if let toml::Value::Table(t) = root {
+        *doc = t;
+    }
+    r
+}
+
+fn set_in(cur: &mut toml::Value, keys: &[&str], value: toml::Value) -> anyhow::Result<()> {
+    let (k, rest) = keys.split_first().expect("non-empty");
+    let slot = match cur {
+        toml::Value::Table(t) => t
+            .entry(k.to_string())
+            .or_insert_with(|| toml::Value::Table(toml::Table::new())),
+        toml::Value::Array(a) => {
+            let i: usize = k
+                .parse()
+                .map_err(|_| anyhow!("{k}: a list needs an index (e.g. transfer.0.start)"))?;
+            let n = a.len();
+            a.get_mut(i)
+                .ok_or_else(|| anyhow!("index {i} beyond the {n} elements"))?
+        }
+        _ => bail!("{k}: the parent is not a table or list"),
+    };
+    if rest.is_empty() {
+        *slot = value;
+        Ok(())
+    } else {
+        set_in(slot, rest, value)
+    }
+}
+
+impl Scenario {
+    /// Fills in defaults that depend on the rest and checks the whole.
+    fn complete(&mut self) -> anyhow::Result<()> {
+        self.tcp.check()?;
+        self.carrier.limit()?;
+        self.quic.tuning()?;
+        if self.carrier.kind == CarrierKind::Datagram {
+            ensure!(
+                self.carrier.lanes == Lanes::Fixed(1),
+                "carrier.lanes applies to stream carriers only"
+            );
+        }
+        ensure!((1..=64).contains(&self.run.threads), "run.threads: 1 to 64");
+        ensure!(
+            (0.0..1.0).contains(&self.run.steady_from),
+            "run.steady-from: 0 to below 1"
+        );
+        for (i, n) in self.nodes.iter_mut().enumerate() {
+            if n.host.is_none() {
+                n.host = Some(n.name.clone());
+            }
+            if n.addr.is_none() {
+                n.addr = Some(Ipv4Addr::new(10, 99, (i / 250) as u8, (i % 250 + 1) as u8));
+            }
+            n.quic.tuning()?;
+        }
+        ensure!(!self.transfers.is_empty(), "no [[transfer]]");
+        for t in &self.transfers {
+            ensure!(
+                t.client != t.server,
+                "a transfer from {} to itself",
+                t.client
+            );
+            ensure!(
+                (1..=256).contains(&t.connections),
+                "transfer connections: 1 to 256"
+            );
+            ensure!(!t.duration.is_zero(), "transfer duration must be above 0");
+            if t.kind == Kind::Requests {
+                ensure!(t.connections == 1, "requests use one connection");
+                ensure!(
+                    (1..=1 << 20).contains(&t.request) && (1..=1 << 20).contains(&t.response),
+                    "request and response: 1 byte to 1 MiB"
+                );
+            }
+        }
+        Ok(())
+    }
+
+    /// The nodes, from `[[node]]` or one per host of `topo`.
+    pub fn resolve_nodes(&mut self, topo: &Topology) -> anyhow::Result<()> {
+        if self.nodes.is_empty() {
+            for (i, n) in topo.nodes.iter().enumerate() {
+                if n.kind != NodeKind::Host || topo.node_addrs(i).next().is_none() {
+                    continue;
+                }
+                self.nodes.push(Node {
+                    name: n.name.clone(),
+                    host: Some(n.name.clone()),
+                    addr: None,
+                    quic: Quic::default(),
+                    tcp_buffer: None,
+                });
+            }
+            self.complete()?;
+        }
+        for n in &self.nodes {
+            let host = n.host.as_deref().unwrap_or(&n.name);
+            ensure!(
+                topo.node_id(host).is_some(),
+                "node {}: no host {host:?} in the topology",
+                n.name
+            );
+        }
+        let mut names: Vec<&str> = self.nodes.iter().map(|n| n.name.as_str()).collect();
+        names.sort_unstable();
+        names.dedup();
+        ensure!(names.len() == self.nodes.len(), "node names must be unique");
+        for t in &self.transfers {
+            for who in [&t.client, &t.server] {
+                ensure!(
+                    self.node_index(who).is_some(),
+                    "transfer {}: no node {who:?}",
+                    t.label()
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub fn node_index(&self, name: &str) -> Option<usize> {
+        self.nodes.iter().position(|n| n.name == name)
+    }
+
+    /// The QUIC settings of node `i`.
+    pub fn tuning(&self, i: usize) -> anyhow::Result<TransportTuning> {
+        self.quic.merged(&self.nodes[i].quic).tuning()
+    }
+
+    /// The TCP settings of the sockets of node `i`.
+    pub fn tcp_of(&self, i: usize) -> Tcp {
+        let mut t = self.tcp.clone();
+        if let Some(b) = self.nodes[i].tcp_buffer {
+            t.buffer = b;
+            t.rx_buffer = None;
+            t.tx_buffer = None;
+        }
+        t
+    }
+
+    /// When the last transfer ends, from the start of the run.
+    pub fn end(&self) -> Duration {
+        self.transfers
+            .iter()
+            .map(|t| t.start + t.duration)
+            .max()
+            .unwrap_or_default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const PAIR: &str = r#"
+        [network]
+        topology = "pair"
+        delay = "18ms"
+        rate = "1gbit"
+        queue = "4MiB"
+
+        [tcp]
+        mtu = 1500
+        buffer = "4MiB"
+        cc = "reno"
+        nagle = true
+        ack-delay = "10ms"
+        checksums = true
+
+        [[transfer]]
+        client = "a"
+        server = "b"
+        duration = "5s"
+    "#;
+
+    #[test]
+    fn parses_and_overrides() {
+        let sc = parse(
+            PAIR,
+            &[
+                "tcp.buffer=1MiB".into(),
+                "carrier.kind=datagram".into(),
+                "network.loss=0.1%".into(),
+                "quic.cc=bbr".into(),
+                "quic.stream-window=16MiB".into(),
+                "run.verify=true".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(sc.tcp.buffer, 1 << 20);
+        assert_eq!(sc.carrier.kind, CarrierKind::Datagram);
+        assert_eq!(sc.carrier.limit().unwrap(), Limit::Bytes(256 << 10));
+        assert!(sc.run.verify);
+        let t = sc.quic.tuning().unwrap();
+        assert_eq!(t.stream_receive_window, 16 << 20);
+        assert_eq!(t.congestion_controller, CongestionController::Bbr);
+        assert!(matches!(sc.network.link().unwrap(), LinkOverrides { .. }));
+        assert_eq!(sc.transfers[0].duration, Duration::from_secs(5));
+        assert_eq!(sc.end(), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn drop_carrier_defaults_to_packets() {
+        let sc = parse(PAIR, &["carrier.kind=\"stream-drop\"".into()]).unwrap();
+        assert_eq!(sc.carrier.limit().unwrap(), Limit::Packets(1024));
+        let sc = parse(
+            PAIR,
+            &["carrier.queue=64p".into(), "carrier.lanes=4".into()],
+        )
+        .unwrap();
+        assert_eq!(sc.carrier.limit().unwrap(), Limit::Packets(64));
+        assert_eq!(sc.carrier.lanes, Lanes::Fixed(4));
+        let sc = parse(PAIR, &["carrier.lanes=per-connection".into()]).unwrap();
+        assert_eq!(sc.carrier.lanes, Lanes::PerConnection);
+    }
+
+    #[test]
+    fn gilbert_elliott_loss() {
+        let sc = parse(
+            PAIR,
+            &[r#"network.loss={ model = "gilbert-elliott", p = "0.05%", r = "50%" }"#.into()],
+        )
+        .unwrap();
+        let s = sc.network.loss.as_ref().unwrap().selector().unwrap();
+        assert_eq!(
+            s,
+            Selector::GilbertElliott {
+                p: 0.0005,
+                r: 0.5,
+                loss_good: 0.0,
+                loss_bad: 1.0
+            }
+        );
+    }
+
+    #[test]
+    fn rejects_bad_input() {
+        assert!(parse(PAIR, &["tcp.mtu=100".into()]).is_err());
+        assert!(parse(PAIR, &["network.bogus=1".into()]).is_err());
+        assert!(parse(PAIR, &["quic.cc=vegas".into()]).is_err());
+        assert!(parse(PAIR, &["carrier.queue=0p".into()]).is_err());
+    }
+
+    #[test]
+    fn nodes_default_to_hosts() {
+        let mut sc = parse(PAIR, &[]).unwrap();
+        let topo = sc.network.topology(Path::new(".")).unwrap();
+        sc.resolve_nodes(&topo).unwrap();
+        let names: Vec<&str> = sc.nodes.iter().map(|n| n.name.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        assert_eq!(sc.nodes[1].addr, Some(Ipv4Addr::new(10, 99, 0, 2)));
+    }
+}

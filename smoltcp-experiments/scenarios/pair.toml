@@ -1,0 +1,21 @@
+# One TCP connection between two nodes on one link: 1 Gbit/s, 45 ms each
+# way (90 ms round trip), a 4 MiB drop-tail queue.
+description = "one upload over one link"
+
+[network]
+topology = "pair"
+delay = "45ms"
+rate = "1gbit"
+queue = "4MiB"
+
+[tcp]
+mtu = 1500
+buffer = "1250kB"
+
+[carrier]
+kind = "stream"
+
+[[transfer]]
+client = "a"
+server = "b"
+duration = "15s"

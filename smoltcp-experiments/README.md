@@ -5,9 +5,12 @@ Throughput experiments with a user-space TCP stack,
 `scx1332/smoltcp`, pinned in `Cargo.toml`), whose IP packets are carried by
 golem-p2p. Not part of the library and not published.
 
-Each run sets up two smoltcp interfaces (`Medium::Ip`, one IPv4 address
-each, `10.0.0.1` for the dialer and `10.0.0.2` for the listener), opens TCP
-connections between them, moves data one way and prints the result.
+Each run of `local`, `listen` and `dial` sets up two smoltcp interfaces
+(`Medium::Ip`, one IPv4 address each, `10.0.0.1` for the dialer and
+`10.0.0.2` for the listener), opens TCP connections between them, moves data
+one way and prints the result. `sim` runs a whole scenario instead: several
+nodes on a simulated network, each with one smoltcp interface, and TCP
+transfers between them (section [`sim`](#sim-a-scenario-on-a-simulated-network)).
 
 ## Carriers
 
@@ -46,8 +49,11 @@ more threads mainly add cross-thread wakeups and cost more CPU per byte.
 TCP settings: congestion control `none` by default (`--cc reno|cubic`),
 Nagle on and delayed ACK 10 ms (smoltcp's defaults, `--nagle off`,
 `--ack-delay off`), window scaling as smoltcp derives it from the receive
-buffer (shift = bits of the buffer size - 16), no timestamps and no SACK
-(smoltcp has none), minimum RTO 1 s (smoltcp's constant). MSS = MTU - 40.
+buffer (shift = bits of the buffer size - 16), no timestamps, minimum RTO
+1 s (smoltcp's constant). MSS = MTU - 40. smoltcp's receiver sends one SACK
+block with each ACK when it holds data out of order, but its sender does not
+use SACK: after three duplicate ACKs it resends the first unacknowledged
+segment, and after a retransmission timeout everything from there on.
 
 ## Commands
 
@@ -124,3 +130,260 @@ The exit code is 0 when every run completed, 3 when a run was incomplete and
 
 The congestion window of a smoltcp socket is not public; the largest data in
 flight stands in for it.
+
+## `sim`: a scenario on a simulated network
+
+    cargo run --release -p smoltcp-experiments -- sim \
+        --scenario smoltcp-experiments/scenarios/mixed.toml
+
+runs every node of a scenario in this process. Each node is a golem-p2p
+endpoint bound on one host of a network simulated by
+[global-net-simulator](https://github.com/scx1332/global-net-simulator)
+through `golem-p2p-sim` (links with rate, queue, delay, jitter and loss, in
+real time; see `docs/simulated-network.md`), and has **one** smoltcp
+interface with one IPv4 address. The routing step sends each IP packet to
+the node owning its destination address, over the golem-p2p connection of
+the pair, by the scenario's carrier. The scenario lists TCP transfers between
+the nodes; each runs one or more TCP connections, and the run reports every
+connection, every pair and the whole process.
+
+Run the commands from the repository root (scenario files name other files
+relative to themselves).
+
+### Carriers
+
+One carrier per pair of nodes (per *lane*, see `lanes`), created on demand by
+the first packet either node sends to the other.
+
+* `stream`: every IP packet with a 4-byte length prefix on one bidirectional
+  QUIC stream of the pair. Between the stack and the stream there is a queue
+  per direction (`carrier.queue`, 256 KiB by default); while it is full, the
+  stack's device refuses transmit tokens, so smoltcp keeps the data in its
+  socket buffers. Nothing is dropped. The writer takes everything queued
+  and writes it to the stream as one chunk (one chunk per packet makes
+  QUIC's send buffer slow with large windows; see the results document).
+* `stream-drop`: the same stream, but the queue drops the newest packet when
+  it is full (`carrier.queue`, 1024 packets by default) and the stack is
+  never refused. TCP sees those drops as loss.
+* `datagram`: every IP packet in one unreliable QUIC datagram, on the
+  connection iroh exposes (golem-p2p has no datagram API of its own;
+  `Connection::iroh_connection` gives access). A datagram must fit into one
+  QUIC packet: the interface MTU is set one byte below the largest datagram
+  the connection accepts at QUIC's initial path MTU (1200 bytes of UDP
+  payload), 1161 bytes on the simulator, so the MSS is 1121. Path MTU
+  discovery may raise the limit later, but black-hole detection may lower it
+  again to that floor, never below, so no packet the stack sends is too
+  large; a packet that still is (`too_large`) is dropped and counted. (The
+  byte less: when black-hole detection lowers the limit, noq-proto drops
+  every queued datagram that is not strictly smaller than the new limit,
+  which would be every full-size one.) Datagrams wait for room
+  in QUIC's datagram send buffer (1 MiB), so the queue in front of it pushes
+  back on the stack as for `stream`. QUIC does not retransmit datagrams and
+  drops the oldest received ones when its receive buffer (1.25 MB) is full;
+  TCP repairs all loss. QUIC's congestion control applies to datagrams too.
+
+With `carrier.lanes = N` (stream carriers only) each pair has N streams, and
+a TCP connection's stream is fixed by its position among the pair's
+connections (round robin); `lanes = "per-connection"` gives every TCP
+connection its own stream.
+
+Both nodes may open a lane's stream at the same moment. The stream opened by
+the node with the lower index then carries the lane both ways: each node
+sends on that one and finishes the other. With `run.preconnect` (the
+default) every pair with a transfer is connected (QUIC handshake, the lower
+index dials) before the clock starts, which also avoids two connections per
+pair; the datagram carrier always does this, to learn the datagram size.
+
+### Inside a node
+
+The node's sockets are kept in one smoltcp `SocketSet` per peer and lane, and
+each set is polled with a device that writes to that peer's carrier: smoltcp
+asks the device for a transmit token before it builds a packet, so a single
+device could not refuse by destination; this way a full carrier to one peer
+stops only the connections to that peer. Packets arriving from a peer are
+processed with that peer's set. Server sockets listen in the set of the
+client the scenario says will connect.
+
+All nodes share one tokio runtime (`run.threads`, 4 by default; the global
+`--threads` overrides it); each node's stack is one task, driven as described
+above. The simulator runs on its own threads (`network.workers`, 2).
+
+### Scenario format
+
+TOML. Every value has a default except `[network]` and at least one
+`[[transfer]]`. Sizes are bytes or take units (`"4MiB"`, `"1250kB"`),
+durations take units (`"45ms"`, `"22500us"`), loss is a percentage.
+
+```toml
+description = "free text"
+
+[network]
+topology = "pair"     # "pair" (hosts a, b), "dumbbell" (c1.., s1.. across
+                      # one bottleneck), "star" (h1.. each on its own link)
+# file = "net.toml"   # or a topology in the simulator's own format
+delay = "45ms"        # one-way delay of the link / bottleneck / each access link
+rate = "1gbit"        # or "unlimited"
+queue = "4MiB"        # drop-tail queue limit: "1000p", "4MiB" or "50ms"
+loss = "0.1%"         # or { model = "gilbert-elliott", p = "0.01%", r = "10%" }
+jitter = "0ms"
+hosts = 2             # star; dumbbell: clients = 1, servers = 1
+workers = 2           # simulator threads
+spin-us = 0           # simulator spin before a packet is due (0: sleep only)
+
+[tcp]                 # all nodes
+mtu = 1500            # IP MTU (MSS = MTU - 40); datagram carrier: lowered
+buffer = "4MiB"       # receive and transmit buffer of every socket
+# rx-buffer, tx-buffer to set them separately
+cc = "none"           # "none", "reno", "cubic"
+nagle = true
+ack-delay = "10ms"    # or "off"
+checksums = true
+
+[carrier]
+kind = "stream"       # "stream", "stream-drop", "datagram"
+queue = "256KiB"      # per pair and direction: bytes or packets ("1024p")
+lanes = 1             # streams per pair, or "per-connection"
+
+[quic]                # golem-p2p TransportTuning of all nodes
+stream-window = "1250kB"
+conn-window = "16MiB"   # default: no connection limit
+send-window = "10MB"
+cc = "cubic"            # "cubic", "new-reno", "bbr"
+initial-window = 12000
+
+[run]
+threads = 4           # tokio worker threads
+steady-from = 0.5     # steady rate: from this fraction of a transfer to its end
+grace = "30s"         # how long past the last transfer's end to wait
+verify = false        # send a known pattern and check every byte
+sample = "100ms"      # sampling of the received bytes
+stall = "200ms"       # gaps without data longer than this are stalls
+preconnect = true
+
+[[node]]              # default: one node per host, named after it
+name = "requestor"
+host = "h1"           # default: the name
+addr = "10.99.0.1"    # default: 10.99.0.<position + 1>
+quic = { stream-window = "16MiB" }   # over [quic] for this node
+tcp-buffer = "8MiB"                  # over [tcp] for this node's sockets
+
+[[transfer]]
+name = "upload"       # default "client->server"
+client = "requestor"  # connects
+server = "p1"         # listens
+kind = "bulk"         # or "requests"
+direction = "upload"  # bulk: "upload" (the client sends) or "download"
+connections = 1       # parallel TCP connections
+start = "0s"          # when the client connects
+duration = "10s"      # how long data is sent or requests are made
+amount = "256MiB"     # bulk: stop earlier after this much (all connections)
+every = "200ms"       # requests: one request every ...
+request = 100         # ... of this many bytes, answered with
+response = 100        # this many bytes
+```
+
+`scenarios/` has examples: `pair.toml` (one upload over one link),
+`mixed.toml` (a requestor uploading to four providers while two of them
+exchange data), `fan-out.toml`, `fan-in.toml`, `exchange.toml` and
+`interactive.toml` (small requests beside a bulk upload).
+
+Any value can be changed on the command line with `--set KEY=VALUE` (dotted
+keys, a number selects an element of a list; the value is read as TOML, or
+taken as a string), e.g.
+
+    B=target/release/smoltcp-experiments
+    $B sim --scenario smoltcp-experiments/scenarios/pair.toml \
+        --set carrier.kind=datagram --set network.loss=0.1% \
+        --set quic.cc=bbr --set tcp.cc=reno --set transfer.0.connections=4 \
+        --repeat 3 --label datagram-loss
+
+`--repeat N` runs the scenario N times, each on a new simulated network;
+`--label` is copied into the output.
+
+### Output
+
+One JSON line per run on stdout and a summary for people on stderr; the exit
+code is 3 if a run was not complete or the simulator could not keep up. The
+main fields:
+
+* `complete` (every connection delivered everything it sent), `failed` (a
+  connection had an error other than data still on its way at the deadline),
+  `valid` (the simulator kept up: no overload drops), `mtu`, `datagram` (the
+  datagram size per pair);
+* `total`: all bulk transfers, steady and average MiB/s, Jain's index over
+  connections and over transfers;
+* `transfers`: per transfer, bytes, steady and average MiB/s, Jain's index of
+  its connections, retransmissions, timeouts, stalls, MiB/s in each second;
+  for requests, the answer time percentiles;
+* `connections`: per TCP connection, bytes sent and received, the steady
+  rate (from `run.steady-from` of the transfer to its end) and the average
+  (from the connect), the time from the connect to the first byte, the
+  ramp-up time (until a 0.5 s window reaches 90 % of the steady rate), the
+  longest gap without data and the gaps over `run.stall`, and what the
+  packets show at both ends (`sender`, `receiver`): segments, retransmitted
+  segments and bytes, duplicate ACKs, fast retransmits, fast retransmits
+  that never came (`fast_retransmits_missed`), retransmission timeouts,
+  out-of-order and duplicate segments received, zero windows,
+  largest data in flight (overall and per second), round-trip times of the
+  data, and smoltcp's RTO as it computes it;
+* `pairs`: per node and peer, QUIC's view of the connection (RTT, congestion
+  window, packets sent and lost; RTT and window sampled during the run),
+  DATAGRAM frames sent and received, the datagrams dropped (`unsent`: QUIC's
+  send buffer dropped them; `lost`: sent but not received by the peer's
+  QUIC; `receiver`: dropped from the peer's full receive buffer), and the
+  carrier of each lane (packets, queue high-water marks, drops, packets too
+  large for a datagram);
+* `nodes`: per node, socket buffer bytes, the poll loop's busy and idle
+  time, and per lane the packets, refused transmit tokens and drops;
+* `cpu` (process, simulator and tokio threads, busiest thread, CPU seconds
+  per GiB delivered), `memory` (resident set size before, at the end and the
+  peak of the run), `simulator` (link counters, drops, timing error) and the
+  `scenario` as run.
+
+Rates of a transfer with a `duration` are measured up to its end: data that
+the sender's TCP buffer still held then arrives later and is not counted (it
+still has to arrive for `complete`). A transfer with an `amount` is measured
+to its last byte.
+
+smoltcp 0.14 does not expose its counters or its congestion window, so the
+TCP counters are read from the packets that pass each device and classified
+with smoltcp's own rules: a duplicate ACK is one without data that repeats
+the previous acknowledgement and window while data is outstanding; a
+retransmission of the first unacknowledged segment within 100 ms of the
+third duplicate ACK is a fast retransmit, any other one a timeout (after
+which smoltcp resends everything outstanding); a third duplicate ACK
+followed by a timeout instead is a missed fast retransmit (smoltcp 0.14
+drops a fast retransmit that the device refuses to take at that moment, a
+full carrier queue). The RTO is emulated from the same
+round-trip samples smoltcp takes. The largest data in flight stands in for
+the congestion window.
+
+### Tests
+
+`cargo test -p smoltcp-experiments` runs, besides the `local` transfers,
+three nodes on a star with transfers in both directions and two parallel
+connections, every byte checked, over each carrier (and over two lanes), and
+a transfer over a link with 1 % loss over each carrier.
+
+### The measurement matrix
+
+`docs/tcp-over-quic-results.md` has the measurements made with this mode.
+Each cell of its tables is one `sim` command line, run three times;
+`matrix.py` holds them all, runs them and summarises the results:
+
+    cargo build --release -p smoltcp-experiments -p golem-p2p-sim
+    python3 smoltcp-experiments/matrix.py cells A        # the cells of table A
+    python3 smoltcp-experiments/matrix.py run A results-A.jsonl \
+        --cpus 0,2,4,6,8,10,12,14 \
+        --bin shipped=target/release/smoltcp-experiments \
+        --bin raw-shipped=target/release/golem-p2p-sim \
+        --bin patched=PATH ...
+    python3 smoltcp-experiments/matrix.py summary results-A.jsonl steady avg rtt50
+
+Run it from the repository root, one table after another, with nothing else
+running. Cells of a build that is not given are skipped: `patched` (and
+`raw-patched`) is a build with the QUIC gap limit raised for large stream
+windows (`docs/simulated-network.md`, section 5), and `asm32` and `smol`
+are builds with variants of smoltcp; the results document describes them.
+An interrupted table resumes where it stopped. The tables take between 5
+minutes (G) and an hour and a half (B).

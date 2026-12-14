@@ -1,0 +1,57 @@
+# Four requestors uploading to one provider at once, on the star of
+# fan-out.toml: the provider's access link is the shared bottleneck.
+# Downloads: --set transfer.N.direction=download.
+description = "four requestors upload to one provider"
+
+[network]
+topology = "star"
+hosts = 5
+delay = "22500us"
+rate = "1gbit"
+queue = "4MiB"
+
+[tcp]
+buffer = "1250kB"
+
+[run]
+threads = 4
+
+[[node]]
+name = "provider"
+host = "h1"
+
+[[node]]
+name = "r1"
+host = "h2"
+
+[[node]]
+name = "r2"
+host = "h3"
+
+[[node]]
+name = "r3"
+host = "h4"
+
+[[node]]
+name = "r4"
+host = "h5"
+
+[[transfer]]
+client = "r1"
+server = "provider"
+duration = "15s"
+
+[[transfer]]
+client = "r2"
+server = "provider"
+duration = "15s"
+
+[[transfer]]
+client = "r3"
+server = "provider"
+duration = "15s"
+
+[[transfer]]
+client = "r4"
+server = "provider"
+duration = "15s"

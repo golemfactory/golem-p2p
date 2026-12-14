@@ -1,0 +1,78 @@
+# One requestor uploading to four providers while two of the providers
+# exchange data. Every host has its own 1 Gbit/s access link (22.5 ms each
+# way, a 4 MiB queue) to one router, so any two hosts are 90 ms apart and
+# the requestor's link is shared by its four uploads.
+description = "requestor uploads to four providers, two providers exchange"
+
+[network]
+topology = "star"
+hosts = 5
+delay = "22500us"
+rate = "1gbit"
+queue = "4MiB"
+
+[tcp]
+buffer = "1250kB"
+
+[carrier]
+kind = "stream"
+
+[[node]]
+name = "requestor"
+host = "h1"
+
+[[node]]
+name = "p1"
+host = "h2"
+
+[[node]]
+name = "p2"
+host = "h3"
+
+[[node]]
+name = "p3"
+host = "h4"
+
+[[node]]
+name = "p4"
+host = "h5"
+
+[[transfer]]
+name = "upload-p1"
+client = "requestor"
+server = "p1"
+duration = "15s"
+
+[[transfer]]
+name = "upload-p2"
+client = "requestor"
+server = "p2"
+duration = "15s"
+
+[[transfer]]
+name = "upload-p3"
+client = "requestor"
+server = "p3"
+duration = "15s"
+
+[[transfer]]
+name = "upload-p4"
+client = "requestor"
+server = "p4"
+duration = "15s"
+
+# p1 and p2 exchange data both ways, starting 2 s later.
+[[transfer]]
+name = "p1-to-p2"
+client = "p1"
+server = "p2"
+start = "2s"
+duration = "10s"
+
+[[transfer]]
+name = "p2-to-p1"
+client = "p1"
+server = "p2"
+direction = "download"
+start = "2s"
+duration = "10s"

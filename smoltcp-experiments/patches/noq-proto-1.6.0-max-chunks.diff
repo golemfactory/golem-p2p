@@ -1,0 +1,11 @@
+--- src/connection/assembler.rs.orig	2026-12-14 01:42:41.016508412 +0100
++++ src/connection/assembler.rs	2026-12-14 01:42:41.019682754 +0100
+@@ -401,7 +401,7 @@
+ ///
+ /// Independent of how much memory those spans over-allocate. A frame is rejected only
+ /// if compaction cannot get the count back down to this.
+-const MAX_CHUNKS: usize = 1024;
++const MAX_CHUNKS: usize = 1 << 16;
+ 
+ /// Minimum size of a defragmented chunk that is retained without coalescing.
+ ///

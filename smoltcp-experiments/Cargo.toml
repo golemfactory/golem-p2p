@@ -14,6 +14,9 @@ path = "src/main.rs"
 
 [dependencies]
 golem-p2p = { workspace = true, features = ["http-directory"] }
+# The `sim` mode: all nodes of a scenario on a simulated network in this
+# process.
+golem-p2p-sim = { path = "../crates/golem-p2p-sim" }
 anyhow.workspace = true
 bytes = "1"
 clap.workspace = true
@@ -37,6 +40,8 @@ smoltcp = { git = "https://github.com/scx1332/smoltcp.git", rev = "cbfe05f835cfc
     "socket-tcp-cubic",
 ] }
 tokio = { workspace = true, features = ["rt-multi-thread", "io-util", "signal"] }
+# Scenario files of the `sim` mode.
+toml = "1"
 tracing.workspace = true
 tracing-subscriber.workspace = true
 url.workspace = true

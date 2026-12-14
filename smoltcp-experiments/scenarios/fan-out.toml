@@ -1,0 +1,58 @@
+# One requestor uploading to four providers at once. Every host has its own
+# 1 Gbit/s access link (22.5 ms each way, a 4 MiB queue) to one router, so
+# any two hosts are 90 ms apart and the requestor's link is the bottleneck
+# all four uploads share. Downloads: --set transfer.N.direction=download.
+description = "requestor uploads to four providers"
+
+[network]
+topology = "star"
+hosts = 5
+delay = "22500us"
+rate = "1gbit"
+queue = "4MiB"
+
+[tcp]
+buffer = "1250kB"
+
+[run]
+threads = 4
+
+[[node]]
+name = "requestor"
+host = "h1"
+
+[[node]]
+name = "p1"
+host = "h2"
+
+[[node]]
+name = "p2"
+host = "h3"
+
+[[node]]
+name = "p3"
+host = "h4"
+
+[[node]]
+name = "p4"
+host = "h5"
+
+[[transfer]]
+client = "requestor"
+server = "p1"
+duration = "15s"
+
+[[transfer]]
+client = "requestor"
+server = "p2"
+duration = "15s"
+
+[[transfer]]
+client = "requestor"
+server = "p3"
+duration = "15s"
+
+[[transfer]]
+client = "requestor"
+server = "p4"
+duration = "15s"
