@@ -75,27 +75,90 @@ What these numbers say:
    control has nothing to react to: Reno, Cubic and none gave the same
    result. Several TCP connections over one stream share that stream's rate.
 
-## 3. What we do not know yet
+## 3. Results on the simulator: golem-p2p streams without TCP
 
-* How one stream behaves when its windows are large enough: what limits it
-  then (the growth of the QUIC congestion window, CPU, the link), and how
-  long it takes to reach full speed.
+Measured on 2026-12-14 with golem-p2p nodes on the simulator in one process
+(section 5). The full tables, commands and limits are in
+`docs/simulated-network.md`. Rates are steady-state, in MiB/s; 114 MiB/s is a
+full 1 Gbit/s link.
+
+**The simulator reproduces the real path.** At 36 ms round trip one stream
+carried 32.5 MiB/s (real: 29.6 to 32.4) and eight streams through a 1 Gbit/s
+link 114.3 MiB/s (real: 92 to 108, on a link that also carried other
+traffic). With no delay one connection carried about 10.5 Gbit/s, more than
+over loopback UDP, so the tool is not the limit below that.
+
+**One stream, by window size** (the same value for the stream, connection
+and send windows on both ends):
+
+| Round trip | Link | Default (1.25 MB) | 16 MiB | 64 MiB |
+|---|---|---|---|---|
+| 36 ms | unlimited | 32.4 | 396.5 | 1049 |
+| 36 ms | 1 Gbit/s | 29.2 | 114.3 | 114.3 |
+| 90 ms | unlimited | 13.1 | 159.2 | 622.1 |
+| 90 ms | 1 Gbit/s | 11.8 | 114.3 | 113.9 |
+| 150 ms | unlimited | 7.7 | 97.1 | 372.9 |
+| 150 ms | 1 Gbit/s | 7.2 | 93.4 | 100.3 |
+
+So one stream of one connection fills a 1 Gbit/s link at 36 and 90 ms once
+its windows are large enough, and nearly at 150 ms. Without a link limit the
+window still decides, at 87 to 90 % of the window per round trip. Full speed
+is reached after 0.8 s at 36 ms and after 2 to 3 s at 90 and 150 ms.
+
+**A blocker in the QUIC library.** The large-window columns were measured
+with a patched QUIC library. With the version golem-p2p ships (noq-proto
+1.4.0), a stream window above about 2.8 MB closes the connection with "too
+many gaps in stream buffer" as soon as the reader falls behind or packets
+are lost. The current release (1.6.0) fixes the first cause but not the
+second. Until this is fixed upstream, or we carry a patch, the largest safe
+stream window is about 2 MiB, which gives 22 MiB/s at 90 ms. This decides
+whether "one connection, one stream, full speed" is possible at all.
+
+**Loss.** With the default congestion control (Cubic), loss decides and the
+windows do not: at 36 ms, 0.1 % loss gives 1.8 MiB/s and 1 % gives
+0.5 MiB/s, as the standard estimate predicts. With BBR and large windows the
+same path carries 95 to 101 MiB/s at 36 ms and 63 to 79 MiB/s at 90 ms.
+
+**Sharing.** Four clients and four servers through one 1 Gbit/s link with
+90 ms round trip: 46.6 MiB/s in total with default windows, 114.3 MiB/s with
+large ones, shared equally (28 to 29.5 MiB/s per flow) whether the flows are
+one to one, one client to four servers or four clients to one server.
+
+**Windows on one side only** (90 ms). The receiving side's windows limit
+first. Large windows on one end only give 106 MiB/s, because the other end's
+default send window of 10 MB then limits. Both ends large: 622 MiB/s, or the
+link.
+
+**Memory.** A receive window is a ceiling, used only while the application
+does not read. The send window is used whenever a bulk transfer writes
+faster than the path carries. An idle connection costs about 200 KiB for
+both ends together, the same with 64 MiB windows as with the defaults; one
+node with 500 idle connections used 341 MiB.
+
+**Control messages next to a bulk transfer** (90 ms, 1 Gbit/s, same
+connection). With all windows at 64 MiB, a small request and response took
+155 to 351 ms at the median and about 960 ms at the 99th percentile, against
+90 ms on an idle path: the control message waits for room in the send
+window behind the bulk data. With the send window at twice the stream
+window the median is 91 to 92 ms. A second connection gives 90.4 ms. The
+QUIC library has no per-stream window, and a setting per connection can only
+be chosen by the dialing side.
+
+## 4. What we do not know yet
+
 * What loss does. With TCP inside a reliable stream, QUIC repairs the loss
   and TCP only sees a delay. Whether that delay triggers TCP's own
   retransmission timer and what that costs is not measured. smoltcp 0.14 has
   a fixed minimum retransmission timeout of one second.
 * Whether carrying TCP in unreliable QUIC datagrams, so that only TCP repairs
   loss, is better than carrying it in a stream, and under which conditions.
-* How several flows share one link: one requestor sending to several
-  providers, several requestors sending to one provider, and VMs talking to
-  each other, each through its own golem-p2p connection.
-* What large windows cost in memory: whether a large window is a standing
-  cost per connection or only a ceiling that is reached when the application
-  stops reading. This decides what a requestor with hundreds of connections
-  can afford.
-* Whether a bulk transfer delays small control messages on the same
-  connection, and whether QUIC lets us treat the two kinds of traffic
-  differently inside one connection or only by using two connections.
+* How several TCP flows share one link, each through its own golem-p2p
+  connection. For plain streams the sharing is even (section 3).
+* Whether the QUIC library's limit on large stream windows (section 3) can
+  be fixed upstream, and what we do until then.
+* Whether BBR is safe as the congestion control: it is far better than
+  Cubic on lossy paths, but its behaviour next to other traffic and with
+  control messages is not measured.
 * Which behaviours of smoltcp 0.14 need attention for this use: the fixed
   one-second minimum retransmission timeout is known; window scaling, the
   congestion controllers and the delayed acknowledgement are to be checked
@@ -105,7 +168,7 @@ What these numbers say:
   experiment tool refuses to take more from TCP instead. The two differ in
   speed and in stalls, and the second was only measured without loss.
 
-## 4. Method
+## 5. Method
 
 Real machines give one path (36 ms, 1 Gbit/s). The questions above need many:
 fast links with long round trips, shared bottlenecks, lossy links, several
@@ -117,12 +180,10 @@ root nor the kernel's network configuration.
 
 golem-p2p nodes run on it in one process: their QUIC packets go to the
 simulator's sockets instead of UDP sockets, through a switch in the library
-that is off by default (`docs/simulated-network.md`, once it is merged). A
-first probe of this arrangement reproduced the real path: 32.6 MiB/s for one
-stream at 36 ms round trip, and 116 MiB/s for eight streams through a
-simulated 1 Gbit/s link.
+that is off by default (`docs/simulated-network.md`).
 
-The steps, each ending in a table of results:
+The steps, each ending in a table of results. Steps 1 to 4 are done for
+plain streams (section 3); the rest are open:
 
 1. golem-p2p streams alone on simulated paths of 36, 90 and 150 ms at
    1 Gbit/s, 10 Gbit/s and unlimited rate, with default and with large QUIC
@@ -143,32 +204,41 @@ The steps, each ending in a table of results:
 7. Steps 5 and 6 again with the smoltcp 0.8.1 fork that the VPN ships, for
    the comparison of the two versions.
 
-## 5. Proposal
+## 6. Proposal
 
 These are directions that follow from the measurements so far. They become
 decisions only after the steps above give numbers.
 
 1. **Size windows by role.** The exe unit gets large windows by default
-   (QUIC stream and connection windows and the TCP buffers of its VPN
-   stack), because it has one or a few connections and the memory is
-   bounded. The requestor gets them configurable per application, from a
-   small set of presets chosen by target throughput, each with a stated
-   worst-case memory per connection.
+   (QUIC stream, connection and send windows, and the TCP buffers of its
+   VPN stack), because it has one or a few connections. The requestor gets
+   them configurable per application, from a small set of presets chosen by
+   target throughput, each with a stated worst-case memory per connection.
+   `docs/simulated-network.md`, section 8, has a first table of presets: 50
+   Mbit/s (4 MB each way), 500 Mbit/s (24 MiB each way) and as fast as
+   possible (64 MiB each way).
 
    A receive window limits what the other side may send. A large window on
-   the exe unit therefore speeds up uploads to it. Downloads to the
-   requestor are limited by the requestor's own window, so a requestor that
-   wants fast downloads has to raise its own setting.
+   the exe unit therefore speeds up uploads to it, up to the requestor's
+   send window: with a default requestor that is 106 MiB/s at 90 ms.
+   Downloads to the requestor are limited by the requestor's own receive
+   window, so a requestor that wants fast downloads has to raise its own
+   setting.
 
-2. **Keep the three windows consistent.** The TCP send buffer, the TCP
-   receive buffer and the QUIC stream window each cap the same transfer.
-   Raising one without the others buys nothing. Whatever sets them should
-   set them together.
+   This needs the QUIC library fixed first (section 3). Without the fix the
+   stream window has to stay at about 2 MiB.
 
-3. **Treat control and data traffic differently.** Control traffic to yagna
-   keeps small windows and must not wait behind bulk data. Data traffic to
-   the exe unit gets the large ones. Whether this is done inside one
-   connection or with two is open (section 3).
+2. **Keep the windows consistent.** The TCP send buffer, the TCP receive
+   buffer, the QUIC stream window and the QUIC send window each cap the
+   same transfer. Raising one without the others buys nothing. Whatever
+   sets them should set them together.
+
+3. **Carry control and data on one connection, with a send window twice the
+   stream window.** That keeps control messages prompt next to a bulk
+   transfer (91 ms against 90 ms on an idle path), without the second
+   handshake and second congestion control that a separate connection
+   costs. Measured for plain streams; to be repeated with TCP as the bulk
+   traffic.
 
 4. **Do not drop between the TCP stack and a reliable carrier.** Where the
    carrier is a stream, the layer above should wait instead of dropping,
@@ -186,6 +256,11 @@ decisions only after the steps above give numbers.
    gives the pros and cons of upgrading and of removing the legacy code
    around the old fork.
 
+7. **Report the stream window limit to the QUIC library's authors**, and
+   the coarse window updates that cost about 10 % on long paths. Both are
+   small changes there, and the first decides item 1.
+
 Not proposed: more connections or more streams per pair of nodes to gain
-speed, and any change to yagna or the exe unit before the measurements are
-in.
+speed, a change of the congestion control before BBR is measured next to
+other traffic, and any change to yagna or the exe unit before the
+measurements are in.
