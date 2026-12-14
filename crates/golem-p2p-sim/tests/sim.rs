@@ -187,15 +187,17 @@ async fn transfers_survive_loss() -> anyhow::Result<()> {
     let sim = sim(topology::two_hosts(lossy)?);
     let a = sim.node("a").bind().await?;
     let b = sim.node("b").bind().await?;
+    // One accept loop per endpoint: b answers the exchanges, a takes the
+    // bulk upload. Two loops on one endpoint would race for each stream.
     serve_reverse(b.endpoint());
     let meter = Meter::new(1);
-    tokio::spawn(bulk::serve(b.endpoint().clone(), meter.clone()));
+    tokio::spawn(bulk::serve(a.endpoint().clone(), meter.clone()));
 
     exchange(&a, &b, 2 << 20).await?;
     let until = Instant::now() + Duration::from_millis(1500);
     let sent = bulk::upload(
-        a.endpoint().clone(),
-        b.node_id(),
+        b.endpoint().clone(),
+        a.node_id(),
         0,
         until,
         Writes::default(),
