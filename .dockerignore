@@ -3,6 +3,7 @@
 !Cargo.toml
 !Cargo.lock
 !crates
+!smoltcp-experiments
 !docker/relay-entrypoint.sh
 !LICENSE-MIT
 !LICENSE-APACHE

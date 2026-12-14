@@ -15,6 +15,8 @@ RUN cargo install --git https://github.com/golemfactory/iroh --rev "$IROH_REV" \
 WORKDIR /src
 COPY Cargo.toml Cargo.lock ./
 COPY crates crates
+# A workspace member; cargo needs its manifest to load the workspace.
+COPY smoltcp-experiments smoltcp-experiments
 RUN cargo build --release --locked -p golem-p2p-cli \
     && install -D target/release/golem-p2p /out/bin/golem-p2p
 RUN strip /out/bin/golem-p2p /out/bin/iroh-relay
