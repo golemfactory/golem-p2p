@@ -1,0 +1,417 @@
+diff --git a/Cargo.toml b/Cargo.toml
+index e186f5c..d3d868a 100644
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,6 +1,6 @@
+ [package]
+ name = "ya-smoltcp"
+-version = "0.1.0"
++version = "0.1.1"
+ edition = "2018"
+ authors = ["whitequark <whitequark@whitequark.org>", "Golem Factory <contact@golem.network>"]
+ description = "Golem Network fork of smoltcp"
+diff --git a/src/socket/tcp.rs b/src/socket/tcp.rs
+index e7f5238..b70f519 100644
+--- a/src/socket/tcp.rs
++++ b/src/socket/tcp.rs
+@@ -256,21 +256,17 @@ impl Timer {
+         }
+     }
+ 
++    /// Starts the retransmit timer, or restarts a running one (upstream smoltcp
++    /// 13774ff, v0.13.0). Callers that must not restart a running timer check
++    /// `is_retransmit()` first.
+     fn set_for_retransmit(&mut self, timestamp: Instant, delay: Duration) {
+         match *self {
+-            Timer::Idle { .. } | Timer::FastRetransmit { .. } => {
++            Timer::Idle { .. } | Timer::FastRetransmit { .. } | Timer::Retransmit { .. } => {
+                 *self = Timer::Retransmit {
+                     expires_at: timestamp + delay,
+                     delay: delay,
+                 }
+             }
+-            Timer::Retransmit { expires_at, delay } if timestamp >= expires_at => {
+-                *self = Timer::Retransmit {
+-                    expires_at: timestamp + delay,
+-                    delay: delay * 2,
+-                }
+-            }
+-            Timer::Retransmit { .. } => (),
+             Timer::Close { .. } => (),
+         }
+     }
+@@ -1493,6 +1489,7 @@ impl<'a> TcpSocket<'a> {
+         // from the sequence space.
+         let mut ack_len = 0;
+         let mut ack_of_fin = false;
++        let mut ack_all = false;
+         if repr.control != TcpControl::Rst {
+             if let Some(ack_number) = repr.ack_number {
+                 // Sequence number corresponding to the first byte in `tx_buffer`.
+@@ -1514,6 +1511,11 @@ impl<'a> TcpSocket<'a> {
+                         );
+                         ack_of_fin = true;
+                     }
++
++                    // Everything sent so far is acknowledged (upstream smoltcp a25c9f2,
++                    // v0.9.0; `<=` from f09883d, v0.13.0: the remote may acknowledge
++                    // bytes sent before a retransmission rewound `remote_last_seq`).
++                    ack_all = self.remote_last_seq <= ack_number;
+                 }
+ 
+                 self.rtte.on_ack(cx.now(), ack_number);
+@@ -1640,12 +1642,11 @@ impl<'a> TcpSocket<'a> {
+                 self.timer.set_for_idle(cx.now(), self.keep_alive);
+             }
+ 
+-            // ACK packets in ESTABLISHED state reset the retransmit timer,
+-            // except for duplicate ACK packets which preserve it.
++            // ACK packets in ESTABLISHED state stop the retransmit timer if they
++            // acknowledge everything sent, restart it if they acknowledge new data,
++            // and preserve it otherwise (duplicate ACKs).
+             (State::Established, TcpControl::None) => {
+-                if !self.timer.is_retransmit() || ack_len != 0 {
+-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
+-                }
++                self.timer_on_ack(cx.now(), ack_len, ack_all);
+             }
+ 
+             // FIN packets in ESTABLISHED state indicate the remote side has closed.
+@@ -1653,7 +1654,7 @@ impl<'a> TcpSocket<'a> {
+                 self.remote_seq_no += 1;
+                 self.rx_fin_received = true;
+                 self.set_state(State::CloseWait);
+-                self.timer.set_for_idle(cx.now(), self.keep_alive);
++                self.timer_on_ack(cx.now(), ack_len, ack_all);
+             }
+ 
+             // ACK packets in FIN-WAIT-1 state change it to FIN-WAIT-2, if we've already
+@@ -1662,7 +1663,7 @@ impl<'a> TcpSocket<'a> {
+                 if ack_of_fin {
+                     self.set_state(State::FinWait2);
+                 }
+-                self.timer.set_for_idle(cx.now(), self.keep_alive);
++                self.timer_on_ack(cx.now(), ack_len, ack_all);
+             }
+ 
+             // FIN packets in FIN-WAIT-1 state change it to CLOSING, or to TIME-WAIT
+@@ -1675,7 +1676,7 @@ impl<'a> TcpSocket<'a> {
+                     self.timer.set_for_close(cx.now());
+                 } else {
+                     self.set_state(State::Closing);
+-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
++                    self.timer_on_ack(cx.now(), ack_len, ack_all);
+                 }
+             }
+ 
+@@ -1698,13 +1699,13 @@ impl<'a> TcpSocket<'a> {
+                     self.set_state(State::TimeWait);
+                     self.timer.set_for_close(cx.now());
+                 } else {
+-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
++                    self.timer_on_ack(cx.now(), ack_len, ack_all);
+                 }
+             }
+ 
+-            // ACK packets in CLOSE-WAIT state reset the retransmit timer.
++            // ACK packets in CLOSE-WAIT state update the retransmit timer as in ESTABLISHED.
+             (State::CloseWait, TcpControl::None) => {
+-                self.timer.set_for_idle(cx.now(), self.keep_alive);
++                self.timer_on_ack(cx.now(), ack_len, ack_all);
+             }
+ 
+             // ACK packets in LAST-ACK state change it to CLOSED.
+@@ -1715,7 +1716,7 @@ impl<'a> TcpSocket<'a> {
+                     self.local_endpoint = IpEndpoint::default();
+                     self.remote_endpoint = IpEndpoint::default();
+                 } else {
+-                    self.timer.set_for_idle(cx.now(), self.keep_alive);
++                    self.timer_on_ack(cx.now(), ack_len, ack_all);
+                 }
+             }
+ 
+@@ -2037,6 +2038,24 @@ impl<'a> TcpSocket<'a> {
+         }
+     }
+ 
++    /// Updates the retransmit timer for an incoming ACK, RFC 6298 (5.2) and (5.3),
++    /// as upstream smoltcp does since a25c9f2 (v0.9.0), 13774ff and b38faa5 (v0.13.0):
++    /// an ACK of everything sent stops the timer, an ACK of new data restarts it,
++    /// and an ACK of nothing new leaves a running timer alone (it only rewinds
++    /// the keep-alive timer when no retransmit timer runs).
++    ///
++    /// Before this, any ACK of new data stopped the timer while data was still
++    /// outstanding; a lost segment was then only resent after three duplicate
++    /// ACKs, which may never come.
++    fn timer_on_ack(&mut self, timestamp: Instant, ack_len: usize, ack_all: bool) {
++        if ack_all || (ack_len == 0 && !self.timer.is_retransmit()) {
++            self.timer.set_for_idle(timestamp, self.keep_alive);
++        } else if ack_len > 0 {
++            let rto = self.rtte.retransmission_timeout();
++            self.timer.set_for_retransmit(timestamp, rto);
++        }
++    }
++
+     pub(crate) fn dispatch<F>(&mut self, cx: &mut Context, emit: F) -> Result<()>
+     where
+         F: FnOnce(&mut Context, (IpRepr, TcpRepr)) -> Result<()>,
+@@ -2351,9 +2370,10 @@ impl<'a> TcpSocket<'a> {
+                 .on_send(cx.now(), repr.seq_number + repr.segment_len());
+         }
+ 
+-        if !self.seq_to_transmit(cx) && repr.segment_len() > 0 {
++        if !self.seq_to_transmit(cx) && repr.segment_len() > 0 && !self.timer.is_retransmit() {
+             // If we've transmitted all data we could (and there was something at all,
+-            // data or flag, to transmit, not just an ACK), wind up the retransmit timer.
++            // data or flag, to transmit, not just an ACK), start the retransmit timer
++            // if it is not already running (RFC 6298 (5.1); upstream smoltcp 13774ff).
+             self.timer
+                 .set_for_retransmit(cx.now(), self.rtte.retransmission_timeout());
+         }
+@@ -4341,7 +4361,14 @@ mod test {
+             }
+         );
+         assert_eq!(s.state, State::Closing);
+-        sanity!(s, socket_closing());
++        // Our FIN is not acknowledged yet, so its retransmit timer keeps running
++        // (upstream smoltcp's socket_closing() has it since b38faa5, v0.13.0).
++        let mut closing = socket_closing();
++        closing.timer = Timer::Retransmit {
++            expires_at: Instant::from_millis(700),
++            delay: Duration::from_millis(700),
++        };
++        sanity!(s, closing);
+     }
+ 
+     #[test]
+@@ -5137,6 +5164,218 @@ mod test {
+         recv!(s, time 1550, Err(Error::Exhausted));
+     }
+ 
++    // Retransmit timer on partial ACKs: tests adapted from upstream smoltcp
++    // a25c9f2 (v0.9.0), 13774ff and f09883d (v0.13.0).
++
++    #[test]
++    fn test_data_retransmit_bursts_half_ack() {
++        let mut s = socket_established();
++        s.remote_mss = 6;
++        s.send_slice(b"abcdef012345").unwrap();
++
++        recv!(s, time 0, Ok(TcpRepr {
++            control:    TcpControl::None,
++            seq_number: LOCAL_SEQ + 1,
++            ack_number: Some(REMOTE_SEQ + 1),
++            payload:    &b"abcdef"[..],
++            ..RECV_TEMPL
++        }), exact);
++        recv!(s, time 0, Ok(TcpRepr {
++            control:    TcpControl::Psh,
++            seq_number: LOCAL_SEQ + 1 + 6,
++            ack_number: Some(REMOTE_SEQ + 1),
++            payload:    &b"012345"[..],
++            ..RECV_TEMPL
++        }), exact);
++        // Acknowledge the first packet only.
++        send!(s, time 5, TcpRepr {
++            seq_number: REMOTE_SEQ + 1,
++            ack_number: Some(LOCAL_SEQ + 1 + 6),
++            window_len: 6,
++            ..SEND_TEMPL
++        });
++        // The second packet is still outstanding, so it must be re-sent.
++        recv!(s, time 1500, Ok(TcpRepr {
++            control:    TcpControl::Psh,
++            seq_number: LOCAL_SEQ + 1 + 6,
++            ack_number: Some(REMOTE_SEQ + 1),
++            payload:    &b"012345"[..],
++            ..RECV_TEMPL
++        }), exact);
++        recv!(s, time 1550, Err(Error::Exhausted));
++    }
++
++    #[test]
++    fn test_data_retransmit_bursts_half_ack_close() {
++        let mut s = socket_established();
++        s.remote_mss = 6;
++        s.send_slice(b"abcdef012345").unwrap();
++        s.close();
++
++        recv!(s, time 0, Ok(TcpRepr {
++            control:    TcpControl::None,
++            seq_number: LOCAL_SEQ + 1,
++            ack_number: Some(REMOTE_SEQ + 1),
++            payload:    &b"abcdef"[..],
++            ..RECV_TEMPL
++        }), exact);
++        recv!(s, time 0, Ok(TcpRepr {
++            control:    TcpControl::Fin,
++            seq_number: LOCAL_SEQ + 1 + 6,
++            ack_number: Some(REMOTE_SEQ + 1),
++            payload:    &b"012345"[..],
++            ..RECV_TEMPL
++        }), exact);
++        send!(s, time 5, TcpRepr {
++            seq_number: REMOTE_SEQ + 1,
++            ack_number: Some(LOCAL_SEQ + 1 + 6),
++            window_len: 6,
++            ..SEND_TEMPL
++        });
++        assert_eq!(s.state, State::FinWait1);
++        recv!(s, time 1500, Ok(TcpRepr {
++            control:    TcpControl::Fin,
++            seq_number: LOCAL_SEQ + 1 + 6,
++            ack_number: Some(REMOTE_SEQ + 1),
++            payload:    &b"012345"[..],
++            ..RECV_TEMPL
++        }), exact);
++        recv!(s, time 1550, Err(Error::Exhausted));
++    }
++
++    #[test]
++    fn test_data_retransmit_bursts_half_ack_close_wait() {
++        let mut s = socket_close_wait();
++        s.remote_mss = 6;
++        s.send_slice(b"abcdef012345").unwrap();
++
++        recv!(s, time 0, Ok(TcpRepr {
++            control:    TcpControl::None,
++            seq_number: LOCAL_SEQ + 1,
++            ack_number: Some(REMOTE_SEQ + 1 + 1),
++            payload:    &b"abcdef"[..],
++            ..RECV_TEMPL
++        }), exact);
++        recv!(s, time 0, Ok(TcpRepr {
++            control:    TcpControl::Psh,
++            seq_number: LOCAL_SEQ + 1 + 6,
++            ack_number: Some(REMOTE_SEQ + 1 + 1),
++            payload:    &b"012345"[..],
++            ..RECV_TEMPL
++        }), exact);
++        send!(s, time 5, TcpRepr {
++            seq_number: REMOTE_SEQ + 1 + 1,
++            ack_number: Some(LOCAL_SEQ + 1 + 6),
++            window_len: 6,
++            ..SEND_TEMPL
++        });
++        recv!(s, time 1500, Ok(TcpRepr {
++            control:    TcpControl::Psh,
++            seq_number: LOCAL_SEQ + 1 + 6,
++            ack_number: Some(REMOTE_SEQ + 1 + 1),
++            payload:    &b"012345"[..],
++            ..RECV_TEMPL
++        }), exact);
++        recv!(s, time 1550, Err(Error::Exhausted));
++    }
++
++    #[test]
++    fn test_retransmit_timer_restart_on_partial_ack() {
++        let mut s = socket_established();
++        s.remote_mss = 6;
++        s.send_slice(b"abcdef012345").unwrap();
++
++        recv!(s, time 0, Ok(TcpRepr {
++            control:    TcpControl::None,
++            seq_number: LOCAL_SEQ + 1,
++            ack_number: Some(REMOTE_SEQ + 1),
++            payload:    &b"abcdef"[..],
++            ..RECV_TEMPL
++        }), exact);
++        recv!(s, time 0, Ok(TcpRepr {
++            control:    TcpControl::Psh,
++            seq_number: LOCAL_SEQ + 1 + 6,
++            ack_number: Some(REMOTE_SEQ + 1),
++            payload:    &b"012345"[..],
++            ..RECV_TEMPL
++        }), exact);
++        // The timer started at 0 with the initial RTO of 700 ms. The ACK of the
++        // first packet at 600 restarts it with the new RTO (902 ms), so the
++        // second packet is not re-sent at 700 but at 1502.
++        send!(s, time 600, TcpRepr {
++            seq_number: REMOTE_SEQ + 1,
++            ack_number: Some(LOCAL_SEQ + 1 + 6),
++            window_len: 6,
++            ..SEND_TEMPL
++        });
++        recv!(s, time 1500, Err(Error::Exhausted));
++        recv!(s, time 1600, Ok(TcpRepr {
++            control:    TcpControl::Psh,
++            seq_number: LOCAL_SEQ + 1 + 6,
++            ack_number: Some(REMOTE_SEQ + 1),
++            payload:    &b"012345"[..],
++            ..RECV_TEMPL
++        }), exact);
++    }
++
++    #[test]
++    fn test_data_retransmit_ack_more_than_expected() {
++        let mut s = socket_established();
++        s.remote_mss = 6;
++        s.send_slice(b"aaaaaabbbbbbcccccc").unwrap();
++
++        recv!(s, time 0, Ok(TcpRepr {
++            seq_number: LOCAL_SEQ + 1,
++            ack_number: Some(REMOTE_SEQ + 1),
++            payload:    &b"aaaaaa"[..],
++            ..RECV_TEMPL
++        }));
++        recv!(s, time 0, Ok(TcpRepr {
++            seq_number: LOCAL_SEQ + 1 + 6,
++            ack_number: Some(REMOTE_SEQ + 1),
++            payload:    &b"bbbbbb"[..],
++            ..RECV_TEMPL
++        }));
++        recv!(s, time 0, Ok(TcpRepr {
++            seq_number: LOCAL_SEQ + 1 + 12,
++            ack_number: Some(REMOTE_SEQ + 1),
++            payload:    &b"cccccc"[..],
++            ..RECV_TEMPL
++        }));
++        recv!(s, time 0, Err(Error::Exhausted));
++        // The retransmit timer expires; only two of the three packets are re-sent
++        // before the ACKs come in.
++        assert!(s.timer.is_retransmit());
++        recv!(s, time 1000, Ok(TcpRepr {
++            seq_number: LOCAL_SEQ + 1,
++            ack_number: Some(REMOTE_SEQ + 1),
++            payload:    &b"aaaaaa"[..],
++            ..RECV_TEMPL
++        }));
++        recv!(s, time 1000, Ok(TcpRepr {
++            seq_number: LOCAL_SEQ + 1 + 6,
++            ack_number: Some(REMOTE_SEQ + 1),
++            payload:    &b"bbbbbb"[..],
++            ..RECV_TEMPL
++        }));
++        // An ACK of the first packet: data is still outstanding.
++        send!(s, time 3000, TcpRepr {
++            seq_number: REMOTE_SEQ + 1,
++            ack_number: Some(LOCAL_SEQ + 1 + 6),
++            ..SEND_TEMPL
++        });
++        assert!(s.timer.is_retransmit());
++        // An ACK of all three packets, past what the rewound state thinks was sent.
++        send!(s, time 3000, TcpRepr {
++            seq_number: REMOTE_SEQ + 1,
++            ack_number: Some(LOCAL_SEQ + 1 + 18),
++            ..SEND_TEMPL
++        });
++        assert!(!s.timer.is_retransmit());
++        assert!(s.tx_buffer.is_empty());
++        recv!(s, time 5000, Err(Error::Exhausted));
++    }
++
+     #[test]
+     fn test_send_data_after_syn_ack_retransmit() {
+         let mut s = socket_syn_received();
+@@ -7002,9 +7241,10 @@ mod test {
+         assert_eq!(r.should_retransmit(Instant::from_millis(1101)), None);
+         assert_eq!(r.should_retransmit(Instant::from_millis(1150)), None);
+         assert_eq!(r.should_retransmit(Instant::from_millis(1200)), None);
++        // Restarting the timer no longer doubles its delay (upstream smoltcp 13774ff).
+         assert_eq!(
+             r.should_retransmit(Instant::from_millis(1301)),
+-            Some(Duration::from_millis(300))
++            Some(Duration::from_millis(200))
+         );
+         r.set_for_idle(Instant::from_millis(1301), None);
+         assert_eq!(r.should_retransmit(Instant::from_millis(1350)), None);

@@ -1000,10 +1000,12 @@ fn assemble(
         .nodes
         .iter()
         .zip(outcomes)
-        .map(|(n, o)| {
+        .enumerate()
+        .map(|(i, (n, o))| {
             json!({
                 "name": n.name,
                 "addr": n.addr,
+                "tcp_stack": sc.tcp_of(i).stack.name(),
                 "socket_buffers": o.socket_buffers,
                 "busy_s": o.busy_s,
                 "idle_s": o.idle_s,
@@ -1078,6 +1080,22 @@ pub fn human(v: &Value) -> String {
         v["cpu"]["cpu_s_per_gib"],
         v["memory"]["peak_rss"].as_u64().unwrap_or(0) >> 20,
     );
+    let stacks: Vec<String> = v["nodes"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|n| n["tcp_stack"] != json!("0.14"))
+        .map(|n| {
+            format!(
+                "{} {}",
+                n["name"].as_str().unwrap_or("?"),
+                n["tcp_stack"].as_str().unwrap_or("?")
+            )
+        })
+        .collect();
+    if !stacks.is_empty() {
+        out.push_str(&format!("  smoltcp: {}, others 0.14\n", stacks.join(", ")));
+    }
     out.push_str(&format!(
         "  total: steady {:.1} MiB/s, avg {:.1} MiB/s, jain {:.3} (connections) {:.3} (transfers)\n",
         f(&v["total"]["steady_mib_s"]),
@@ -1251,8 +1269,51 @@ mod tests {
         duration = "60s"
     "#;
 
+    /// Two transfers between a pair, one each way, every byte checked.
+    const BOTH_WAYS: &str = r#"
+        [network]
+        topology = "pair"
+        delay = "10ms"
+        rate = "100mbit"
+        queue = "1000p"
+
+        [tcp]
+        buffer = "256KiB"
+
+        [run]
+        verify = true
+        grace = "120s"
+
+        [[node]]
+        name = "a"
+
+        [[node]]
+        name = "b"
+
+        [[transfer]]
+        name = "up"
+        client = "a"
+        server = "b"
+        amount = "2MiB"
+        duration = "60s"
+
+        [[transfer]]
+        name = "down"
+        client = "a"
+        server = "b"
+        direction = "download"
+        amount = "2MiB"
+        duration = "60s"
+    "#;
+
     async fn check(text: &str, carrier: &str) -> Value {
-        let sc = parse(text, &[format!("carrier.kind={carrier:?}")]).unwrap();
+        check_with(text, carrier, &[]).await
+    }
+
+    async fn check_with(text: &str, carrier: &str, sets: &[&str]) -> Value {
+        let mut sets: Vec<String> = sets.iter().map(|s| s.to_string()).collect();
+        sets.push(format!("carrier.kind={carrier:?}"));
+        let sc = parse(text, &sets).unwrap();
         let v = run_once(&sc, Path::new("."), 0, None).await.unwrap();
         let t = by_transfer(&v);
         assert_eq!(v["complete"], json!(true), "{}", human(&v));
@@ -1322,6 +1383,80 @@ mod tests {
         // TCP repairs the loss itself.
         let c = &v["connections"][0];
         assert!(c["sender"]["retransmits"].as_u64().unwrap() > 0, "{c}");
+    }
+
+    /// smoltcp 0.8.1 has no congestion control.
+    const V081: [&str; 2] = ["tcp.stack=\"0.8.1\"", "tcp.cc=\"none\""];
+
+    fn stacks(v: &Value) -> Vec<String> {
+        v["nodes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|n| n["tcp_stack"].as_str().unwrap().to_string())
+            .collect()
+    }
+
+    async fn three_nodes_081(carrier: &str) {
+        let v = check_with(THREE, carrier, &V081).await;
+        assert_eq!(stacks(&v), ["0.8.1"; 3]);
+        let t = by_transfer(&v);
+        assert_eq!(t["h1->h2"]["bytes"], json!(3 << 20));
+        assert_eq!(t["h2->h3"]["bytes"], json!(2 << 20));
+        assert_eq!(t["h3->h1"]["bytes"], json!(1 << 20));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn three_nodes_081_stream() {
+        three_nodes_081("stream").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn three_nodes_081_stream_drop() {
+        three_nodes_081("stream-drop").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn three_nodes_081_datagram() {
+        three_nodes_081("datagram").await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lossy_081_stream() {
+        let v = check_with(LOSSY, "stream", &V081).await;
+        let c = &v["connections"][0];
+        assert_eq!(c["receiver"]["ooo_segments_in"], json!(0), "{c}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn lossy_081_datagram() {
+        let v = check_with(LOSSY, "datagram", &V081).await;
+        assert_eq!(stacks(&v), ["0.8.1"; 2]);
+        let c = &v["connections"][0];
+        assert!(c["sender"]["retransmits"].as_u64().unwrap() > 0, "{c}");
+    }
+
+    /// A 0.8.1 node and a 0.14 node, data both ways.
+    async fn mixed(carrier: &str, sets: &[&str]) {
+        let mut all = vec!["node.0.tcp-stack=\"0.8.1\""];
+        all.extend_from_slice(sets);
+        let v = check_with(BOTH_WAYS, carrier, &all).await;
+        assert_eq!(stacks(&v), ["0.8.1", "0.14"]);
+        let t = by_transfer(&v);
+        assert_eq!(t.len(), 2);
+        for (_, t) in t {
+            assert_eq!(t["bytes"], json!(2 << 20), "{t}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mixed_stacks_stream() {
+        mixed("stream", &[]).await;
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn mixed_stacks_lossy_datagram() {
+        mixed("datagram", &["network.loss=\"1%\""]).await;
     }
 
     #[test]

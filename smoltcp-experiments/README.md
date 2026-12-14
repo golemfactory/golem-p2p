@@ -208,6 +208,34 @@ All nodes share one tokio runtime (`run.threads`, 4 by default; the global
 `--threads` overrides it); each node's stack is one task, driven as described
 above. The simulator runs on its own threads (`network.workers`, 2).
 
+### Two versions of smoltcp
+
+A `sim` node runs smoltcp 0.14 (the default) or smoltcp 0.8.1 (`tcp.stack =
+"0.8.1"`, or `tcp-stack` of one `[[node]]`, so that a 0.14 node can talk to a
+0.8.1 node; `local`, `listen` and `dial` run 0.14 only). 0.8.1 is the
+crates.io package `ya-smoltcp` 0.1.0, the fork yagna's VPN links (0.8.1 with
+one fix in the reassembly iterator), linked into the same binary under the
+name `smoltcp_081`. `docs/smoltcp-versions.md`
+compares the two.
+
+smoltcp 0.8.1's `Interface` owns its device and its sockets, so a 0.8.1 node
+has one interface per peer and lane, which keeps back-pressure per peer as
+above. The loop and the workload are the same code for both versions
+(`router.rs`, over a small trait; `router081.rs` implements it for 0.8.1):
+each round takes in every packet that arrived, then lets the workload move
+data, then sends. 0.8.1 has one `poll` that does both; for the first step it
+is polled with a device that hands out the packets and the reply token that
+comes with each, and refuses every other transmit token. 0.8.1 has no
+congestion control: a scenario with `tcp.cc` other than `none` on a 0.8.1
+node is refused (a `[[node]]`'s `tcp-cc` sets one node apart), as are the
+settings of the patched 0.14 build (`patches/`). 0.8.1 receives each packet in a mutable buffer, so the node
+copies it once.
+
+`tcp.poll-tick` (both versions) replaces smoltcp's timers by a fixed tick:
+the stack is polled when packets arrive or the workload moves data, and
+every tick, as yagna's VPN does (250 ms), so a retransmission or a delayed
+ACK waits for the next packet or tick.
+
 ### Scenario format
 
 TOML. Every value has a default except `[network]` and at least one
@@ -231,12 +259,14 @@ workers = 2           # simulator threads
 spin-us = 0           # simulator spin before a packet is due (0: sleep only)
 
 [tcp]                 # all nodes
+stack = "0.14"        # smoltcp version: "0.14" or "0.8.1"
 mtu = 1500            # IP MTU (MSS = MTU - 40); datagram carrier: lowered
 buffer = "4MiB"       # receive and transmit buffer of every socket
 # rx-buffer, tx-buffer to set them separately
-cc = "none"           # "none", "reno", "cubic"
+cc = "none"           # "none", "reno", "cubic" (0.14 only)
 nagle = true
 ack-delay = "10ms"    # or "off"
+# poll-tick = "250ms" # poll on packets and this tick, not smoltcp's timers
 checksums = true
 
 [carrier]
@@ -266,6 +296,8 @@ host = "h1"           # default: the name
 addr = "10.99.0.1"    # default: 10.99.0.<position + 1>
 quic = { stream-window = "16MiB" }   # over [quic] for this node
 tcp-buffer = "8MiB"                  # over [tcp] for this node's sockets
+tcp-stack = "0.8.1"                  # over tcp.stack for this node
+tcp-cc = "none"                      # over tcp.cc for this node
 
 [[transfer]]
 name = "upload"       # default "client->server"
@@ -282,7 +314,8 @@ request = 100         # ... of this many bytes, answered with
 response = 100        # this many bytes
 ```
 
-`scenarios/` has examples: `pair.toml` (one upload over one link),
+`scenarios/` has examples: `pair.toml` (one upload over one link; its nodes
+are named, so `--set node.1.tcp-stack=0.8.1` sets the receiver apart),
 `mixed.toml` (a requestor uploading to four providers while two of them
 exchange data), `fan-out.toml`, `fan-in.toml`, `exchange.toml` and
 `interactive.toml` (small requests beside a bulk upload).
@@ -333,8 +366,9 @@ main fields:
   QUIC; `receiver`: dropped from the peer's full receive buffer), and the
   carrier of each lane (packets, queue high-water marks, drops, packets too
   large for a datagram);
-* `nodes`: per node, socket buffer bytes, the poll loop's busy and idle
-  time, and per lane the packets, refused transmit tokens and drops;
+* `nodes`: per node, its smoltcp version (`tcp_stack`), socket buffer
+  bytes, the poll loop's busy and idle time, and per lane the packets,
+  refused transmit tokens and drops;
 * `cpu` (process, simulator and tokio threads, busiest thread, CPU seconds
   per GiB delivered), `memory` (resident set size before, at the end and the
   peak of the run), `simulator` (link counters, drops, timing error) and the
@@ -345,29 +379,38 @@ the sender's TCP buffer still held then arrives later and is not counted (it
 still has to arrive for `complete`). A transfer with an `amount` is measured
 to its last byte.
 
-smoltcp 0.14 does not expose its counters or its congestion window, so the
-TCP counters are read from the packets that pass each device and classified
-with smoltcp's own rules: a duplicate ACK is one without data that repeats
-the previous acknowledgement and window while data is outstanding; a
-retransmission of the first unacknowledged segment within 100 ms of the
-third duplicate ACK is a fast retransmit, any other one a timeout (after
-which smoltcp resends everything outstanding); a third duplicate ACK
-followed by a timeout instead is a missed fast retransmit (smoltcp 0.14
-drops a fast retransmit that the device refuses to take at that moment, a
-full carrier queue). The RTO is emulated from the same
-round-trip samples smoltcp takes. The largest data in flight stands in for
-the congestion window.
+smoltcp does not expose its counters or its congestion window, so the TCP
+counters are read from the packets that pass each device and classified
+with the rules of the node's smoltcp version: a duplicate ACK is one
+without data that repeats the previous acknowledgement while data is
+outstanding, and (0.14 only) the same window; a retransmission of the first
+unacknowledged segment within 100 ms of the third duplicate ACK is a fast
+retransmit, any other one a timeout (after which smoltcp resends everything
+outstanding; 0.8.1 does the same after a fast retransmit); a third
+duplicate ACK followed by a timeout instead is a missed fast retransmit
+(smoltcp 0.14 drops a fast retransmit that the device refuses to take at
+that moment, a full carrier queue; 0.8.1 replaces it by its retransmission
+timer when it can send new data first). The RTO is emulated from the same
+round-trip samples smoltcp takes, with the version's estimator (0.14: RFC
+6298, 1 to 60 s, doubled on each timeout; 0.8.1: 700 ms before the first
+sample, then 10 ms to 10 s, not doubled). The largest data in flight stands in for the
+congestion window.
 
 ### Tests
 
 `cargo test -p smoltcp-experiments` runs, besides the `local` transfers,
 three nodes on a star with transfers in both directions and two parallel
 connections, every byte checked, over each carrier (and over two lanes), and
-a transfer over a link with 1 % loss over each carrier.
+a transfer over a link with 1 % loss over each carrier; the three nodes
+again on smoltcp 0.8.1 over each carrier, the lossy transfer on 0.8.1 over
+the stream and datagram carriers, and a 0.8.1 node and a 0.14 node sending
+to each other, over the stream carrier and over a lossy datagram carrier.
 
 ### The measurement matrix
 
-`docs/tcp-over-quic-results.md` has the measurements made with this mode.
+`docs/tcp-over-quic-results.md` has the measurements made with this mode,
+`docs/smoltcp-versions.md` the same cells on smoltcp 0.8.1 (tables `VA` to
+`VG`, `VBW`, `VM`, `VS`, `VT`, `VAF` and `VFX` of `matrix.py`).
 Each cell of its tables is one `sim` command line, run three times;
 `matrix.py` holds them all, runs them and summarises the results:
 
@@ -385,5 +428,9 @@ running. Cells of a build that is not given are skipped: `patched` (and
 `raw-patched`) is a build with the QUIC gap limit raised for large stream
 windows (`docs/simulated-network.md`, section 5), and `asm32` and `smol`
 are builds with variants of smoltcp; the results document describes them.
+`shipped-timerfix` and `patched-timerfix` are `shipped` and `patched` with
+`ya-smoltcp`'s timer fix, `shipped-asmfix` and `patched-asmfix` with its
+assembler fix, `shipped-fixes` and `patched-fixes` with those two and the
+retransmit fix (`patches/README.md`).
 An interrupted table resumes where it stopped. The tables take between 5
 minutes (G) and an hour and a half (B).

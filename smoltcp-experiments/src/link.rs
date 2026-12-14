@@ -33,6 +33,8 @@ use tokio::{
     sync::{Notify, mpsc},
 };
 
+use crate::scenario::TcpStack;
+
 /// Packets or framed bytes on their way between a stack and its carrier,
 /// with a byte limit. One producer and one consumer.
 #[derive(Debug)]
@@ -445,7 +447,9 @@ pub struct FlowStats {
     /// Third duplicate ACKs not followed by a fast retransmit within
     /// `FAST_RETRANSMIT_WITHIN` (the next retransmission came from a
     /// timeout). smoltcp 0.14 loses the fast retransmit when the device
-    /// refuses to take the segment at that moment.
+    /// refuses to take the segment at that moment; 0.8.1 when it can send
+    /// new data first (its retransmission timer then replaces the fast
+    /// retransmit), or delays it while the device refuses.
     #[serde(default)]
     pub fast_retransmits_missed: u64,
     /// Segments this end sent with a zero window.
@@ -567,10 +571,13 @@ impl RttHistogram {
     }
 }
 
-/// smoltcp 0.14's retransmission timer (`RttEstimator` in its
-/// `socket/tcp.rs`), fed with the same events: one timed segment at a time,
-/// sampling abandoned on any retransmission, the timeout doubled on each
-/// expiry.
+/// smoltcp's retransmission timer (`RttEstimator` in its `socket/tcp.rs`),
+/// fed with the same events: one timed segment at a time, sampling
+/// abandoned on any retransmission. 0.14 (RFC 6298): the first sample sets
+/// the estimate, the RTO is 1 to 60 s and doubles on each expiry. 0.8.1:
+/// the estimate starts at 300 ms with a deviation of 100 ms, the RTO is 10
+/// ms to 10 s and does not double; after three retransmissions without a
+/// sample the RTT estimate doubles instead.
 #[derive(Debug, Clone)]
 struct RtoEmulation {
     have: bool,
@@ -581,6 +588,7 @@ struct RtoEmulation {
     max_seq_sent: Option<u32>,
     rto_count: u8,
     rto_max: u32,
+    v081: bool,
 }
 
 impl Default for RtoEmulation {
@@ -594,12 +602,43 @@ impl Default for RtoEmulation {
             max_seq_sent: None,
             rto_count: 0,
             rto_max: 1000,
+            v081: false,
         }
     }
 }
 
+/// smoltcp 0.8.1's RTO from its estimate, ms.
+fn rto_081(srtt: u32, rttvar: u32) -> u32 {
+    (srtt + 5u32.max(rttvar * 4)).clamp(10, 10_000)
+}
+
 impl RtoEmulation {
+    fn new(rules: TcpStack) -> Self {
+        match rules {
+            TcpStack::V014 => Self::default(),
+            TcpStack::V081 => Self {
+                have: true,
+                srtt: 300,
+                rttvar: 100,
+                rto: rto_081(300, 100),
+                rto_max: rto_081(300, 100),
+                v081: true,
+                ..Self::default()
+            },
+        }
+    }
+
     fn sample(&mut self, rtt: u32) {
+        if self.v081 {
+            // 0.8.1 updates the deviation from the new average.
+            self.srtt = (self.srtt * 7 + rtt).div_ceil(8);
+            let diff = (self.srtt as i32 - rtt as i32).unsigned_abs();
+            self.rttvar = (self.rttvar * 3 + diff).div_ceil(4);
+            self.rto = rto_081(self.srtt, self.rttvar);
+            self.rto_max = self.rto_max.max(self.rto);
+            self.rto_count = 0;
+            return;
+        }
         if self.have {
             let diff = (self.srtt as i32 - rtt as i32).unsigned_abs();
             self.rttvar = (self.rttvar * 3 + diff).div_ceil(4);
@@ -634,6 +673,10 @@ impl RtoEmulation {
     }
 
     fn on_rto(&mut self) {
+        if self.v081 {
+            // 0.8.1 does not back off the timer (see `on_retransmit`).
+            return;
+        }
         self.rto = (self.rto * 2).min(60_000);
         self.rto_max = self.rto_max.max(self.rto);
         self.rto_count += 1;
@@ -643,14 +686,25 @@ impl RtoEmulation {
         }
     }
 
+    /// Any retransmission, fast or after a timeout.
     fn on_retransmit(&mut self) {
         self.timing = None;
+        if self.v081 {
+            self.rto_count += 1;
+            if self.rto_count >= 3 {
+                self.rto_count = 0;
+                self.srtt = (self.srtt * 2).min(10_000);
+                self.rto = rto_081(self.srtt, self.rttvar);
+                self.rto_max = self.rto_max.max(self.rto);
+            }
+        }
     }
 }
 
 /// A retransmission of the first unacknowledged segment this soon after
 /// the third duplicate ACK is a fast retransmit; later, it comes from the
-/// retransmission timer (at least 1 s in smoltcp, unless lowered).
+/// retransmission timer (at least 1 s in smoltcp 0.14, unless lowered;
+/// 10 ms to 10 s in 0.8.1).
 const FAST_RETRANSMIT_WITHIN: Duration = Duration::from_millis(100);
 
 #[derive(Default)]
@@ -689,7 +743,18 @@ struct Flow {
     first_send: Option<Instant>,
 }
 
-/// Reads the TCP headers of the packets that pass a device.
+/// Reads the TCP headers of the packets that pass a device, and classifies
+/// them with the rules of the smoltcp version that sends them:
+///
+/// * a duplicate ACK has no data, repeats the previous acknowledgement and
+///   is below the end of what was sent since the last rewind; 0.14 also
+///   requires the same window, 0.8.1 does not;
+/// * a retransmission of the first unacknowledged segment within
+///   `FAST_RETRANSMIT_WITHIN` of the third duplicate ACK is a fast
+///   retransmit, any other one a timeout (after which both versions send
+///   everything from there on again). 0.14's fast retransmit resends that
+///   one segment; 0.8.1's rewinds like a timeout (go-back-N);
+/// * the RTO is emulated with the version's estimator (`RtoEmulation`).
 #[derive(Default)]
 pub struct Sniffer {
     /// By (remote IPv4 address, local port, remote port).
@@ -697,6 +762,7 @@ pub struct Sniffer {
     /// The time of the packets now passing (the stack's clock of this
     /// round); `None`: read the clock per packet.
     now: Option<Instant>,
+    rules: TcpStack,
 }
 
 struct Segment {
@@ -767,6 +833,15 @@ fn parse_tcp(p: &[u8]) -> Option<Segment> {
 }
 
 impl Sniffer {
+    /// A sniffer classifying with the rules of smoltcp `rules` (the default
+    /// is 0.14).
+    pub fn new(rules: TcpStack) -> Self {
+        Self {
+            rules,
+            ..Self::default()
+        }
+    }
+
     /// Sets the time of the packets that pass until the next call.
     pub fn set_now(&mut self, now: Instant) {
         self.now = Some(now);
@@ -776,10 +851,19 @@ impl Sniffer {
         self.now.unwrap_or_else(Instant::now)
     }
 
+    fn flow_mut(&mut self, key: (u32, u16, u16)) -> &mut Flow {
+        let rules = self.rules;
+        self.flows.entry(key).or_insert_with(|| Flow {
+            rto: RtoEmulation::new(rules),
+            ..Flow::default()
+        })
+    }
+
     pub(crate) fn outbound(&mut self, packet: &[u8]) {
         let Some(s) = parse_tcp(packet) else { return };
         let now = self.now();
-        let f = self.flows.entry((s.dst_ip, s.src, s.dst)).or_default();
+        let v081 = self.rules == TcpStack::V081;
+        let f = self.flow_mut((s.dst_ip, s.src, s.dst));
         f.stats.segments_out += 1;
         if s.syn {
             f.local_scale = s.window_scale.is_some();
@@ -826,6 +910,10 @@ impl Sniffer {
                 if armed.is_some_and(|t| now.saturating_duration_since(t) <= FAST_RETRANSMIT_WITHIN)
                 {
                     f.stats.fast_retransmits += 1;
+                    if v081 {
+                        // 0.8.1 rewinds as for a timeout.
+                        f.rls = Some(s.seq);
+                    }
                 } else {
                     if armed.is_some() {
                         f.stats.fast_retransmits_missed += 1;
@@ -872,7 +960,8 @@ impl Sniffer {
     pub(crate) fn inbound(&mut self, packet: &[u8]) {
         let Some(s) = parse_tcp(packet) else { return };
         let now = self.now();
-        let f = self.flows.entry((s.src_ip, s.dst, s.src)).or_default();
+        let v081 = self.rules == TcpStack::V081;
+        let f = self.flow_mut((s.src_ip, s.dst, s.src));
         if s.syn {
             f.peer_scale = s.window_scale;
         }
@@ -884,11 +973,12 @@ impl Sniffer {
         let win = u64::from(s.window) << shift;
         if let Some(ack) = s.ack {
             // smoltcp's duplicate ACK: no data, the same acknowledgement as
-            // the last one, data outstanding, and the window unchanged.
+            // the last one, data outstanding, and (0.14 only) the window
+            // unchanged.
             let dup = s.payload == 0
                 && Some(ack) == f.last_ack_in
                 && f.rls.is_some_and(|m| seq_lt(ack, m))
-                && Some(win) == f.last_win_in;
+                && (v081 || Some(win) == f.last_win_in);
             if dup {
                 f.stats.dup_acks_in += 1;
                 f.dup_acks += 1;
@@ -1119,6 +1209,41 @@ mod tests {
         assert_eq!(s.fast_retransmits, 1);
         assert_eq!(s.fast_retransmits_missed, 1);
         assert_eq!(s.rto_events, 2);
+    }
+
+    #[test]
+    fn sniffer_rules_of_081() {
+        const SYN: u8 = 0x02;
+        let mut v081 = Sniffer::new(TcpStack::V081);
+        let mut v014 = Sniffer::default();
+        for s in [&mut v081, &mut v014] {
+            s.outbound(&tcp(1, 2, 99, None, SYN, 0));
+            s.inbound(&tcp(2, 1, 499, Some(100), SYN, 0));
+            for i in 0..5 {
+                s.outbound(&tcp(1, 2, 100 + i * 100, Some(500), 0, 100));
+            }
+            // Three duplicate ACKs, each with a smaller window.
+            for w in 0..3u16 {
+                let mut p = tcp(2, 1, 500, Some(100), 0, 0);
+                p[34..36].copy_from_slice(&(900 - w * 100).to_be_bytes());
+                s.inbound(&p);
+            }
+            // The first segment again, then (0.8.1 rewinds) the second.
+            s.outbound(&tcp(1, 2, 100, Some(500), 0, 100));
+            s.outbound(&tcp(1, 2, 200, Some(500), 0, 100));
+        }
+        // 0.8.1 ignores the window: three duplicates, a fast retransmit.
+        let s = v081.flow(1001, 1002).unwrap();
+        assert_eq!((s.dup_acks_in, s.fast_retransmits, s.rto_events), (3, 1, 0));
+        assert_eq!(s.retransmits, 2);
+        // 0.8.1 blends the first sample (the handshake's, 0 ms here) into
+        // its start values of 300 ms and 100 ms: RTT 263 ms, deviation 141
+        // ms, RTO 263 + 4 x 141 ms; not doubled by the retransmission.
+        assert_eq!(s.srtt_ms, Some(263.0));
+        assert_eq!(s.rto_max_ms, Some(827.0));
+        // 0.14 sees window updates, so the resend came from a timeout.
+        let s = v014.flow(1001, 1002).unwrap();
+        assert_eq!((s.dup_acks_in, s.fast_retransmits, s.rto_events), (0, 0, 1));
     }
 
     #[test]

@@ -16,6 +16,13 @@
 //! workload move data, send, and go round again while that makes progress;
 //! otherwise sleep until a packet arrives, a carrier has room again,
 //! smoltcp's next timer, or a workload deadline.
+//!
+//! The loop and the workload are written once, over [`NodeStack`]; this file
+//! implements it for smoltcp 0.14 (one interface, a socket set per lane),
+//! `router081.rs` for smoltcp 0.8.1 (an interface per lane, which owns its
+//! device and sockets there). Both are driven the same way: all packets
+//! that arrived are processed before the workload runs, and only then do
+//! the stacks send.
 
 use std::{
     collections::{BTreeMap, VecDeque},
@@ -40,7 +47,7 @@ use tokio::sync::{oneshot, watch};
 use crate::{
     carrier::{NodeShared, PairLink},
     link::{FlowStats, Sniffer},
-    scenario::{Limit, Tcp},
+    scenario::{CarrierKind, Limit, Tcp, TcpStack},
     spec::{self, Cc},
 };
 
@@ -171,7 +178,7 @@ pub struct NodeOutcome {
 
 /// The device side of one peer and lane: packets taken from the carrier
 /// and not yet given to smoltcp, packets smoltcp sent and not yet queued.
-struct LaneIo {
+pub(crate) struct LaneIo {
     peer: usize,
     lane: u32,
     link: Option<Arc<PairLink>>,
@@ -190,6 +197,27 @@ struct LaneIo {
 }
 
 impl LaneIo {
+    fn new(node: &NodeShared, peer: usize, lane: u32) -> Self {
+        LaneIo {
+            peer,
+            lane,
+            link: None,
+            rx: VecDeque::new(),
+            rx_used: (0, 0),
+            tx: BytesMut::new(),
+            tx_sizes: Vec::new(),
+            framed: node.kind != CarrierKind::Datagram,
+            backpressure: node.kind != CarrierKind::StreamDrop,
+            limit: node.limit,
+            blocked: false,
+            stats: LaneOutcome {
+                peer,
+                lane,
+                ..LaneOutcome::default()
+            },
+        }
+    }
+
     fn has_room(&self) -> bool {
         let (n, b) = (self.tx_sizes.len(), self.tx.len());
         match &self.link {
@@ -199,6 +227,52 @@ impl LaneIo {
                 Limit::Bytes(max) => b < max,
             },
         }
+    }
+
+    /// The next packet from the carrier for smoltcp, counted and shown to
+    /// the sniffer.
+    pub(crate) fn take_packet(&mut self, sniffer: &mut Sniffer) -> Option<Bytes> {
+        let packet = self.rx.pop_front()?;
+        self.rx_used.0 += 1;
+        self.rx_used.1 += packet.len();
+        self.stats.packets_in += 1;
+        self.stats.bytes_in += packet.len() as u64;
+        sniffer.inbound(&packet);
+        Some(packet)
+    }
+
+    /// Whether smoltcp may send a packet now (a transmit token): with
+    /// back-pressure, only while the carrier's queue has room.
+    pub(crate) fn may_transmit(&mut self) -> bool {
+        if self.backpressure && !self.has_room() {
+            self.blocked = true;
+            self.stats.tx_refused += 1;
+            return false;
+        }
+        true
+    }
+
+    /// Lets `f` write a packet of `len` bytes, behind the length prefix of
+    /// the stream carriers, and shows it to the sniffer.
+    pub(crate) fn put_packet<R>(
+        &mut self,
+        len: usize,
+        sniffer: &mut Sniffer,
+        f: impl FnOnce(&mut [u8]) -> R,
+    ) -> R {
+        let start = self.tx.len();
+        if self.framed {
+            self.tx.put_u32(len as u32);
+        }
+        let head = self.tx.len();
+        self.tx.resize(head + len, 0);
+        let packet = &mut self.tx[head..];
+        let r = f(packet);
+        sniffer.outbound(packet);
+        self.tx_sizes.push(self.tx.len() - start);
+        self.stats.packets_out += 1;
+        self.stats.bytes_out += len as u64;
+        r
     }
 
     /// Hands the packets smoltcp sent to the carrier (creating it when
@@ -223,6 +297,78 @@ impl LaneIo {
     }
 }
 
+/// A TCP connection's state as the workload needs it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum TcpState {
+    Closed,
+    Established,
+    CloseWait,
+    FinWait2,
+    TimeWait,
+    /// Any other state.
+    Other,
+}
+
+/// The calls the workload makes on a TCP socket, for both versions.
+pub(crate) trait TcpOps {
+    fn state(&self) -> TcpState;
+    /// The remote port, once connected.
+    fn remote_port(&self) -> Option<u16>;
+    fn close(&mut self);
+    fn can_send(&self) -> bool;
+    fn can_recv(&self) -> bool;
+    fn may_recv(&self) -> bool;
+    /// Free room in the send buffer.
+    fn send_room(&self) -> usize;
+    /// Lets `f` fill the free send buffer (one contiguous piece); `f`
+    /// returns how many bytes it wrote. 0 on an error.
+    fn send_with(&mut self, f: impl FnOnce(&mut [u8]) -> usize) -> usize;
+    fn send_slice(&mut self, data: &[u8]) -> usize;
+    /// Lets `f` take from the received data (one contiguous piece); `f`
+    /// returns how many bytes it took. `None` on an error.
+    fn recv_with<R>(&mut self, f: impl FnOnce(&mut [u8]) -> (usize, R)) -> Option<R>;
+}
+
+/// What the node's loop needs from a smoltcp version.
+pub(crate) trait NodeStack {
+    /// The sockets and device side of one peer and lane.
+    type Lane;
+    type Handle: Copy;
+    type Socket: TcpOps;
+
+    fn new_lane(&mut self, io: LaneIo) -> Self::Lane;
+    fn io(lane: &mut Self::Lane) -> &mut LaneIo;
+    fn has_sockets(lane: &Self::Lane) -> bool;
+    /// The start of a round of the loop at `now`, before any packet is
+    /// processed.
+    fn begin(&mut self, now: Instant);
+    /// Processes every packet in the lane's `rx` (the replies they cause
+    /// are sent), sends nothing else.
+    fn ingress(&mut self, lane: &mut Self::Lane, now: Instant);
+    /// Sends what the lane's sockets have to send, while the device takes
+    /// it.
+    fn egress(&mut self, lane: &mut Self::Lane);
+    /// How long until the lane's sockets need a poll without a packet.
+    fn poll_delay(&mut self, lane: &mut Self::Lane, now: Instant) -> Option<Duration>;
+    /// A listening socket; the handle even if listening failed.
+    fn listen(&mut self, lane: &mut Self::Lane, port: u16) -> (Self::Handle, Result<(), String>);
+    /// A client socket, connecting.
+    fn connect(
+        &mut self,
+        lane: &mut Self::Lane,
+        peer: Ipv4Address,
+        remote_port: u16,
+        local_port: u16,
+    ) -> Result<Self::Handle, String>;
+    fn socket(lane: &mut Self::Lane, handle: Self::Handle) -> &mut Self::Socket;
+    /// What the packets showed of a connection.
+    fn flow(&self, lane: &Self::Lane, peer: [u8; 4], local: u16, remote: u16) -> Option<FlowStats>;
+    /// An error of the stack over the run, if any.
+    fn error(&self) -> Option<String> {
+        None
+    }
+}
+
 struct LaneDevice<'a> {
     caps: &'a DeviceCapabilities,
     io: &'a mut LaneIo,
@@ -240,12 +386,7 @@ impl phy::Device for LaneDevice<'_> {
         Self: 'a;
 
     fn receive(&mut self, _now: SmolInstant) -> Option<(RxToken, TxToken<'_>)> {
-        let packet = self.io.rx.pop_front()?;
-        self.io.rx_used.0 += 1;
-        self.io.rx_used.1 += packet.len();
-        self.io.stats.packets_in += 1;
-        self.io.stats.bytes_in += packet.len() as u64;
-        self.sniffer.inbound(&packet);
+        let packet = self.io.take_packet(self.sniffer)?;
         // A reply to a received packet is always allowed: it is small, and
         // refusing it could leave the packet unprocessed.
         Some((
@@ -258,9 +399,7 @@ impl phy::Device for LaneDevice<'_> {
     }
 
     fn transmit(&mut self, _now: SmolInstant) -> Option<TxToken<'_>> {
-        if self.io.backpressure && !self.io.has_room() {
-            self.io.blocked = true;
-            self.io.stats.tx_refused += 1;
+        if !self.io.may_transmit() {
             return None;
         }
         Some(TxToken {
@@ -289,27 +428,202 @@ struct TxToken<'a> {
 
 impl phy::TxToken for TxToken<'_> {
     fn consume<R, F: FnOnce(&mut [u8]) -> R>(self, len: usize, f: F) -> R {
-        let io = self.io;
-        let start = io.tx.len();
-        if io.framed {
-            io.tx.put_u32(len as u32);
-        }
-        let head = io.tx.len();
-        io.tx.resize(head + len, 0);
-        let packet = &mut io.tx[head..];
-        let r = f(packet);
-        self.sniffer.outbound(packet);
-        io.tx_sizes.push(io.tx.len() - start);
-        io.stats.packets_out += 1;
-        io.stats.bytes_out += len as u64;
-        r
+        self.io.put_packet(len, self.sniffer, f)
     }
 }
 
-/// A lane: its sockets and its device side.
-struct Lane {
+/// smoltcp 0.14: one interface for the node, a socket set per lane, one
+/// sniffer for all packets.
+struct Smol014 {
+    iface: Interface,
+    caps: DeviceCapabilities,
+    sniffer: Sniffer,
+    clock: Instant,
+    tcp: Tcp,
+}
+
+/// A lane of smoltcp 0.14: its sockets and its device side.
+struct Lane014 {
     sockets: SocketSet<'static>,
     io: LaneIo,
+}
+
+impl Smol014 {
+    fn new(node: &NodeShared, plan: &NodePlan, clock: Instant) -> Self {
+        let mut caps = DeviceCapabilities::default();
+        caps.medium = Medium::Ip;
+        caps.max_transmission_unit = plan.mtu;
+        if !plan.tcp.checksums {
+            caps.checksum = ChecksumCapabilities::ignored();
+        }
+        let mut sniffer = Sniffer::default();
+        let mut config = Config::new(HardwareAddress::Ip);
+        config.random_seed = plan.seed;
+        let mut iface = {
+            let mut io = LaneIo::new(node, usize::MAX, 0);
+            let mut dev = LaneDevice {
+                caps: &caps,
+                io: &mut io,
+                sniffer: &mut sniffer,
+            };
+            Interface::new(config, &mut dev, smol_now(clock, Instant::now()))
+        };
+        iface.update_ip_addrs(|a| {
+            a.push(IpCidr::new(IpAddress::Ipv4(plan.addr), 16))
+                .expect("one address");
+        });
+        Self {
+            iface,
+            caps,
+            sniffer,
+            clock,
+            tcp: plan.tcp.clone(),
+        }
+    }
+}
+
+impl NodeStack for Smol014 {
+    type Lane = Lane014;
+    type Handle = SocketHandle;
+    type Socket = tcp::Socket<'static>;
+
+    fn new_lane(&mut self, io: LaneIo) -> Lane014 {
+        Lane014 {
+            sockets: SocketSet::new(Vec::new()),
+            io,
+        }
+    }
+
+    fn io(lane: &mut Lane014) -> &mut LaneIo {
+        &mut lane.io
+    }
+
+    fn has_sockets(lane: &Lane014) -> bool {
+        lane.sockets.iter().next().is_some()
+    }
+
+    fn begin(&mut self, now: Instant) {
+        self.sniffer.set_now(now);
+        self.iface.poll_maintenance(smol_now(self.clock, now));
+    }
+
+    fn ingress(&mut self, lane: &mut Lane014, now: Instant) {
+        let snow = smol_now(self.clock, now);
+        let mut dev = LaneDevice {
+            caps: &self.caps,
+            io: &mut lane.io,
+            sniffer: &mut self.sniffer,
+        };
+        while self
+            .iface
+            .poll_ingress_single(snow, &mut dev, &mut lane.sockets)
+            != PollIngressSingleResult::None
+        {}
+    }
+
+    fn egress(&mut self, lane: &mut Lane014) {
+        let mut dev = LaneDevice {
+            caps: &self.caps,
+            io: &mut lane.io,
+            sniffer: &mut self.sniffer,
+        };
+        while self.iface.poll_egress(
+            smol_now(self.clock, Instant::now()),
+            &mut dev,
+            &mut lane.sockets,
+        ) != PollResult::None
+        {}
+    }
+
+    fn poll_delay(&mut self, lane: &mut Lane014, now: Instant) -> Option<Duration> {
+        self.iface
+            .poll_delay(smol_now(self.clock, now), &lane.sockets)
+            .map(|d| Duration::from_micros(d.total_micros()))
+    }
+
+    fn listen(&mut self, lane: &mut Lane014, port: u16) -> (SocketHandle, Result<(), String>) {
+        let mut s = new_socket(&self.tcp);
+        let r = s.listen(port).map_err(|e| e.to_string());
+        (lane.sockets.add(s), r)
+    }
+
+    fn connect(
+        &mut self,
+        lane: &mut Lane014,
+        peer: Ipv4Address,
+        remote_port: u16,
+        local_port: u16,
+    ) -> Result<SocketHandle, String> {
+        let mut s = new_socket(&self.tcp);
+        s.connect(
+            self.iface.context(),
+            (IpAddress::Ipv4(peer), remote_port),
+            local_port,
+        )
+        .map_err(|e| e.to_string())?;
+        Ok(lane.sockets.add(s))
+    }
+
+    fn socket(lane: &mut Lane014, handle: SocketHandle) -> &mut tcp::Socket<'static> {
+        lane.sockets.get_mut::<tcp::Socket>(handle)
+    }
+
+    fn flow(&self, _lane: &Lane014, peer: [u8; 4], local: u16, remote: u16) -> Option<FlowStats> {
+        self.sniffer.flow_with(peer, local, remote)
+    }
+}
+
+impl TcpOps for tcp::Socket<'static> {
+    fn state(&self) -> TcpState {
+        match tcp::Socket::state(self) {
+            State::Closed => TcpState::Closed,
+            State::Established => TcpState::Established,
+            State::CloseWait => TcpState::CloseWait,
+            State::FinWait2 => TcpState::FinWait2,
+            State::TimeWait => TcpState::TimeWait,
+            _ => TcpState::Other,
+        }
+    }
+
+    fn remote_port(&self) -> Option<u16> {
+        tcp::Socket::remote_endpoint(self).map(|e| e.port)
+    }
+
+    fn close(&mut self) {
+        tcp::Socket::close(self)
+    }
+
+    fn can_send(&self) -> bool {
+        tcp::Socket::can_send(self)
+    }
+
+    fn can_recv(&self) -> bool {
+        tcp::Socket::can_recv(self)
+    }
+
+    fn may_recv(&self) -> bool {
+        tcp::Socket::may_recv(self)
+    }
+
+    fn send_room(&self) -> usize {
+        self.send_capacity() - self.send_queue()
+    }
+
+    fn send_with(&mut self, f: impl FnOnce(&mut [u8]) -> usize) -> usize {
+        tcp::Socket::send(self, |buf| {
+            let n = f(buf);
+            (n, n)
+        })
+        .unwrap_or(0)
+    }
+
+    fn send_slice(&mut self, data: &[u8]) -> usize {
+        tcp::Socket::send_slice(self, data).unwrap_or(0)
+    }
+
+    fn recv_with<R>(&mut self, f: impl FnOnce(&mut [u8]) -> (usize, R)) -> Option<R> {
+        tcp::Socket::recv(self, f).ok()
+    }
 }
 
 /// State of a requester or responder.
@@ -323,10 +637,10 @@ struct Rr {
     to_send: usize,
 }
 
-struct Conn {
+struct Conn<H> {
     plan: ConnPlan,
     key: (usize, u32),
-    handle: Option<SocketHandle>,
+    handle: Option<H>,
     established: bool,
     remaining: u64,
     closed: bool,
@@ -355,60 +669,41 @@ pub async fn run(
     plan: NodePlan,
     t0: Instant,
     meter: Meter,
-    mut stop: watch::Receiver<bool>,
+    stop: watch::Receiver<bool>,
     done: oneshot::Sender<()>,
 ) -> NodeOutcome {
     let clock = Instant::now();
-    let mut caps = DeviceCapabilities::default();
-    caps.medium = Medium::Ip;
-    caps.max_transmission_unit = plan.mtu;
-    if !plan.tcp.checksums {
-        caps.checksum = ChecksumCapabilities::ignored();
+    match plan.tcp.stack {
+        TcpStack::V014 => {
+            let stack = Smol014::new(&node, &plan, clock);
+            run_with(stack, node, plan, clock, t0, meter, stop, done).await
+        }
+        TcpStack::V081 => {
+            let stack = crate::router081::Smol081::new(&plan, clock);
+            run_with(stack, node, plan, clock, t0, meter, stop, done).await
+        }
     }
-    let new_io = |peer: usize, lane: u32| LaneIo {
-        peer,
-        lane,
-        link: None,
-        rx: VecDeque::new(),
-        rx_used: (0, 0),
-        tx: BytesMut::new(),
-        tx_sizes: Vec::new(),
-        framed: node.kind != crate::scenario::CarrierKind::Datagram,
-        backpressure: node.kind != crate::scenario::CarrierKind::StreamDrop,
-        limit: node.limit,
-        blocked: false,
-        stats: LaneOutcome {
-            peer,
-            lane,
-            ..LaneOutcome::default()
-        },
-    };
-    let mut sniffer = Sniffer::default();
-    let mut config = Config::new(HardwareAddress::Ip);
-    config.random_seed = plan.seed;
-    let mut iface = {
-        let mut io = new_io(usize::MAX, 0);
-        let mut dev = LaneDevice {
-            caps: &caps,
-            io: &mut io,
-            sniffer: &mut sniffer,
-        };
-        Interface::new(config, &mut dev, smol_now(clock, Instant::now()))
-    };
-    iface.update_ip_addrs(|a| {
-        a.push(IpCidr::new(IpAddress::Ipv4(plan.addr), 16))
-            .expect("one address");
-    });
+}
 
-    let mut lanes: BTreeMap<(usize, u32), Lane> = BTreeMap::new();
+#[allow(clippy::too_many_arguments)]
+async fn run_with<S: NodeStack>(
+    mut stack: S,
+    node: Arc<NodeShared>,
+    plan: NodePlan,
+    clock: Instant,
+    t0: Instant,
+    meter: Meter,
+    mut stop: watch::Receiver<bool>,
+    done: oneshot::Sender<()>,
+) -> NodeOutcome {
+    let mut lanes: BTreeMap<(usize, u32), S::Lane> = BTreeMap::new();
     let mut out = NodeOutcome::default();
-    let mut conns = Vec::new();
+    let mut conns: Vec<Conn<S::Handle>> = Vec::new();
     for p in &plan.conns {
         let key = (p.peer, p.lane);
-        lanes.entry(key).or_insert_with(|| Lane {
-            sockets: SocketSet::new(Vec::new()),
-            io: new_io(p.peer, p.lane),
-        });
+        lanes
+            .entry(key)
+            .or_insert_with(|| stack.new_lane(LaneIo::new(&node, p.peer, p.lane)));
         conns.push(Conn {
             plan: p.clone(),
             key,
@@ -432,15 +727,16 @@ pub async fn run(
     // Servers listen from the start.
     for c in conns.iter_mut().filter(|c| !c.plan.client) {
         let lane = lanes.get_mut(&c.key).expect("lane");
-        let mut s = new_socket(&plan.tcp);
+        let (handle, r) = stack.listen(lane, c.plan.local_port);
         out.socket_buffers += (plan.tcp.rx() + plan.tcp.tx()) as u64;
-        if let Err(e) = s.listen(c.plan.local_port) {
+        if let Err(e) = r {
             c.out.error = Some(format!("listen: {e}"));
             c.out.done = true;
         }
-        c.handle = Some(lane.sockets.add(s));
+        c.handle = Some(handle);
     }
 
+    let poll_tick = plan.tcp.poll_tick().ok().flatten();
     let mut done = Some(done);
     let mut links_seen = u64::MAX;
     let mut zero_delays = 0;
@@ -450,39 +746,30 @@ pub async fn run(
         tokio::task::coop::consume_budget().await;
         out.polls += 1;
         let now = Instant::now();
-        let snow = smol_now(clock, now);
-        sniffer.set_now(now);
         // Links the accept loop or a reader created since the last round.
         let v = node.links_version.load(Ordering::Acquire);
         if v != links_seen {
             links_seen = v;
             for l in node.links() {
-                let lane = lanes.entry((l.peer, l.lane)).or_insert_with(|| Lane {
-                    sockets: SocketSet::new(Vec::new()),
-                    io: new_io(l.peer, l.lane),
-                });
-                lane.io.link.get_or_insert(l);
+                let lane = lanes
+                    .entry((l.peer, l.lane))
+                    .or_insert_with(|| stack.new_lane(LaneIo::new(&node, l.peer, l.lane)));
+                S::io(lane).link.get_or_insert(l);
             }
         }
-        iface.poll_maintenance(snow);
+        stack.begin(now);
         for lane in lanes.values_mut() {
-            lane.io.blocked = false;
-            if let Some(l) = &lane.io.link {
+            let io = S::io(lane);
+            io.blocked = false;
+            if let Some(l) = &io.link {
                 let mut got = Vec::new();
                 l.inq.take_all(&mut got);
-                lane.io.rx.extend(got);
+                io.rx.extend(got);
             }
-            if lane.io.rx.is_empty() {
+            if io.rx.is_empty() {
                 continue;
             }
-            let mut dev = LaneDevice {
-                caps: &caps,
-                io: &mut lane.io,
-                sniffer: &mut sniffer,
-            };
-            while iface.poll_ingress_single(snow, &mut dev, &mut lane.sockets)
-                != PollIngressSingleResult::None
-            {}
+            stack.ingress(lane, now);
         }
 
         // The workload.
@@ -492,7 +779,7 @@ pub async fn run(
                 &mut conns,
                 i,
                 &mut lanes,
-                &mut iface,
+                &mut stack,
                 &plan,
                 &meter,
                 t0,
@@ -502,21 +789,15 @@ pub async fn run(
         }
 
         for lane in lanes.values_mut() {
-            if lane.sockets.iter().next().is_none() {
-                lane.io.flush(&node);
+            if !S::has_sockets(lane) {
+                S::io(lane).flush(&node);
                 continue;
             }
-            let mut dev = LaneDevice {
-                caps: &caps,
-                io: &mut lane.io,
-                sniffer: &mut sniffer,
-            };
-            while iface.poll_egress(smol_now(clock, Instant::now()), &mut dev, &mut lane.sockets)
-                != PollResult::None
-            {}
-            lane.io.flush(&node);
-            if lane.io.blocked
-                && let Some(l) = &lane.io.link
+            stack.egress(lane);
+            let io = S::io(lane);
+            io.flush(&node);
+            if io.blocked
+                && let Some(l) = &io.link
             {
                 // Wait for room, unless some appeared meanwhile.
                 l.out.want_room();
@@ -533,36 +814,43 @@ pub async fn run(
             break;
         }
         if let Some(e) = lanes
-            .values()
-            .filter_map(|l| l.io.link.as_ref())
+            .values_mut()
+            .filter_map(|l| S::io(l).link.as_ref())
             .find_map(|l| l.stats().error)
             && done.is_some()
         {
             error = Some(format!("carrier: {e}"));
             // Keep running: the run's timeout ends it and reports.
         }
-        let pending_input = lanes
-            .values()
-            .any(|l| !l.io.rx.is_empty() || l.io.link.as_ref().is_some_and(|k| !k.inq.is_empty()));
+        let pending_input = lanes.values_mut().any(|l| {
+            let io = S::io(l);
+            !io.rx.is_empty() || io.link.as_ref().is_some_and(|k| !k.inq.is_empty())
+        });
         if progress || pending_input {
             continue;
         }
 
         // Nothing to do now: wait for a packet, room, a timer or the stop.
-        let snow = smol_now(clock, Instant::now());
+        let pnow = Instant::now();
         let mut timer: Option<Duration> = None;
         let mut want_now = false;
-        for lane in lanes.values() {
-            match iface.poll_delay(snow, &lane.sockets) {
-                None => {}
-                Some(d) if d.total_micros() > 0 => {
-                    let d = Duration::from_micros(d.total_micros());
-                    timer = Some(timer.map_or(d, |t| t.min(d)));
+        if let Some(tick) = poll_tick {
+            // smoltcp's timers wait for the next tick.
+            let since = pnow.saturating_duration_since(clock).as_nanos();
+            let left = tick.as_nanos() - since % tick.as_nanos();
+            timer = Some(Duration::from_nanos(left as u64));
+        } else {
+            for lane in lanes.values_mut() {
+                match stack.poll_delay(lane, pnow) {
+                    None => {}
+                    Some(d) if !d.is_zero() => {
+                        timer = Some(timer.map_or(d, |t| t.min(d)));
+                    }
+                    // smoltcp wants to send but the carrier is full: wait
+                    // for room (the drain wakes us).
+                    Some(_) if S::io(lane).blocked => {}
+                    Some(_) => want_now = true,
                 }
-                // smoltcp wants to send but the carrier is full: wait for
-                // room (the drain wakes us).
-                Some(_) if lane.io.blocked => {}
-                Some(_) => want_now = true,
             }
         }
         if want_now {
@@ -595,19 +883,25 @@ pub async fn run(
     }
     out.idle_s = secs(waited);
     out.busy_s = secs(clock.elapsed().saturating_sub(waited));
-    out.error = error;
+    out.error = error.or_else(|| stack.error());
     for c in &mut conns {
-        c.out.tcp = sniffer.flow_with(
-            c.plan.peer_addr.octets(),
-            c.plan.local_port,
-            c.plan.remote_port,
-        );
+        c.out.tcp = lanes.get(&c.key).and_then(|l| {
+            stack.flow(
+                l,
+                c.plan.peer_addr.octets(),
+                c.plan.local_port,
+                c.plan.remote_port,
+            )
+        });
         if !c.out.done && c.out.error.is_none() {
             c.out.error = Some("not complete".into());
         }
     }
     out.conns = conns.into_iter().map(|c| c.out).collect();
-    out.lanes = lanes.into_values().map(|l| l.io.stats).collect();
+    out.lanes = lanes
+        .into_values()
+        .map(|mut l| std::mem::take(&mut S::io(&mut l).stats))
+        .collect();
     out
 }
 
@@ -631,7 +925,7 @@ fn new_socket(t: &Tcp) -> tcp::Socket<'static> {
 }
 
 /// The next time connection `c` needs the loop without any packet.
-fn next_deadline(c: &Conn, t0: Instant) -> Option<Instant> {
+fn next_deadline<H>(c: &Conn<H>, t0: Instant) -> Option<Instant> {
     if c.out.done {
         return None;
     }
@@ -657,11 +951,11 @@ fn next_deadline(c: &Conn, t0: Instant) -> Option<Instant> {
 /// Moves the workload of connection `i` on; returns whether anything
 /// changed.
 #[allow(clippy::too_many_arguments)]
-fn step(
-    conns: &mut [Conn],
+fn step<S: NodeStack>(
+    conns: &mut [Conn<S::Handle>],
     i: usize,
-    lanes: &mut BTreeMap<(usize, u32), Lane>,
-    iface: &mut Interface,
+    lanes: &mut BTreeMap<(usize, u32), S::Lane>,
+    stack: &mut S,
     plan: &NodePlan,
     meter: &Meter,
     t0: Instant,
@@ -680,28 +974,29 @@ fn step(
         if now < t0 + c.plan.start {
             return false;
         }
-        let mut s = new_socket(&plan.tcp);
         *socket_buffers += (plan.tcp.rx() + plan.tcp.tx()) as u64;
-        let r = s.connect(
-            iface.context(),
-            (IpAddress::Ipv4(c.plan.peer_addr), c.plan.remote_port),
+        match stack.connect(
+            lane,
+            c.plan.peer_addr,
+            c.plan.remote_port,
             c.plan.local_port,
-        );
-        if let Err(e) = r {
-            c.out.error = Some(format!("connect: {e}"));
-            c.out.done = true;
-            return true;
+        ) {
+            Err(e) => {
+                c.out.error = Some(format!("connect: {e}"));
+                c.out.done = true;
+                return true;
+            }
+            Ok(h) => c.handle = Some(h),
         }
-        c.handle = Some(lane.sockets.add(s));
         c.out.connect_s = at(now);
         return true;
     }
     let handle = conns[i].handle.expect("socket");
     let mut progress = false;
     if !conns[i].established {
-        let s = lane.sockets.get_mut::<tcp::Socket>(handle);
-        if !matches!(s.state(), State::Established | State::CloseWait) {
-            if conns[i].plan.client && s.state() == State::Closed {
+        let s = S::socket(lane, handle);
+        if !matches!(s.state(), TcpState::Established | TcpState::CloseWait) {
+            if conns[i].plan.client && s.state() == TcpState::Closed {
                 conns[i].out.error = Some("connection refused".into());
                 conns[i].out.done = true;
                 return true;
@@ -711,7 +1006,7 @@ fn step(
         // A server's sockets all listen on the transfer's port: take the
         // plan of the client port that connected.
         if !conns[i].plan.client
-            && let Some(port) = s.remote_endpoint().map(|e| e.port)
+            && let Some(port) = s.remote_port()
             && port != conns[i].plan.remote_port
         {
             let j = conns.iter().position(|o| {
@@ -754,7 +1049,7 @@ fn step(
         }
     }
     let c = &mut conns[i];
-    let s = lane.sockets.get_mut::<tcp::Socket>(handle);
+    let s = S::socket(lane, handle);
     let end = t0 + c.plan.end;
     match c.plan.work {
         Work::Send { .. } => {
@@ -767,15 +1062,13 @@ fn step(
                     while s.can_send() && c.remaining > 0 {
                         let offset = c.sent_offset;
                         let remaining = c.remaining;
-                        let n = s
-                            .send(|buf| {
-                                let n = buf.len().min(remaining.try_into().unwrap_or(usize::MAX));
-                                if plan.verify {
-                                    spec::fill(&mut buf[..n], offset);
-                                }
-                                (n, n)
-                            })
-                            .unwrap_or(0);
+                        let n = s.send_with(|buf| {
+                            let n = buf.len().min(remaining.try_into().unwrap_or(usize::MAX));
+                            if plan.verify {
+                                spec::fill(&mut buf[..n], offset);
+                            }
+                            n
+                        });
                         if n == 0 {
                             break;
                         }
@@ -787,12 +1080,12 @@ fn step(
                 }
             }
             match s.state() {
-                State::FinWait2 | State::TimeWait if c.closed => {
+                TcpState::FinWait2 | TcpState::TimeWait if c.closed => {
                     c.out.done = true;
                     c.out.last_s = at(now);
                     progress = true;
                 }
-                State::Closed => {
+                TcpState::Closed => {
                     c.out.done = true;
                     c.out.error.get_or_insert_with(|| "connection reset".into());
                     progress = true;
@@ -804,7 +1097,7 @@ fn step(
             while s.can_recv() {
                 let offset = c.out.bytes;
                 let verify = plan.verify;
-                let r = s.recv(|buf| {
+                let r = s.recv_with(|buf| {
                     let bad = if verify {
                         spec::mismatch(buf, offset)
                     } else {
@@ -812,7 +1105,7 @@ fn step(
                     };
                     (buf.len(), (buf.len(), bad))
                 });
-                let Ok((n, bad)) = r else { break };
+                let Some((n, bad)) = r else { break };
                 if n == 0 {
                     break;
                 }
@@ -846,7 +1139,7 @@ fn step(
             }
             if !s.may_recv() {
                 c.out.done = true;
-                if s.state() == State::Closed && c.out.error.is_none() && !c.closed {
+                if s.state() == TcpState::Closed && c.out.error.is_none() && !c.closed {
                     c.out.error = Some("connection reset".into());
                 }
                 s.close();
@@ -860,7 +1153,7 @@ fn step(
             response,
         } => {
             while s.can_recv() {
-                let n = s.recv(|b| (b.len(), b.len())).unwrap_or(0);
+                let n = s.recv_with(|b| (b.len(), b.len())).unwrap_or(0);
                 if n == 0 {
                     break;
                 }
@@ -885,9 +1178,9 @@ fn step(
                     && let Some(next) = c.rr.next_at
                     && now >= next
                     && now < end
-                    && s.send_capacity() - s.send_queue() >= request
+                    && s.send_room() >= request
                 {
-                    let sent = s.send_slice(&vec![0x5a; request]).unwrap_or(0);
+                    let sent = s.send_slice(&vec![0x5a; request]);
                     if sent == request {
                         if now.saturating_duration_since(next) > Duration::from_millis(1) {
                             c.out.late_requests += 1;
@@ -903,11 +1196,11 @@ fn step(
                 }
             }
             match s.state() {
-                State::FinWait2 | State::TimeWait if c.closed => {
+                TcpState::FinWait2 | TcpState::TimeWait if c.closed => {
                     c.out.done = true;
                     progress = true;
                 }
-                State::Closed => {
+                TcpState::Closed => {
                     c.out.done = true;
                     if !c.closed {
                         c.out.error.get_or_insert_with(|| "connection reset".into());
@@ -919,7 +1212,7 @@ fn step(
         }
         Work::Responder { request, response } => {
             while s.can_recv() {
-                let n = s.recv(|b| (b.len(), b.len())).unwrap_or(0);
+                let n = s.recv_with(|b| (b.len(), b.len())).unwrap_or(0);
                 if n == 0 {
                     break;
                 }
@@ -932,13 +1225,11 @@ fn step(
                 progress = true;
             }
             while c.rr.to_send > 0 && s.can_send() {
-                let n = s
-                    .send(|buf| {
-                        let n = buf.len().min(c.rr.to_send);
-                        buf[..n].fill(0xa5);
-                        (n, n)
-                    })
-                    .unwrap_or(0);
+                let n = s.send_with(|buf| {
+                    let n = buf.len().min(c.rr.to_send);
+                    buf[..n].fill(0xa5);
+                    n
+                });
                 if n == 0 {
                     break;
                 }

@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
-"""The measurement matrix of docs/tcp-over-quic-results.md.
+"""The measurement matrix of docs/tcp-over-quic-results.md and
+docs/smoltcp-versions.md.
 
     matrix.py cells TABLE
-        prints the cells of a table (A, B, Bs, C, D, E, F, G), one per line:
+        prints the cells of a table (A, B, Bs, C, D, E, F, G; VA to VG, VBW,
+        VM, VS, VT, VAF and VFX of docs/smoltcp-versions.md), one per line:
         `ID|BUILD|ARGUMENTS`
     matrix.py run TABLE RESULTS [--repeat 3] [--cpus 0,2,4] --bin BUILD=PATH ...
         runs the cells one at a time, from the repository root, appending
@@ -16,8 +18,12 @@ repository and with large-window QUIC (docs/simulated-network.md, section
 5); `asm32` and `smol` are the patched build with smoltcp variants (32
 assembler segments; also SACK recovery and a settable minimum RTO, the
 `tcp.sack-recovery` and `tcp.min-rto` keys); `raw-shipped` and `raw-patched`
-are golem-p2p-sim of the same builds, plain QUIC streams for comparison.
-Cells of a build without `--bin` are skipped."""
+are golem-p2p-sim of the same builds, plain QUIC streams for comparison;
+`timerfix` and `patched-timerfix` are the first two with ya-smoltcp
+replaced by its timer-fix branch (table VT), `asmfix` and `patched-asmfix`
+with ya-smoltcp's assembler fix (table VAF), `fixes` and `patched-fixes`
+with the timer, assembler and retransmit fixes (table VFX; patches/). Cells
+of a build without `--bin` are skipped."""
 
 import argparse
 import json
@@ -183,8 +189,184 @@ def table_g():
     return out
 
 
+# docs/smoltcp-versions.md: the cells above on smoltcp 0.8.1 (`ya-smoltcp`,
+# the fork yagna's VPN links). The id of a 0.8.1 cell is `V081-` and the id
+# of the 0.14 cell; each table also runs one 0.14 cell again, as `V014-` and
+# its id. 0.8.1 has no congestion control: only cells with `tcp.cc` none.
+V081 = '--set tcp.stack=0.8.1'
+
+
+def _cc_none(cid):
+    return '-treno' not in cid and '-tcubic' not in cid
+
+
+def _v081(cells, keep=lambda cid: True):
+    return [(f'V081-{cid}', build, j(cell, V081)) for cid, build, cell in cells if keep(cid) and _cc_none(cid)]
+
+
+def _again(table, cid):
+    """A 0.14 cell of an earlier table, run again in the same session."""
+    for c, build, cell in table():
+        if c == cid:
+            return [(f'V014-{c}', build, cell)]
+    raise KeyError(cid)
+
+
+def _cell(table, cid):
+    return [c for c in table() if c[0] == cid]
+
+
+def table_va():
+    """Table A on 0.8.1 (TCP cells only); two more 0.14 cells again where
+    0.8.1 differed (the rate at 150 ms, the CPU of the datagram carrier)."""
+    again = [_again(table_a, c)[0] for c in ['A-stream-def-1g-r90-bm', 'A-stream-large-1g-r150-bm',
+                                             'A-datagram-def-unl-r90-bm']]
+    return again + _v081(table_a(), lambda c: not c.startswith('A-raw'))
+
+
+def table_vb():
+    """Table B on 0.8.1, smoltcp's controller `none` only."""
+    return _again(table_b, 'B-stream-qbbr-tnone-r90-l0.1') + _v081(table_b())
+
+
+def table_vc():
+    """Table C on 0.8.1."""
+    return _again(table_c, 'C-drop1024-qcubic-tnone-l0.1') + _v081(table_c())
+
+
+def table_vd():
+    """Table D on 0.8.1: one stream and a stream per connection."""
+    return _again(table_d, 'D-stream-n4-l0') + _v081(table_d(), lambda c: not c.startswith('D-datagram'))
+
+
+def table_ve():
+    """Table E on 0.8.1; the exchange last."""
+    cells = sorted(table_e(), key=lambda c: c[0].startswith('E-exchange'))
+    return _again(table_e, 'E-fanin-up-def') + _v081(cells)
+
+
+def table_vf():
+    """Table F on 0.8.1: one stream and a stream per connection."""
+    keep = ('F-stream-def', 'F-perconn-def', 'F-stream-large', 'F-perconn-large', 'F-alone-stream-def')
+    return _again(table_f, 'F-stream-def') + _v081(table_f(), lambda c: c in keep)
+
+
+def table_vg():
+    """Table G on 0.8.1."""
+    return _again(table_g, 'G-mtu1500-1g') + _v081(table_g())
+
+
+def table_vm():
+    """A 0.14 node and a 0.8.1 node: `Vmix-s081-` the sender (node a) on
+    0.8.1, `Vmix-r081-` the receiver (node b)."""
+    cells = [c for c in table_a() if c[0].startswith('A-') and '-r90-bm' in c[0] and not c[0].startswith('A-raw')]
+    cells += _cell(table_b, 'B-stream-qbbr-tnone-r90-l0.1') + _cell(table_b, 'B-datagram-qbbr-tnone-r90-l1')
+    out = []
+    for cid, build, cell in cells:
+        out.append((f'Vmix-s081-{cid}', build, j(cell, '--set node.0.tcp-stack=0.8.1')))
+        out.append((f'Vmix-r081-{cid}', build, j(cell, '--set node.1.tcp-stack=0.8.1')))
+    return out
+
+
+# yagna's VPN as it ships (requestor side, ya-relay-stack): IP MTU 1386
+# (1400 on Ethernet), receive buffer 4 MiB, send buffer 512 KiB (the
+# per-peer send budget), Nagle off, delayed ACK 40 ms, the stack polled on
+# events and every 250 ms, frames to QUIC through a queue of 1024 that
+# drops when full; QUIC as golem-p2p ships it.
+VPN = j('--set carrier.kind=stream-drop --set carrier.queue=1024p --set tcp.mtu=1386',
+        '--set tcp.rx-buffer=4MiB --set tcp.tx-buffer=512KiB --set tcp.nagle=false',
+        '--set tcp.ack-delay=40ms --set tcp.poll-tick=250ms')
+
+
+def table_vs():
+    """The VPN's settings on both stacks: uploads at 36, 90 and 150 ms;
+    at 36 ms also a download whose sender (the provider's VM) has 4 MiB
+    buffers and no budget, and the upload polled on smoltcp's timers; then
+    the requestor on 0.8.1 against a VM on 0.14 with Cubic, both ways."""
+    out = []
+    for st, extra in [('081', V081), ('014', '')]:
+        for r in ['36', '90', '150']:
+            out.append((f'VS-{st}-up-r{r}', 'shipped', j(PAIR, f'--set network.delay={DELAY[r]}', L1G, VPN, extra)))
+        out.append((f'VS-{st}-down-r36', 'shipped',
+                    j(PAIR, '--set network.delay=18ms', L1G, VPN, extra, '--set transfer.0.direction=download',
+                      '--set node.1.tcp-buffer=4MiB')))
+        out.append((f'VS-{st}-up-timers-r36', 'shipped',
+                    j(PAIR, '--set network.delay=18ms', L1G, VPN.replace(' --set tcp.poll-tick=250ms', ''), extra)))
+        for loss in ['0.1', '1']:
+            out.append((f'VS-{st}-up-r36-l{loss}', 'shipped',
+                        j(PAIR, '--set network.delay=18ms', L1G, f'--set network.loss={loss}%', VPN, extra)))
+    # The requestor (node a) on 0.8.1, the provider's VM (node b) on 0.14
+    # with Cubic and 4 MiB buffers, standing in for the VM's Linux TCP.
+    vm = '--set node.0.tcp-stack=0.8.1 --set node.1.tcp-cc=cubic --set node.1.tcp-buffer=4MiB'
+    for r in ['36', '90', '150']:
+        for d in ['up', 'down']:
+            out.append((f'VS-mix-{d}-r{r}', 'shipped',
+                        j(PAIR, f'--set network.delay={DELAY[r]}', L1G, VPN, vm,
+                          '--set transfer.0.direction=download' if d == 'down' else '')))
+    return out
+
+
+def table_vbw():
+    """Table B's stream cells with default windows (shipped build, 1.25 MB
+    TCP buffers), on both versions: TCP's round trip stays near the path's,
+    so 0.8.1's retransmission timeout is short."""
+    out = []
+    for st, extra in [('081', V081), ('014', '')]:
+        for r in ['36', '90']:
+            for loss in ['0.1', '1']:
+                for q in ['cubic', 'bbr']:
+                    out.append((f'VBW-{st}-stream-q{q}-r{r}-l{loss}', 'shipped',
+                                j(PAIR, f'--set network.delay={DELAY[r]}', L1G, f'--set network.loss={loss}%',
+                                  '--set tcp.buffer=1250000', f'--set quic.cc={q}', '--set carrier.kind=stream',
+                                  '--set tcp.cc=none', extra)))
+    return out
+
+
+# Cells where 0.8.1 retransmitted after timeouts or stalled, again with the
+# timer fix of the fork's branch ya-smoltcp-timer-fix (table VT) and with
+# all three fixes of patches/ (timer, assembler, retransmit; table VFX).
+TIMERFIX = [f'A-datagram-large-1g-r{r}-bm' for r in ['36', '90']]
+TIMERFIX += [f'B-{c}-q{q}-tnone-r90-l{loss}' for c in ['stream-drop', 'datagram'] for q in ['cubic', 'bbr']
+             for loss in ['0.01', '0.1', '1']]
+TIMERFIX += ['B-ge-datagram-qbbr-tnone-r90', 'C-drop1024-qcubic-tnone-l0', 'C-drop1024-qbbr-tnone-l0.1',
+             'C-drop8192-qcubic-tnone-l0.1']
+# The cells where 0.8.1 stalled with its reassembly buffer full, and two
+# where it made no progress after timeouts, again with the assembler fix
+# alone (table VAF).
+ASMFIX = ['A-datagram-large-1g-r36-bm', 'A-datagram-large-1g-r90-bs', 'A-datagram-large-1g-r90-bm',
+          'A-datagram-large-1g-r90-bl', 'A-datagram-large-1g-r150-bm', 'B-datagram-qbbr-tnone-r90-l0.1',
+          'B-datagram-qbbr-tnone-r90-l1']
+
+
+def _fixed(prefix, ids, build_suffix):
+    out = []
+    for t in [table_a, table_b, table_c, table_vs]:
+        for cid, build, cell in t():
+            if cid in ids:
+                extra = '' if cid.startswith('VS-') else V081
+                out.append((f'{prefix}-{cid}', f'{build}-{build_suffix}', j(cell, extra)))
+    return out
+
+
+def table_vt():
+    """0.8.1 cells again on the timer-fix build."""
+    return _fixed('Vtf', TIMERFIX, 'timerfix')
+
+
+def table_vaf():
+    """0.8.1 cells again on the assembler-fix build."""
+    return _fixed('Vaf', ASMFIX, 'asmfix')
+
+
+def table_vfx():
+    """0.8.1 cells again with the timer, assembler and retransmit fixes."""
+    return _fixed('Vfx', TIMERFIX, 'fixes')
+
+
 TABLES = {'A': table_a, 'B': table_b, 'Bs': table_bs, 'C': table_c, 'D': table_d, 'E': table_e, 'F': table_f,
-          'G': table_g}
+          'G': table_g, 'VA': table_va, 'VB': table_vb, 'VC': table_vc, 'VD': table_vd, 'VE': table_ve,
+          'VF': table_vf, 'VG': table_vg, 'VM': table_vm, 'VS': table_vs, 'VT': table_vt,
+          'VAF': table_vaf, 'VFX': table_vfx, 'VBW': table_vbw}
 
 
 def runs_of(path):
@@ -269,6 +451,8 @@ COLUMNS = OrderedDict([
     ('ooo', lambda v: None if _raw(v) else _rcv(v, 'ooo_segments_in')),
     ('stalls', lambda v: None if _raw(v) else sum(c['stalls'] for c in _conns(v))),
     ('stall_ms', lambda v: None if _raw(v) else max([c['stall_max_ms'] for c in _conns(v)] or [0])),
+    ('retx_mib', lambda v: None if _raw(v) else _snd(v, 'retransmitted_bytes') / 2**20),
+    ('dup_mib', lambda v: None if _raw(v) else _rcv(v, 'dup_bytes_in') / 2**20),
     ('rtt50', lambda v: v['rtt_ms'] if _raw(v) else _rtt(v, 'p50')),
     ('rtt99', lambda v: None if _raw(v) else _rtt(v, 'p99')),
     ('quic_lost', lambda v: v['flows'][0]['quic_client']['lost_packets'] if _raw(v)

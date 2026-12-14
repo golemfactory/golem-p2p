@@ -44,9 +44,11 @@ exceptions = [
     # Mozilla's root certificate list, as data.
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-roots" },
     { allow = ["CDLA-Permissive-2.0"], crate = "webpki-root-certs" },
-    # Zero-clause BSD (public-domain equivalent): the smoltcp TCP/IP stack and
-    # its `managed` dependency, used only by the smoltcp-experiments tool.
+    # Zero-clause BSD (public-domain equivalent): the smoltcp TCP/IP stack, its
+    # 0.8.1 fork `ya-smoltcp` and their `managed` dependency, used only by the
+    # smoltcp-experiments tool.
     { allow = ["0BSD"], crate = "smoltcp" },
+    { allow = ["0BSD"], crate = "ya-smoltcp" },
     { allow = ["0BSD"], crate = "managed" },
 ]
 

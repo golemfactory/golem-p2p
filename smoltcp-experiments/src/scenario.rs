@@ -143,7 +143,14 @@ pub struct Tcp {
     pub nagle: bool,
     /// Delayed ACK timeout (`"10ms"`), or `"off"`.
     pub ack_delay: String,
+    /// Poll the stack only when packets arrive, the workload moves data or
+    /// this period elapses (`"250ms"`, as yagna's VPN does), instead of when
+    /// smoltcp's timers ask for it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub poll_tick: Option<String>,
     pub checksums: bool,
+    /// The smoltcp version of the nodes' stacks (a node may override it).
+    pub stack: TcpStack,
 }
 
 impl Default for Tcp {
@@ -156,7 +163,63 @@ impl Default for Tcp {
             cc: crate::spec::Cc::None,
             nagle: true,
             ack_delay: "10ms".into(),
+            poll_tick: None,
             checksums: true,
+            stack: TcpStack::V014,
+        }
+    }
+}
+
+/// Which smoltcp runs a node's TCP: 0.14.0 (the fork pinned in
+/// `Cargo.toml`) or 0.8.1 (`ya-smoltcp` 0.1.0, the fork yagna's VPN links).
+/// Written `"0.14"` and `"0.8.1"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TcpStack {
+    #[default]
+    V014,
+    V081,
+}
+
+impl TcpStack {
+    pub fn name(self) -> &'static str {
+        match self {
+            TcpStack::V014 => "0.14",
+            TcpStack::V081 => "0.8.1",
+        }
+    }
+}
+
+impl std::fmt::Display for TcpStack {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.name())
+    }
+}
+
+impl Serialize for TcpStack {
+    fn serialize<S: serde::Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(self.name())
+    }
+}
+
+impl<'de> Deserialize<'de> for TcpStack {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        /// `--set tcp.stack=0.14` reads as a TOML float.
+        #[derive(Deserialize)]
+        #[serde(untagged)]
+        enum Any {
+            Str(String),
+            Float(f64),
+        }
+        let s = match Any::deserialize(d)? {
+            Any::Str(s) => s,
+            Any::Float(f) => f.to_string(),
+        };
+        match s.trim() {
+            "0.14" | "0.14.0" => Ok(TcpStack::V014),
+            "0.8.1" | "0.8" => Ok(TcpStack::V081),
+            other => Err(de::Error::custom(format!(
+                "tcp stack: \"0.14\" or \"0.8.1\", not {other:?}"
+            ))),
         }
     }
 }
@@ -177,10 +240,26 @@ impl Tcp {
         Ok(Some(parse_duration(&self.ack_delay)?))
     }
 
+    pub fn poll_tick(&self) -> anyhow::Result<Option<Duration>> {
+        let Some(t) = &self.poll_tick else {
+            return Ok(None);
+        };
+        let d = parse_duration(t)?;
+        ensure!(!d.is_zero(), "tcp.poll-tick must be above 0");
+        Ok(Some(d))
+    }
+
     fn check(&self) -> anyhow::Result<()> {
         ensure!(
             (576..=65535).contains(&self.mtu),
             "tcp.mtu must be 576 to 65535"
+        );
+        // Settings only one version has fail here instead of being
+        // ignored. smoltcp 0.8.1 has no congestion control.
+        ensure!(
+            self.stack == TcpStack::V014 || self.cc == crate::spec::Cc::None,
+            "tcp.cc = {:?} needs smoltcp 0.14: smoltcp 0.8.1 has no congestion control (only \"none\")",
+            self.cc
         );
         for (name, v) in [("receive", self.rx()), ("transmit", self.tx())] {
             ensure!(
@@ -189,6 +268,7 @@ impl Tcp {
             );
         }
         self.ack_delay()?;
+        self.poll_tick()?;
         Ok(())
     }
 }
@@ -417,6 +497,12 @@ pub struct Node {
         skip_serializing_if = "Option::is_none"
     )]
     pub tcp_buffer: Option<u64>,
+    /// The smoltcp version of this node, over `tcp.stack`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_stack: Option<TcpStack>,
+    /// smoltcp's congestion control on this node, over `tcp.cc`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_cc: Option<crate::spec::Cc>,
 }
 
 /// What a transfer does.
@@ -742,6 +828,11 @@ impl Scenario {
             }
             n.quic.tuning()?;
         }
+        for i in 0..self.nodes.len() {
+            self.tcp_of(i)
+                .check()
+                .with_context(|| format!("node {}", self.nodes[i].name))?;
+        }
         ensure!(!self.transfers.is_empty(), "no [[transfer]]");
         for t in &self.transfers {
             ensure!(
@@ -778,6 +869,8 @@ impl Scenario {
                     addr: None,
                     quic: Quic::default(),
                     tcp_buffer: None,
+                    tcp_stack: None,
+                    tcp_cc: None,
                 });
             }
             self.complete()?;
@@ -822,6 +915,12 @@ impl Scenario {
             t.buffer = b;
             t.rx_buffer = None;
             t.tx_buffer = None;
+        }
+        if let Some(s) = self.nodes[i].tcp_stack {
+            t.stack = s;
+        }
+        if let Some(cc) = self.nodes[i].tcp_cc {
+            t.cc = cc;
         }
         t
     }
@@ -927,6 +1026,38 @@ mod tests {
         assert!(parse(PAIR, &["network.bogus=1".into()]).is_err());
         assert!(parse(PAIR, &["quic.cc=vegas".into()]).is_err());
         assert!(parse(PAIR, &["carrier.queue=0p".into()]).is_err());
+    }
+
+    #[test]
+    fn tcp_stack_choice() {
+        let none = "tcp.cc=none".to_string();
+        let sc = parse(PAIR, &[]).unwrap();
+        assert_eq!(sc.tcp.stack, TcpStack::V014);
+        // `0.14` reads as a TOML float, `0.8.1` as a string.
+        let sc = parse(PAIR, &["tcp.stack=0.14".into()]).unwrap();
+        assert_eq!(sc.tcp.stack, TcpStack::V014);
+        let sc = parse(PAIR, &["tcp.stack=0.8.1".into(), none.clone()]).unwrap();
+        assert_eq!(sc.tcp.stack, TcpStack::V081);
+        assert!(parse(PAIR, &["tcp.stack=0.9".into(), none.clone()]).is_err());
+        // Congestion control exists in 0.14 only.
+        let e = parse(PAIR, &["tcp.stack=0.8.1".into()]).unwrap_err();
+        assert!(format!("{e:#}").contains("no congestion control"), "{e:#}");
+        // Per node.
+        let nodes = format!("{PAIR}\n[[node]]\nname = \"a\"\n[[node]]\nname = \"b\"\n");
+        let e = parse(&nodes, &["node.1.tcp-stack=0.8.1".into()]).unwrap_err();
+        assert!(format!("{e:#}").contains("node b"), "{e:#}");
+        let sc = parse(&nodes, &["node.1.tcp-stack=0.8.1".into(), none]).unwrap();
+        assert_eq!(sc.tcp_of(0).stack, TcpStack::V014);
+        assert_eq!(sc.tcp_of(1).stack, TcpStack::V081);
+        // A 0.8.1 node next to a 0.14 node with congestion control.
+        let sc = parse(
+            &nodes,
+            &["node.0.tcp-stack=0.8.1".into(), "node.0.tcp-cc=none".into()],
+        )
+        .unwrap();
+        assert_eq!(sc.tcp_of(0).cc, crate::spec::Cc::None);
+        assert_eq!(sc.tcp_of(1).cc, crate::spec::Cc::Reno);
+        assert_eq!(sc.tcp_of(1).stack, TcpStack::V014);
     }
 
     #[test]

@@ -39,6 +39,17 @@ smoltcp = { git = "https://github.com/scx1332/smoltcp.git", rev = "cbfe05f835cfc
     "socket-tcp-reno",
     "socket-tcp-cubic",
 ] }
+# The smoltcp fork that yagna's VPN links: crates.io `ya-smoltcp` 0.1.0,
+# smoltcp 0.8.1 with one fix in the reassembly iterator. The `sim` mode runs
+# a node on it with `tcp.stack = "0.8.1"`; linked beside smoltcp 0.14 under
+# its own name. IPv4 over `Medium::Ip`, TCP only (0.8.1 has no congestion
+# control).
+smoltcp-081 = { package = "ya-smoltcp", version = "=0.1.0", default-features = false, features = [
+    "std",
+    "medium-ip",
+    "proto-ipv4",
+    "socket-tcp",
+] }
 tokio = { workspace = true, features = ["rt-multi-thread", "io-util", "signal"] }
 # Scenario files of the `sim` mode.
 toml = "1"

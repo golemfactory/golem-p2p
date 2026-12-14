@@ -15,6 +15,13 @@ buffer = "1250kB"
 [carrier]
 kind = "stream"
 
+# Named so that one node can be set apart, e.g. `--set node.1.tcp-stack=0.8.1`.
+[[node]]
+name = "a"
+
+[[node]]
+name = "b"
+
 [[transfer]]
 client = "a"
 server = "b"

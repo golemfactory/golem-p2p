@@ -31,5 +31,45 @@ here. Nothing here is used by a normal build.
   `tcp.min-rto` to the tool in the copy `TREE`, for the build with the
   patched smoltcp.
 
+* `ya-smoltcp-0.1.0-timer-fix.diff`: `ya-smoltcp` 0.1.0 (smoltcp 0.8.1, the
+  fork yagna's VPN links) with the retransmission timer kept running until
+  everything sent is acknowledged, ported from upstream smoltcp 0.9 to 0.13
+  (branch `ya-smoltcp-timer-fix` of the fork, version 0.1.1;
+  `docs/smoltcp-versions.md`). `git apply --include='src/*'` applies it to
+  the crates.io sources of 0.1.0 (the `Cargo.toml` part, the version, only
+  to the fork's commit d0d62f9 they were published from); set the version
+  to 0.1.1, then, in the copy:
+
+      [patch.crates-io]
+      ya-smoltcp = { path = "/path/to/ya-smoltcp" }
+
+  with the `smoltcp-081` dependency of `smoltcp-experiments` relaxed from
+  `=0.1.0` to `0.1` and the crates.io `ya-smoltcp` entry removed from the
+  copy's `Cargo.lock`.
+
+* `ya-smoltcp-0.1.0-assembler-fix.diff`: `ya-smoltcp` 0.1.0 with the next
+  expected segment always accepted, even when the receiver already holds
+  its maximum of out-of-order ranges (a port of upstream smoltcp 8bd28ab,
+  v0.9.0; `docs/smoltcp-versions.md`). `git apply --include='src/*'` on the
+  crates.io sources of 0.1.0; the version stays 0.1.0, so the copy needs
+  only
+
+      [patch.crates-io]
+      ya-smoltcp = { path = "/path/to/ya-smoltcp" }
+
+  and the crates.io `ya-smoltcp` entry removed from its `Cargo.lock`.
+
+* `ya-smoltcp-0.1.0-retransmit-fix.diff`: `ya-smoltcp` 0.1.0 acting on an
+  expired retransmission timer, and on a fast retransmit, even when new
+  data could be sent (before, both waited until nothing new could be sent;
+  upstream changed this in smoltcp 0.14.0, d84a898). Applied like the
+  assembler fix. The *fixes* build of `docs/smoltcp-versions.md` has all
+  three `ya-smoltcp` diffs, applied in the order timer fix, assembler fix,
+  retransmit fix, at version 0.1.0.
+
 Pass the binaries of the copies to `matrix.py` as `--bin patched=...`,
-`--bin asm32=...` (only the 32-segment feature) and `--bin smol=...`.
+`--bin asm32=...` (only the 32-segment feature), `--bin smol=...`, `--bin
+shipped-timerfix=...` and `--bin patched-timerfix=...` (the timer fix
+without and with the noq-proto patch), `--bin shipped-asmfix=...` and
+`--bin patched-asmfix=...` (the assembler fix), `--bin shipped-fixes=...`
+and `--bin patched-fixes=...` (all three).
