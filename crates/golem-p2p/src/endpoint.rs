@@ -11,6 +11,8 @@ use std::{
     time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
+#[cfg(feature = "custom-transport")]
+use iroh::endpoint::transports::CustomTransport;
 use iroh::{
     EndpointId, RelayConfig, RelayMap, RelayMode, SecretKey, Watcher,
     endpoint::{
@@ -36,6 +38,7 @@ use crate::{
     },
     signer::Signer,
     store::{DEFAULT_CAPACITY, RecordStore},
+    tuning::TransportTuning,
     wire::{
         self, ALPN, AppHeader, Control, KIND_APP, KIND_CONTROL, MAX_CONTROL_FRAME,
         MAX_HEADER_FRAME, RejectReason, codes,
@@ -87,6 +90,39 @@ impl Identities {
     pub fn contains(&self, id: &NodeId) -> bool {
         self.default == *id || self.aliases.contains(id)
     }
+}
+
+/// Carries an endpoint's packets over an iroh custom transport instead of
+/// UDP sockets and relays, for example a network simulator in the same
+/// process. See [`Builder::custom_transport`].
+///
+/// What iroh expects of the transport (iroh's custom transport API is
+/// unstable; this is how version 1.5 behaves):
+///
+/// * Sends never wait. A `poll_send` that returns `Pending` or an error
+///   loses the packet: iroh does not retry it, QUIC sees a loss.
+/// * `max_transmit_segments` caps segmented transmits, and QUIC puts at most
+///   10 datagrams into one. Report at least 10, or every datagram becomes a
+///   transmit of its own.
+/// * `poll_recv` fills one datagram per buffer, at most 32 per call.
+///   Register the waker under the same lock under which received datagrams
+///   are queued, or a wake-up can be lost.
+/// * QUIC needs datagrams of at least 1200 bytes; its path MTU discovery
+///   probes up to 1452.
+/// * Keep custom addresses at 30 bytes or less: iroh copies the sender's
+///   address for every received datagram, and longer ones are allocated.
+#[cfg(feature = "custom-transport")]
+pub trait CustomTransportProvider: Send + Sync + 'static {
+    /// The transport of the endpoint with iroh endpoint ID `endpoint`.
+    /// Called once, by [`Builder::bind`], before iroh binds it.
+    fn transport(&self, endpoint: EndpointId) -> Arc<dyn CustomTransport>;
+
+    /// The address at which the endpoint with ID `endpoint` listens on this
+    /// transport (a `TransportAddr::Custom`), or `None` if it cannot be
+    /// reached over it. Records carry no custom addresses, so peers are
+    /// dialed at this address: it must follow from the endpoint ID, for
+    /// example through a table the provider shares with the transports.
+    fn addr(&self, endpoint: EndpointId) -> Option<iroh::TransportAddr>;
 }
 
 /// Which transports the endpoint uses.
@@ -242,17 +278,23 @@ pub struct Builder {
     online_timeout: Duration,
     store_capacity: usize,
     membership: Option<Membership>,
+    tuning: TransportTuning,
+    #[cfg(feature = "custom-transport")]
+    custom: Option<Arc<dyn CustomTransportProvider>>,
     config: Config,
 }
 
 impl fmt::Debug for Builder {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("Builder")
-            .field("identities", &self.identities)
+        let mut d = f.debug_struct("Builder");
+        d.field("identities", &self.identities)
             .field("relays", &self.relays)
             .field("mode", &self.mode)
             .field("bind_addr", &self.bind_addr)
-            .finish_non_exhaustive()
+            .field("tuning", &self.tuning);
+        #[cfg(feature = "custom-transport")]
+        d.field("custom_transport", &self.custom.is_some());
+        d.finish_non_exhaustive()
     }
 }
 
@@ -271,6 +313,9 @@ impl Builder {
             online_timeout: Duration::from_secs(5),
             store_capacity: DEFAULT_CAPACITY,
             membership: None,
+            tuning: TransportTuning::default(),
+            #[cfg(feature = "custom-transport")]
+            custom: None,
             config: Config {
                 record_ttl: Duration::from_secs(3600),
                 max_connections: 1024,
@@ -436,6 +481,50 @@ impl Builder {
         self
     }
 
+    /// Sets the QUIC flow-control windows and congestion control of this
+    /// endpoint's connections. Its receive windows limit what peers send to
+    /// this endpoint, its send window what this endpoint sends; a peer's
+    /// settings govern the other direction. The defaults limit one stream to
+    /// 1.25 MB per round trip; see [`TransportTuning`] for when and how to
+    /// raise them.
+    pub fn transport_tuning(mut self, tuning: TransportTuning) -> Self {
+        self.tuning = tuning;
+        self
+    }
+
+    /// Carries all of this endpoint's traffic over a custom transport, for
+    /// example a network simulator in the same process, instead of UDP
+    /// sockets and relays.
+    ///
+    /// The endpoint then uses that transport only:
+    ///
+    /// * No UDP socket and no relay connection: [`Builder::transport_mode`],
+    ///   [`Builder::bind_addr`], [`Builder::relay`] and
+    ///   [`Builder::relay_config`] have no effect (relay URLs must still be
+    ///   `https`). [`Builder::bind`] does not wait for addresses.
+    /// * Peers are dialed at [`CustomTransportProvider::addr`] of their
+    ///   endpoint ID, found through discovery by node ID as usual. Both ends
+    ///   need the same transport.
+    /// * The published record lists no relays and no direct addresses. Peers
+    ///   without the transport cannot reach the node, and neighbour queries
+    ///   ([`Discovery::neighbours`], the directory) leave the record out, as
+    ///   they do with the record of a node that has shut down. For the same
+    ///   reason the record [`Endpoint::close`] publishes looks like the live
+    ///   one: dialing a node that has closed fails only after the connect
+    ///   timeout, not at once.
+    /// * [`Connection::path`] reports a path over the transport as
+    ///   [`PathKind::Direct`].
+    /// * iroh still schedules hole punching on every connection (a timer per
+    ///   connection, no packets).
+    ///
+    /// Needs the `custom-transport` feature, which enables iroh's unstable
+    /// custom transport API: for tests and measurements, not for production.
+    #[cfg(feature = "custom-transport")]
+    pub fn custom_transport(mut self, provider: impl CustomTransportProvider) -> Self {
+        self.custom = Some(Arc::new(provider));
+        self
+    }
+
     /// Binds the endpoint, signs and publishes the first record.
     ///
     /// Fails with [`Error::InsecureRelayUrl`] if a relay URL does not use
@@ -479,18 +568,32 @@ impl Builder {
             }
             None => None,
         };
+        // A custom transport replaces the UDP sockets and the relays.
+        #[cfg(feature = "custom-transport")]
+        let custom = self.custom;
+        #[cfg(feature = "custom-transport")]
+        let custom_only = custom.is_some();
+        #[cfg(not(feature = "custom-transport"))]
+        let custom_only = false;
         let relay_map: RelayMap = self.relays.iter().cloned().collect();
-        let use_relays = self.mode != TransportMode::DirectOnly && !relay_map.is_empty();
-        if self.mode == TransportMode::RelayOnly && !use_relays {
+        let use_relays =
+            !custom_only && self.mode != TransportMode::DirectOnly && !relay_map.is_empty();
+        if !custom_only && self.mode == TransportMode::RelayOnly && !use_relays {
             return Err(Error::Bind(
                 "relay-only mode needs at least one relay".into(),
             ));
         }
 
-        let transport = QuicTransportConfig::builder()
-            .max_concurrent_bidi_streams(VarInt::from_u32(256))
-            .max_concurrent_uni_streams(VarInt::from_u32(0))
+        let transport = self
+            .tuning
+            .apply(
+                QuicTransportConfig::builder()
+                    .max_concurrent_bidi_streams(VarInt::from_u32(256))
+                    .max_concurrent_uni_streams(VarInt::from_u32(0)),
+            )
             .build();
+        #[cfg(feature = "custom-transport")]
+        let endpoint_id = secret.public();
         let mut b = iroh::Endpoint::builder(presets::Minimal)
             .secret_key(secret)
             .alpns(vec![ALPN.to_vec()])
@@ -508,7 +611,15 @@ impl Builder {
         } else {
             b.relay_mode(RelayMode::Disabled)
         };
-        if self.mode == TransportMode::RelayOnly {
+        #[cfg(feature = "custom-transport")]
+        if let Some(c) = &custom {
+            b = b
+                .clear_ip_transports()
+                .add_custom_transport(c.transport(endpoint_id));
+        }
+        if custom_only {
+            // Only the custom transport, set up above.
+        } else if self.mode == TransportMode::RelayOnly {
             b = b.clear_ip_transports();
         } else if let Some(addr) = self.bind_addr {
             b = b
@@ -525,7 +636,8 @@ impl Builder {
         if use_relays {
             let _ = tokio::time::timeout_at(online_deadline, iroh.online()).await;
         }
-        if self.mode != TransportMode::RelayOnly {
+        // Without UDP sockets there are no direct addresses to wait for.
+        if !custom_only && self.mode != TransportMode::RelayOnly {
             let mut w = iroh.watch_addr();
             let _ = tokio::time::timeout_at(online_deadline, async {
                 while w.get().ip_addrs().next().is_none() {
@@ -587,6 +699,8 @@ impl Builder {
             handshakes: Arc::new(tokio::sync::Semaphore::new(MAX_PENDING_HANDSHAKES)),
             relay_map,
             membership: self.membership,
+            #[cfg(feature = "custom-transport")]
+            custom,
             cert: Mutex::new(cert),
             config: self.config,
             counters: Counters::default(),
@@ -666,6 +780,9 @@ struct Inner {
     relay_map: RelayMap,
     /// Closed network settings, if any.
     membership: Option<Membership>,
+    /// The custom transport that replaces UDP and relays, if any.
+    #[cfg(feature = "custom-transport")]
+    custom: Option<Arc<dyn CustomTransportProvider>>,
     /// Our current membership certificate (closed network only).
     cert: Mutex<Option<MembershipCert>>,
     config: Config,
@@ -1045,16 +1162,32 @@ impl Inner {
         self.dial(&rec, to).await
     }
 
+    /// The iroh address to dial `rec`'s endpoint at: the record's relays and
+    /// direct addresses, or, with a custom transport, the address the
+    /// transport gives for the endpoint ID.
+    fn dial_addr(&self, rec: &VerifiedRecord) -> Result<iroh::EndpointAddr> {
+        #[cfg(feature = "custom-transport")]
+        if let Some(c) = &self.custom {
+            let id = rec.endpoint_id();
+            return match c.addr(id) {
+                Some(addr) => Ok(iroh::EndpointAddr::from_parts(id, [addr])),
+                None => Err(Error::Connect(format!(
+                    "endpoint {} has no address on the custom transport",
+                    id.fmt_short()
+                ))),
+            };
+        }
+        Ok(rec.endpoint_addr())
+    }
+
     async fn dial(self: &Arc<Self>, rec: &VerifiedRecord, target: NodeId) -> Result<Connection> {
+        let addr = self.dial_addr(rec)?;
         let mut local_rx = self.record_tx.subscribe();
         let local = local_rx.borrow_and_update().clone();
-        let conn = tokio::time::timeout(
-            self.config.connect_timeout,
-            self.iroh.connect(rec.endpoint_addr(), ALPN),
-        )
-        .await
-        .map_err(|_| Error::Timeout)?
-        .map_err(|e| Error::Connect(e.to_string()))?;
+        let conn = tokio::time::timeout(self.config.connect_timeout, self.iroh.connect(addr, ALPN))
+            .await
+            .map_err(|_| Error::Timeout)?
+            .map_err(|e| Error::Connect(e.to_string()))?;
         if conn.remote_id() != rec.endpoint_id() {
             conn.close(codes::IDENTITY_MISMATCH, b"unexpected endpoint");
             return Err(Error::IdentityMismatch);
@@ -2204,13 +2337,15 @@ impl Connection {
         self.inner.conn.stable_id()
     }
 
-    /// Returns the kind of the currently selected network path.
+    /// Returns the kind of the currently selected network path. A path over
+    /// a custom transport (`Builder::custom_transport`, feature
+    /// `custom-transport`) counts as direct.
     pub fn path(&self) -> PathKind {
         let paths = self.inner.conn.paths();
         let selected = paths.iter().find(|p| p.is_selected());
         match selected {
             Some(p) if p.is_relay() => PathKind::Relay,
-            Some(p) if p.is_ip() => PathKind::Direct,
+            Some(p) if p.is_ip() || p.remote_addr().is_custom() => PathKind::Direct,
             _ => PathKind::Unknown,
         }
     }

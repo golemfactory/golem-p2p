@@ -666,6 +666,7 @@ hangs.
 | connections | `max_connections`, default 1024 |
 | handshakes in progress | 128, each with a 10 s timeout |
 | streams per connection | 256 bidirectional, header read timeout 10 s |
+| unread data per connection | QUIC flow control (`TransportTuning`): 1.25 MB per stream, no connection limit by default; unacknowledged sent data 10 MB |
 | queued incoming streams | 256, then new streams are reset with `BUSY` |
 | control frames | 16 KiB, record updates paced at 100 ms |
 | events | broadcast channel of 256, slow subscribers lag |

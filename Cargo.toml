@@ -1,6 +1,11 @@
 [workspace]
 resolver = "3"
-members = ["crates/golem-p2p", "crates/golem-p2p-cli", "smoltcp-experiments"]
+members = [
+    "crates/golem-p2p",
+    "crates/golem-p2p-cli",
+    "crates/golem-p2p-sim",
+    "smoltcp-experiments",
+]
 
 [workspace.package]
 version = "0.1.0"

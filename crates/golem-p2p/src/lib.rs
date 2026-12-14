@@ -64,6 +64,7 @@ pub mod registry;
 pub mod signer;
 pub mod store;
 pub mod telemetry;
+mod tuning;
 pub mod wire;
 
 pub use iroh;
@@ -83,9 +84,12 @@ pub use crate::{
     record::{NodeRecord, RecordError, VerifiedRecord},
     signer::{InMemorySigner, SignError, Signer},
     store::RecordStore,
+    tuning::{CongestionController, TransportTuning},
 };
 
 #[cfg(feature = "http-directory")]
 pub use crate::discovery::HttpDirectory;
+#[cfg(feature = "custom-transport")]
+pub use crate::endpoint::CustomTransportProvider;
 #[cfg(feature = "http-directory")]
 pub use crate::membership::RegistryClient;

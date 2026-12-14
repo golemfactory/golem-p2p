@@ -1,0 +1,38 @@
+[package]
+name = "golem-p2p-sim"
+description = "golem-p2p endpoints on a simulated network (global-net-simulator) in one process: adapter, tests and measurements"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[[bin]]
+name = "golem-p2p-sim"
+path = "src/main.rs"
+
+[dependencies]
+golem-p2p = { workspace = true, features = ["custom-transport"] }
+# The simulator: hosts, routers and links in real time on its own worker
+# threads, with in-process UDP sockets. Pinned by revision; see deny.toml.
+gns = { git = "https://github.com/scx1332/global-net-simulator", rev = "a7084dee1a17227190c46ac3049d7c5045ff60ff" }
+gns-core = { git = "https://github.com/scx1332/global-net-simulator", rev = "a7084dee1a17227190c46ac3049d7c5045ff60ff" }
+iroh = { workspace = true, features = ["unstable-custom-transports"] }
+# Types of iroh's custom transport API that iroh does not re-export
+# (`CustomAddr`, the receive metadata, the address watcher). Keep them at
+# the versions iroh links against (Cargo.lock).
+iroh-base = { version = "1.4.1", default-features = false, features = ["key"] }
+noq-udp = { version = "1.4.0", default-features = false }
+n0-watcher = "1.0.1"
+anyhow.workspace = true
+bytes = "1"
+clap.workspace = true
+serde.workspace = true
+serde_json = "1"
+tokio = { workspace = true, features = ["rt-multi-thread", "io-util"] }
+tracing.workspace = true
+tracing-subscriber.workspace = true
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt-multi-thread", "macros"] }

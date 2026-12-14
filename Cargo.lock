@@ -1163,6 +1163,27 @@ dependencies = [
 ]
 
 [[package]]
+name = "gns"
+version = "0.1.0"
+source = "git+https://github.com/scx1332/global-net-simulator?rev=a7084dee1a17227190c46ac3049d7c5045ff60ff#a7084dee1a17227190c46ac3049d7c5045ff60ff"
+dependencies = [
+ "bytes",
+ "gns-core",
+ "libc",
+ "serde",
+]
+
+[[package]]
+name = "gns-core"
+version = "0.1.0"
+source = "git+https://github.com/scx1332/global-net-simulator?rev=a7084dee1a17227190c46ac3049d7c5045ff60ff#a7084dee1a17227190c46ac3049d7c5045ff60ff"
+dependencies = [
+ "bytes",
+ "serde",
+ "toml",
+]
+
+[[package]]
 name = "golem-p2p"
 version = "0.1.0"
 dependencies = [
@@ -1174,6 +1195,7 @@ dependencies = [
  "k256",
  "n0-future",
  "netwatch",
+ "noq-proto",
  "postcard",
  "rand",
  "reqwest",
@@ -1214,6 +1236,27 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "url",
+]
+
+[[package]]
+name = "golem-p2p-sim"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytes",
+ "clap",
+ "gns",
+ "gns-core",
+ "golem-p2p",
+ "iroh",
+ "iroh-base",
+ "n0-watcher",
+ "noq-udp",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

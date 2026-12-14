@@ -65,10 +65,16 @@ deny = [
 
 [sources]
 # crates.io, plus the golemfactory/iroh fork (pinned by revision in the
-# workspace [patch.crates-io]) and the scx1332/smoltcp fork (pinned by
-# revision in smoltcp-experiments/Cargo.toml). No other git sources or
-# registries.
+# workspace [patch.crates-io]), the scx1332/smoltcp fork (pinned by
+# revision in smoltcp-experiments/Cargo.toml) and the network simulator
+# scx1332/global-net-simulator (pinned by revision in
+# crates/golem-p2p-sim/Cargo.toml, MIT OR Apache-2.0; used only by that
+# crate's tests and measurements). No other git sources or registries.
 unknown-registry = "deny"
 unknown-git = "deny"
 allow-registry = ["https://github.com/rust-lang/crates.io-index"]
-allow-git = ["https://github.com/golemfactory/iroh", "https://github.com/scx1332/smoltcp"]
+allow-git = [
+    "https://github.com/golemfactory/iroh",
+    "https://github.com/scx1332/smoltcp",
+    "https://github.com/scx1332/global-net-simulator",
+]

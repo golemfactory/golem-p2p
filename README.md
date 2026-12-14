@@ -56,7 +56,9 @@ with yagna's GPL-3.0, so yagna can depend on this library.
 ```
 crates/golem-p2p        core library
 crates/golem-p2p-cli    `golem-p2p` command line tool (directory, registry, telemetry collector, listen, send, probe, bench, soak)
+crates/golem-p2p-sim    endpoints on a simulated network in one process: adapter, tests, measurements (docs/simulated-network.md)
 docs/design.md          design document
+docs/simulated-network.md  testing and measuring golem-p2p on a simulated network; QUIC window tuning
 docs/telemetry.md       telemetry of closed networks: what nodes send, opt-out, collector, dashboard, Prometheus
 docs/cli-events.md      JSON events of the CLI (`--json`), for test harnesses
 docs/security-checks.md security checks in CI (dependencies, workflows, secrets) and how to run them

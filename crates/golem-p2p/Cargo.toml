@@ -28,6 +28,10 @@ n0-future = "0.3"
 # addresses, so it adds nothing to the dependency tree; keep it at iroh's
 # version.
 netwatch = "0.20"
+# The congestion controllers of iroh's QUIC implementation, for
+# `TransportTuning` (iroh re-exports the trait but not the controllers).
+# Already in iroh's dependency tree; keep it at iroh's version.
+noq-proto = { version = "1.4.0", default-features = false }
 reqwest = { workspace = true, optional = true, features = ["rustls-no-provider"] }
 axum = { workspace = true, optional = true, features = ["tokio", "http1"] }
 serde_json = { version = "1", optional = true }
@@ -41,6 +45,13 @@ directory-server = ["dep:axum", "tokio/net"]
 ## HTTP registry server of closed networks (accounts, registered nodes,
 ## membership certificates).
 registry-server = ["dep:axum", "dep:serde_json", "tokio/net"]
+## Carry an endpoint's packets over an in-process transport instead of UDP
+## sockets and relays (`Builder::custom_transport`), to run many nodes on a
+## simulated network in one process (`crates/golem-p2p-sim`). Without a
+## transport set nothing changes, but it relies on iroh's unstable custom
+## transport API (`unstable-custom-transports`), which may change in any
+## iroh release: for tests and measurements, not for production builds.
+custom-transport = ["iroh/unstable-custom-transports"]
 
 [dev-dependencies]
 iroh-relay = { workspace = true, features = ["server", "test-utils"] }
