@@ -5,7 +5,8 @@ docs/smoltcp-versions.md.
     matrix.py cells TABLE
         prints the cells of a table (A, B, Bs, C, D, E, F, G; VA to VG, VBW,
         VM, VS, VT, VAF and VFX of docs/smoltcp-versions.md; KC, KD, K1 to
-        K8 and K3L of docs/kernel-tcp-over-quic.md), one per line:
+        K8 and K3L of docs/kernel-tcp-over-quic.md; DR, DW, DM, DT, DB, DL,
+        DX, DS, DA, DZ, DO and DY of docs/datagram-carrier.md), one per line:
         `ID|BUILD|ARGUMENTS`, and for a kernel cell `|NAMESPACE SETTINGS`
     matrix.py run TABLE RESULTS [--repeat 3] [--cpus 0,2,4] --bin BUILD=PATH ...
         runs the cells one at a time, from the repository root, appending
@@ -18,7 +19,10 @@ Builds: `shipped` and `patched` are smoltcp-experiments built from this
 repository and with large-window QUIC (docs/simulated-network.md, section
 5); `asm32` and `smol` are the patched build with smoltcp variants (32
 assembler segments; also SACK recovery and a settable minimum RTO, the
-`tcp.sack-recovery` and `tcp.min-rto` keys); `raw-shipped` and `raw-patched`
+`tcp.sack-recovery` and `tcp.min-rto` keys: with
+patches/smoltcp-0.14.0-sack-recovery-2.diff for the D tables, the first
+version of the patch for the earlier ones and for `smolorig`, table DO);
+`raw-shipped` and `raw-patched`
 are golem-p2p-sim of the same builds, plain QUIC streams for comparison;
 `timerfix` and `patched-timerfix` are the first two with ya-smoltcp
 replaced by its timer-fix branch (table VT), `asmfix` and `patched-asmfix`
@@ -598,12 +602,191 @@ def table_k8():
             for mtu in [1400, 1500, 9000, 65535]]
 
 
+# docs/datagram-carrier.md: one TCP connection on the datagram carrier,
+# smoltcp 0.14 without congestion control, with the carrier's back-pressure,
+# 32 assembler segments and the SACK-recovery patch (`chosen`, build
+# `smol`), against the stream carrier (`stream`) and the datagram carrier
+# as it is (`asis`: the pinned smoltcp). All with large QUIC windows (build
+# `patched`); QUIC's Cubic unless a cell says otherwise.
+DG = '--set carrier.kind=datagram'
+DCONF = {'stream': ('patched', ''), 'asis': ('patched', DG),
+         'chosen': ('smol', j(DG, '--set tcp.sack-recovery=true'))}
+LARGE64 = '--set quic.stream-window=64MiB --set quic.send-window=256MiB'
+DDELAY = {'5': '2500us', '20': '10ms', '36': '18ms', '90': '45ms', '150': '75ms', '250': '125ms'}
+# A TCP buffer sized to the path: 1 Gbit/s times the round trip, plus the
+# link's 4 MiB queue, rounded up to a MiB.
+PATHBUF = {'5': '5MiB', '20': '7MiB', '36': '9MiB', '90': '15MiB', '150': '22MiB', '250': '34MiB'}
+
+
+def _dcell(cid, conf, *extra, buf='32MiB', rtt='90', net=L1G):
+    """A cell of the D tables: configuration `conf` (DCONF, or `chosen`
+    with a minimum RTO as `chosen200`), TCP buffer, round trip, link."""
+    rto = None
+    if conf.startswith('chosen') and conf != 'chosen':
+        rto, conf = conf[len('chosen'):], 'chosen'
+    build, ca = DCONF[conf]
+    mib = 64 if buf.endswith('MiB') and int(buf[:-3]) > 32 else 32
+    return (cid, build, j(PAIR, f'--set network.delay={DDELAY[rtt]}', net, LARGE64 if mib > 32 else LARGE32, ca,
+                          f'--set tcp.buffer={buf}', f'--set tcp.min-rto={rto}ms' if rto else '', *extra))
+
+
+CONFS3 = ['stream', 'asis', 'chosen']
+
+
+def table_dr():
+    """Round trip: 5 to 250 ms at 1 Gbit/s, TCP buffer 32 MiB and sized
+    to the path."""
+    return [_dcell(f'DR-{c}-r{r}-b{b}', c, buf='32MiB' if b == '32' else PATHBUF[r], rtt=r)
+            for r in DDELAY for b in ['32', 'path'] for c in CONFS3]
+
+
+def table_dw():
+    """The TCP buffer against the path at 36 and 90 ms (32 MiB: table
+    DR)."""
+    return [_dcell(f'DW-{c}-r{r}-b{b}', c, buf=b, rtt=r)
+            for r in ['36', '90'] for b in ['1250000', '4MiB', '8MiB', '16MiB', '64MiB'] for c in CONFS3]
+
+
+def table_dm():
+    """The datagram carrier's MTU: 576, 1000, 1161 (the largest datagram
+    in a QUIC packet of 1200 bytes, QUIC's minimum MTU) and the path's
+    (after MTU discovery; also with black-hole detection off, through
+    QUIC's minimum MTU, and with oversized packets on a stream); a link
+    with a 9000-byte MTU; a link whose MTU falls mid-transfer; the path's
+    MTU under 1 % loss."""
+    out = []
+    path = '--set carrier.mtu=path'
+    pol = {'576': '--set tcp.mtu=576', '1000': '--set tcp.mtu=1000', '1161': '', 'path': path,
+           'path-minmtu': j(path, '--set quic.min-mtu=1452'),
+           'path-stream': j(path, '--set carrier.oversized=stream')}
+    for r in ['36', '90']:
+        for m, a in pol.items():
+            out.append(_dcell(f'DM-chosen-mtu{m}-r{r}', 'chosen', a, rtt=r))
+    jumbo = '--set network.mtu=9000 --set quic.mtu-upper-bound=8952 --set tcp.mtu=9000'
+    out.append(_dcell('DM-chosen-jumbo-r90', 'chosen', jumbo, pol['path-minmtu']))
+    out.append(_dcell('DM-stream-jumbo-r90', 'stream', jumbo))
+    # The link's MTU falls from 1500 to 1400 8 s after the simulator starts
+    # (about 6.5 s into the transfer).
+    fall = "--set 'network.mtu-step={ at = \"8s\", mtu = 1400 }'"
+    for m in ['1161', 'path', 'path-minmtu', 'path-stream']:
+        out.append(_dcell(f'DM-fall-mtu{m}-r90', 'chosen', fall, pol[m]))
+    out.append(_dcell('DM-fall-stream-r90', 'stream', fall))
+    for m in ['1161', 'path', 'path-minmtu', 'path-stream']:
+        out.append(_dcell(f'DM-loss-mtu{m}-r90-l1', 'chosen', '--set network.loss=1%', pol[m]))
+    # At 1 % QUIC's Cubic carries almost nothing (section 6); 0.1 %:
+    for m in ['1161', 'path', 'path-minmtu']:
+        out.append(_dcell(f'DM-loss-mtu{m}-r90-l0.1', 'chosen', '--set network.loss=0.1%', pol[m]))
+    return out
+
+
+def table_dt():
+    """The minimum RTO: 1 s (smoltcp's), 500, 200 and 100 ms, clean and
+    0.1 % loss."""
+    return [_dcell(f'DT-rto{ms}-r{r}-l{loss}', 'chosen' if ms == '1000' else f'chosen{ms}',
+                   f'--set network.loss={loss}%' if loss != '0' else '', rtt=r)
+            for r in ['36', '90'] for loss in ['0', '0.1'] for ms in ['1000', '500', '200', '100']]
+
+
+SLOW = '--set network.rate=20mbit --set network.queue=256KiB'
+
+
+def table_db():
+    """The buffers TCP waits on: QUIC's datagram send buffer and the
+    carrier queue, on the fast path and on a 20 Mbit/s link; the datagram
+    receive buffer with a slow reader."""
+    out = []
+    links = {'fast': L1G, 'slow': SLOW}
+    for ln, la in links.items():
+        for sb in ['64KiB', '256KiB', '1MiB', '4MiB']:
+            out.append(_dcell(f'DB-chosen-sb{sb}-{ln}', 'chosen', f'--set quic.datagram-send-buffer={sb}', net=la))
+        for cq in ['16KiB', '64KiB']:
+            out.append(_dcell(f'DB-chosen-cq{cq}-{ln}', 'chosen', f'--set carrier.queue={cq}', net=la))
+    for rr in ['200m', '500m']:
+        for rb in ['1250000', '8MiB']:
+            out.append(_dcell(f'DB-chosen-read{rr}-rb{rb}', 'chosen', f'--set carrier.read-rate={rr}bit',
+                              f'--set quic.datagram-receive-buffer={rb}', rtt='36'))
+    # The same slow reader with smoltcp's own congestion control.
+    out.append(_dcell('DB-chosen-read200m-rb1250000-tcubic', 'chosen', '--set carrier.read-rate=200mbit',
+                      '--set quic.datagram-receive-buffer=1250000', '--set tcp.cc=cubic', rtt='36'))
+    return out
+
+
+def table_dl():
+    """The link at 90 ms: 100 Mbit/s, 10 Gbit/s and unlimited (1 Gbit/s:
+    table DR); queues of 1 and 16 MiB at 1 Gbit/s."""
+    nets = {'100m': '--set network.rate=100mbit --set network.queue=4MiB',
+            '10g': '--set network.rate=10gbit --set network.queue=4MiB', 'unl': UNL,
+            'q1m': '--set network.rate=1gbit --set network.queue=1MiB',
+            'q16m': '--set network.rate=1gbit --set network.queue=16MiB'}
+    return [_dcell(f'DL-{c}-{n}', c, net=na) for n, na in nets.items() for c in CONFS3]
+
+
+def table_dx():
+    """60 s transfers; and chosen at 36 ms with 4 tokio worker threads (the
+    decline over time is not the CPU of 2 threads)."""
+    return [_dcell(f'DX-{c}-r{r}', c, '--set transfer.0.duration=60s', rtt=r) for r in ['36', '90'] for c in CONFS3] + [
+        _dcell('DX-chosen-r36-t4', 'chosen', '--set transfer.0.duration=60s', '--set run.threads=4', rtt='36')]
+
+
+def table_ds():
+    """The time to deliver 1 MiB to 1 GiB (`deliver_s`)."""
+    return [_dcell(f'DS-{c}-{a}-r{r}', c, f'--set transfer.0.amount={a}', '--set transfer.0.duration=60s', rtt=r)
+            for r in ['36', '90'] for a in ['1MiB', '10MiB', '100MiB', '1GiB'] for c in ['stream', 'chosen']]
+
+
+def table_da():
+    """Download against upload; the delayed ACK (10 ms: table DR)."""
+    out = []
+    for c in ['stream', 'chosen']:
+        for d in ['upload', 'download']:
+            out.append(_dcell(f'DA-{c}-{d}', c, f'--set transfer.0.direction={d}'))
+    for ad in ['off', '40ms']:
+        out.append(_dcell(f'DA-chosen-ack{ad}', 'chosen', f'--set tcp.ack-delay={ad}'))
+    return out
+
+
+def table_dz():
+    """Random loss, QUIC's Cubic and BBR."""
+    return [_dcell(f'DZ-{c}-q{q}-r{r}-l{loss}', c, f'--set network.loss={loss}%', f'--set quic.cc={q}', rtt=r)
+            for r in ['36', '90'] for loss in ['0.01', '0.1', '1'] for q in ['cubic', 'bbr']
+            for c in ['stream', 'chosen', 'chosen200']]
+
+
+def table_do():
+    """The first version of the SACK-recovery patch (build `smolorig`)
+    in cells of DR, DT and DZ."""
+    out = []
+    for cid, build, cell in (_cell(table_dr, 'DR-chosen-r90-b32') + _cell(table_dt, 'DT-rto1000-r90-l0.1')
+                             + _cell(table_dz, 'DZ-chosen-qcubic-r90-l1')):
+        out.append(('DO-' + cid, 'smolorig', cell))
+    return out
+
+
+def table_dy():
+    """Experiments against the starting burst: QUIC's BBR, and smoltcp's
+    own Reno or Cubic on top of the carrier's back-pressure."""
+    out = [_dcell('DY-chosen-qbbr', 'chosen', '--set quic.cc=bbr'),
+           _dcell('DY-chosen-treno', 'chosen', '--set tcp.cc=reno'),
+           _dcell('DY-chosen-tcubic', 'chosen', '--set tcp.cc=cubic')]
+    # At 250 ms the ACK direction's datagrams waited seconds in QUIC's send
+    # buffer (table DR): fewer ACKs (delayed ACK of 40 ms), a larger initial
+    # QUIC window, BBR.
+    for name, a in {'ack40': '--set tcp.ack-delay=40ms', 'iw': '--set quic.initial-window=1000000',
+                    'qbbr': '--set quic.cc=bbr'}.items():
+        out.append(_dcell(f'DY-chosen-r250-{name}', 'chosen', a, rtt='250'))
+    # The timeout of DR-chosen-r5-b32, with a minimum RTO of 200 ms.
+    out.append(_dcell('DY-chosen200-r5', 'chosen200', rtt='5'))
+    return out
+
+
 TABLES = {'A': table_a, 'B': table_b, 'Bs': table_bs, 'C': table_c, 'D': table_d, 'E': table_e, 'F': table_f,
           'G': table_g, 'VA': table_va, 'VB': table_vb, 'VC': table_vc, 'VD': table_vd, 'VE': table_ve,
           'VF': table_vf, 'VG': table_vg, 'VM': table_vm, 'VS': table_vs, 'VT': table_vt,
           'VAF': table_vaf, 'VFX': table_vfx, 'VBW': table_vbw,
           'KC': table_kc, 'K1': table_k1, 'K2': table_k2, 'K3': table_k3, 'K3L': table_k3l, 'K4': table_k4,
-          'K5': table_k5, 'K6': table_k6, 'K7': table_k7, 'K8': table_k8, 'KD': table_kd}
+          'K5': table_k5, 'K6': table_k6, 'K7': table_k7, 'K8': table_k8, 'KD': table_kd,
+          'DR': table_dr, 'DW': table_dw, 'DM': table_dm, 'DT': table_dt, 'DB': table_db, 'DL': table_dl,
+          'DX': table_dx, 'DS': table_ds, 'DA': table_da, 'DZ': table_dz, 'DO': table_do, 'DY': table_dy}
 NETNS = 'smoltcp-experiments/kernel-netns.sh'
 
 
@@ -737,6 +920,30 @@ def _sim_drops(v, reason, ack=False):
     return (d.get('drops') or {}).get(reason, 0) if d else None
 
 
+def _mtu_falls(v):
+    """Times QUIC lowered the path MTU of the data direction (black-hole
+    detection: to the least MTU). The first change is a fall if it went to
+    the least value seen while a larger one was seen too (the sampler does
+    not record the value it started with)."""
+    s = _side(v).get('sampled') or {}
+    prev, n = None, 0
+    for _, m in s.get('mtu_changes', []):
+        if (m < prev) if prev is not None else (m == s.get('mtu_min') and m < s.get('mtu_max', m)):
+            n += 1
+        prev = m
+    return n
+
+
+def _overhead(v):
+    """Bytes on the data direction's link over the bytes delivered to the
+    receiving application, less one, in %."""
+    c = _conns(v)[0]
+    name = f"{c['from']}->{c['to']}"
+    d = next((d for d in v['simulator']['directions'] if d['name'] == name), None)
+    got = sum(x['bytes_received'] for x in _conns(v))
+    return (d['delivered_bytes'] / got - 1) * 100 if d and got else None
+
+
 def _seg_out(v):
     """Segments with data the sender's TCP emitted (retransmissions too)."""
     c = _conns(v)[0]
@@ -865,6 +1072,26 @@ COLUMNS = OrderedDict([
     ('quic_cwnd_mib', lambda v: _side(v)['quic']['cwnd'] / 2**20),
     ('k_rcvwnd_mib', lambda v: (_kern(v, 'receiver_kernel', 'rcv_wnd_max', max) or 0) / 2**20
      if _kern(v, 'receiver_kernel', 'rcv_wnd_max') is not None else None),
+    # docs/datagram-carrier.md.
+    ('deliver_s', lambda v: _conns(v)[0]['last_s'] - _conns(v)[0]['connect_s']
+     if _conns(v) and _conns(v)[0].get('last_s') is not None else None),
+    ('hole_retx', lambda v: _snd(v, 'hole_retransmits')),
+    ('fast_unarmed', lambda v: _snd(v, 'fast_retransmits_unarmed')),
+    ('ooo_unans', lambda v: _rcv(v, 'ooo_unanswered_in')),
+    ('dup_in', lambda v: _rcv(v, 'dup_segments_in')),
+    ('quic_rtt50', lambda v: (_side(v).get('sampled') or {}).get('rtt_p50_ms')),
+    ('quic_rtt99', lambda v: (_side(v).get('sampled') or {}).get('rtt_p99_ms')),
+    ('ip_mtu', lambda v: v.get('mtu')),
+    ('mtu_min', lambda v: (_side(v).get('sampled') or {}).get('mtu_min')),
+    ('mtu_max', lambda v: (_side(v).get('sampled') or {}).get('mtu_max')),
+    ('mtu_falls', lambda v: _mtu_falls(v)),
+    ('too_large', lambda v: sum(c['too_large'] for c in _side(v)['carrier'])),
+    ('streamed', lambda v: sum(c.get('streamed', 0) for c in _side(v)['carrier'])),
+    ('sim_mtu', lambda v: _sim_drops(v, 'mtu_exceeded')),
+    ('overhead_pct', lambda v: _overhead(v)),
+    ('wait_c_p50', lambda v: _wait(v, 'carrier', 'p50_ms')),
+    ('ack_wait_c_p99', lambda v: _wait(v, 'carrier', 'p99_ms', True)),
+    ('ack_quic_cwnd_kib', lambda v: _side(v, True)['quic']['cwnd'] / 1024),
     ('valid', lambda v: int(bool(v.get('valid')))),
     ('complete', lambda v: int(bool(v.get('complete', v.get('valid'))))),
 ])

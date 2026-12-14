@@ -27,7 +27,10 @@
 //!
 //! The datagram carriers sample their counters every millisecond, for the
 //! time packets wait in the carrier and in QUIC's datagram send buffer
-//! ([`DatagramWait`]).
+//! ([`DatagramWait`]). A packet larger than QUIC's datagram limit at the
+//! moment (QUIC lowered the path MTU) is dropped, or with
+//! `carrier.oversized = "stream"` sent on a stream of the same connection
+//! ([`DatagramOptions`]).
 //!
 //! Readers stop reading while `in` is full (a stream's flow control then
 //! pushes back; datagrams wait in QUIC's receive buffer, which drops the
@@ -48,7 +51,9 @@ use std::{
 };
 
 use bytes::{Bytes, BytesMut};
-use golem_p2p::{Connection, Endpoint, NodeId, RecvStream, SendStream};
+use golem_p2p::{
+    Connection, Endpoint, NodeId, RecvStream, SendStream, iroh::endpoint::SendDatagramError,
+};
 use serde::Serialize;
 use tokio::{
     io::AsyncReadExt,
@@ -58,11 +63,43 @@ use tokio::{
 
 use crate::{
     link::next_frame,
-    scenario::{CarrierKind, Limit},
+    scenario::{CarrierKind, Limit, Oversized},
 };
 
 /// First byte of a carrier stream; then the lane (4 bytes, big endian).
 pub const TAG_CARRIER: u8 = b'T';
+
+/// First byte of the stream a datagram carrier sends the packets on that
+/// no longer fit into a datagram (`Oversized::Stream`); then the lane.
+pub const TAG_OVERSIZED: u8 = b'O';
+
+/// Settings of the datagram carriers.
+#[derive(Debug, Clone, Copy)]
+pub struct DatagramOptions {
+    /// Part of QUIC's datagram send buffer left unused by batches (see
+    /// [`datagram_margin`]).
+    pub margin: usize,
+    pub oversized: Oversized,
+    /// The most bytes per second the reader takes from QUIC (a slow
+    /// reader); `None`: as fast as the stack takes them.
+    pub read_rate: Option<u64>,
+}
+
+impl Default for DatagramOptions {
+    fn default() -> Self {
+        Self {
+            margin: DATAGRAM_MARGIN,
+            oversized: Oversized::Drop,
+            read_rate: None,
+        }
+    }
+}
+
+/// The margin for QUIC's datagram send buffer of `buffer` bytes: 64 KiB of
+/// the default 1 MiB, at most a quarter of a smaller one.
+pub fn datagram_margin(buffer: usize) -> usize {
+    DATAGRAM_MARGIN.min(buffer / 4)
+}
 
 /// Packets between a stack and a carrier task, with a limit in packets or
 /// bytes. One kind of producer and one consumer; the consumer releases
@@ -250,6 +287,13 @@ pub struct CarrierCounters {
     /// Datagram carrier: datagrams read from QUIC but discarded (empty, or
     /// larger than the MTU).
     pub rx_discarded: AtomicU64,
+    /// Datagram carriers with `Oversized::Stream`: packets too large for a
+    /// datagram sent on the stream, and packets read from the peer's.
+    pub streamed: AtomicU64,
+    pub streamed_in: AtomicU64,
+    /// Datagram carrier: sends refused as too large because QUIC lowered
+    /// the path MTU while the packet waited for room.
+    pub mtu_falls: AtomicU64,
     /// Packets dropped because the connection or stream failed.
     pub lost_on_error: AtomicU64,
     /// Streams this side opened and accepted, and how often its writer
@@ -269,6 +313,9 @@ pub struct CarrierStats {
     pub too_large: u64,
     pub send_dropped: u64,
     pub rx_discarded: u64,
+    pub streamed: u64,
+    pub streamed_in: u64,
+    pub mtu_falls: u64,
     pub lost_on_error: u64,
     pub streams_opened: u64,
     pub streams_accepted: u64,
@@ -479,6 +526,9 @@ impl PairLink {
             too_large: l(&c.too_large),
             send_dropped: l(&c.send_dropped),
             rx_discarded: l(&c.rx_discarded),
+            streamed: l(&c.streamed),
+            streamed_in: l(&c.streamed_in),
+            mtu_falls: l(&c.mtu_falls),
             lost_on_error: l(&c.lost_on_error),
             streams_opened: l(&c.streams_opened),
             streams_accepted: l(&c.streams_accepted),
@@ -501,6 +551,7 @@ pub struct NodeShared {
     pub limit: Limit,
     /// Largest IP packet the stack sends or accepts.
     pub mtu: usize,
+    pub dgram: DatagramOptions,
     /// Links by (peer, lane).
     links: Mutex<HashMap<(usize, u32), Arc<PairLink>>>,
     /// Bumped when a link is added.
@@ -521,6 +572,7 @@ impl NodeShared {
         kind: CarrierKind,
         limit: Limit,
         mtu: usize,
+        dgram: DatagramOptions,
     ) -> Arc<Self> {
         Arc::new(Self {
             index,
@@ -529,6 +581,7 @@ impl NodeShared {
             kind,
             limit,
             mtu,
+            dgram,
             links: Mutex::new(HashMap::new()),
             links_version: AtomicU64::new(0),
             wake: Arc::new(Notify::new()),
@@ -615,7 +668,7 @@ impl NodeShared {
                         Limit::Packets(n) => n as u64,
                         Limit::Bytes(b) => (b / self.mtu).max(1) as u64,
                     });
-                self.spawn(datagram_writer(link.clone(), drop_at));
+                self.spawn(datagram_writer(self.clone(), link.clone(), drop_at));
                 if open {
                     self.spawn(open_datagrams(self.clone(), link.clone()));
                 }
@@ -628,8 +681,9 @@ impl NodeShared {
         self.ids.iter().position(|n| n == id)
     }
 
-    /// Accepts the peers' carrier streams (stream carriers), until the
-    /// endpoint closes.
+    /// Accepts the peers' carrier streams (stream carriers, and the streams
+    /// of oversized packets of datagram carriers), until the endpoint
+    /// closes.
     pub fn start_accepting(self: &Arc<Self>) {
         let node = self.clone();
         self.spawn(async move {
@@ -690,18 +744,28 @@ async fn accept_stream(
         .peer_of(&inc.from())
         .ok_or_else(|| anyhow::anyhow!("stream from an unknown node"))?;
     let conn = inc.connection().clone();
-    let (send, mut recv) = inc.into_streams();
+    let (mut send, mut recv) = inc.into_streams();
     let mut head = [0u8; 5];
     recv.read_exact(&mut head).await?;
-    anyhow::ensure!(head[0] == TAG_CARRIER, "not a carrier stream");
+    anyhow::ensure!(
+        head[0] == TAG_CARRIER || head[0] == TAG_OVERSIZED,
+        "not a carrier stream"
+    );
     let lane = u32::from_be_bytes(head[1..].try_into().expect("4 bytes"));
     let link = node.ensure_link(peer, lane, false);
+    if head[0] == TAG_OVERSIZED {
+        // One way: the packets that did not fit into a datagram.
+        let _ = send.finish();
+        let (n, l) = (node.clone(), link.clone());
+        node.spawn(async move { stream_reader(&n, &l, recv, true).await });
+        return Ok(());
+    }
     link.counters
         .streams_accepted
         .fetch_add(1, Ordering::Relaxed);
     link.set_connection(&conn);
     let (n, l) = (node.clone(), link.clone());
-    node.spawn(async move { stream_reader(&n, &l, recv).await });
+    node.spawn(async move { stream_reader(&n, &l, recv, false).await });
     link.offer_send(send, peer);
     Ok(())
 }
@@ -722,7 +786,7 @@ async fn open_stream(node: Arc<NodeShared>, link: Arc<PairLink>) {
         send.write_all(&head).await?;
         link.counters.streams_opened.fetch_add(1, Ordering::Relaxed);
         let (n, l) = (node.clone(), link.clone());
-        node.spawn(async move { stream_reader(&n, &l, recv).await });
+        node.spawn(async move { stream_reader(&n, &l, recv, false).await });
         link.offer_send(send, node.index);
         anyhow::Ok(())
     }
@@ -795,8 +859,9 @@ async fn stream_writer(link: Arc<PairLink>, mut streams: mpsc::UnboundedReceiver
 const READ_CHUNK: usize = 256 * 1024;
 
 /// Reads length-prefixed packets from `recv` into `link.inq` until the
-/// stream ends, waiting while `inq` is full.
-async fn stream_reader(node: &NodeShared, link: &PairLink, mut recv: RecvStream) {
+/// stream ends, waiting while `inq` is full. `oversized`: the stream of a
+/// datagram carrier's oversized packets (counted apart).
+async fn stream_reader(node: &NodeShared, link: &PairLink, mut recv: RecvStream, oversized: bool) {
     let mut buf = BytesMut::new();
     let r: io::Result<()> = async {
         loop {
@@ -806,12 +871,14 @@ async fn stream_reader(node: &NodeShared, link: &PairLink, mut recv: RecvStream)
             }
             if !packets.is_empty() {
                 let bytes: usize = packets.iter().map(Bytes::len).sum();
-                link.counters
-                    .packets_in
-                    .fetch_add(packets.len() as u64, Ordering::Relaxed);
-                link.counters
-                    .bytes_in
-                    .fetch_add(bytes as u64, Ordering::Relaxed);
+                let c = &link.counters;
+                let n = packets.len() as u64;
+                if oversized {
+                    c.streamed_in.fetch_add(n, Ordering::Relaxed);
+                } else {
+                    c.packets_in.fetch_add(n, Ordering::Relaxed);
+                    c.bytes_in.fetch_add(bytes as u64, Ordering::Relaxed);
+                }
                 link.inq.push(packets, false);
             }
             link.inq.wait_room().await;
@@ -857,8 +924,26 @@ const DATAGRAM_OVERHEAD: usize = 32;
 
 /// Part of QUIC's datagram send buffer (1 MiB) left unused by batches, for
 /// the bookkeeping of datagrams already queued that the reported space
-/// does not include (32 bytes each: 64 KiB is 2048 of them).
+/// does not include (32 bytes each: 64 KiB is 2048 of them). The writer
+/// also subtracts that bookkeeping itself (`send_room`); the margin covers
+/// the datagrams QUIC sends while a batch is counted.
 const DATAGRAM_MARGIN: usize = 64 * 1024;
+
+/// Room in QUIC's datagram send buffer that a batch may fill without QUIC
+/// dropping older datagrams: the reported space less the bookkeeping of
+/// the datagrams still queued (handed and not yet sent) and the margin.
+/// Without the bookkeeping, many small datagrams (TCP's ACKs) or a buffer
+/// larger than 1 MiB overfill it and QUIC drops the oldest.
+fn send_room(ic: &golem_p2p::iroh::endpoint::Connection, link: &PairLink, margin: usize) -> usize {
+    let queued = link
+        .counters
+        .packets_out
+        .load(Ordering::Relaxed)
+        .saturating_sub(ic.stats().frame_tx.datagram) as usize;
+    ic.datagram_send_buffer_space()
+        .saturating_sub(margin)
+        .saturating_sub(queued * DATAGRAM_OVERHEAD)
+}
 
 /// Samples the counters of a datagram link every millisecond until the
 /// link closes.
@@ -875,7 +960,8 @@ async fn sample_waits(link: Arc<PairLink>, conn: Connection) {
         let sent = ic.stats().frame_tx.datagram;
         let c = &link.counters;
         let handed = l(&c.packets_out);
-        let taken = handed + l(&c.too_large) + l(&c.send_dropped) + l(&c.lost_on_error);
+        let taken =
+            handed + l(&c.too_large) + l(&c.send_dropped) + l(&c.lost_on_error) + l(&c.streamed);
         let s = WaitSample {
             t: t0.elapsed().as_secs_f64(),
             sent,
@@ -892,10 +978,67 @@ async fn sample_waits(link: Arc<PairLink>, conn: Connection) {
     }
 }
 
+/// Sends the packets that do not fit into a datagram on a stream of the
+/// link's connection (opened when first needed), length-prefixed.
+struct OversizedStream {
+    stream: Option<SendStream>,
+    failed: bool,
+}
+
+impl OversizedStream {
+    async fn send(
+        &mut self,
+        node: &NodeShared,
+        link: &PairLink,
+        conn: &Connection,
+        big: &mut Vec<Bytes>,
+    ) {
+        if big.is_empty() {
+            return;
+        }
+        let n = big.len() as u64;
+        if self.stream.is_none() && !self.failed {
+            let to = node.ids[link.peer];
+            match conn.open_bi(node.endpoint.node_id(), to).await {
+                Ok((mut send, recv)) => {
+                    drop(recv);
+                    let mut head = vec![TAG_OVERSIZED];
+                    head.extend_from_slice(&link.lane.to_be_bytes());
+                    if send.write_all(&head).await.is_ok() {
+                        self.stream = Some(send);
+                    } else {
+                        self.failed = true;
+                    }
+                }
+                Err(e) => {
+                    link.fail(format!("opening the stream of oversized packets: {e:#}"));
+                    self.failed = true;
+                }
+            }
+        }
+        let mut joined = BytesMut::new();
+        for p in big.drain(..) {
+            joined.extend_from_slice(&(p.len() as u32).to_be_bytes());
+            joined.extend_from_slice(&p);
+        }
+        let ok = match &mut self.stream {
+            Some(s) => s.write_chunk(joined.freeze()).await.is_ok(),
+            None => false,
+        };
+        if ok {
+            link.counters.streamed.fetch_add(n, Ordering::Relaxed);
+        } else {
+            self.stream = None;
+            self.failed = true;
+            link.counters.too_large.fetch_add(n, Ordering::Relaxed);
+        }
+    }
+}
+
 /// Sends `link.out` as datagrams once the link has a connection: waiting
 /// for room in QUIC's datagram send buffer, or (with `drop_at`) dropping
 /// the packets that find that many handed to QUIC and not yet sent.
-async fn datagram_writer(link: Arc<PairLink>, drop_at: Option<u64>) {
+async fn datagram_writer(node: Arc<NodeShared>, link: Arc<PairLink>, drop_at: Option<u64>) {
     let mut ready = link.conn_ready.subscribe();
     let conn = loop {
         if let Some(c) = ready.borrow_and_update().clone() {
@@ -907,6 +1050,13 @@ async fn datagram_writer(link: Arc<PairLink>, drop_at: Option<u64>) {
     };
     tokio::spawn(sample_waits(link.clone(), conn.clone()));
     let ic = conn.iroh_connection().clone();
+    let margin = node.dgram.margin;
+    let to_stream = node.dgram.oversized == Oversized::Stream;
+    let mut oversized = OversizedStream {
+        stream: None,
+        failed: false,
+    };
+    let mut big = Vec::new();
     let mut batch = Vec::new();
     let mut kept = Vec::new();
     loop {
@@ -918,7 +1068,7 @@ async fn datagram_writer(link: Arc<PairLink>, drop_at: Option<u64>) {
             link.out.consumer.notified().await;
             continue;
         }
-        let max = ic.max_datagram_size().unwrap_or(0);
+        let mut max = ic.max_datagram_size().unwrap_or(0);
         if let Some(limit) = drop_at {
             // Room for `limit` packets unsent; QUIC's buffer must hold them
             // too (without dropping older ones).
@@ -929,13 +1079,13 @@ async fn datagram_writer(link: Arc<PairLink>, drop_at: Option<u64>) {
                 .load(Ordering::Relaxed)
                 .saturating_sub(sent);
             let mut room = limit.saturating_sub(unsent);
-            let mut space = ic
-                .datagram_send_buffer_space()
-                .saturating_sub(DATAGRAM_MARGIN);
+            let mut space = send_room(&ic, &link, margin);
             let mut dropped = 0;
             kept.clear();
             for p in batch.drain(..) {
-                if p.len() > max {
+                if p.len() > max && to_stream {
+                    big.push(p);
+                } else if p.len() > max {
                     link.counters.too_large.fetch_add(1, Ordering::Relaxed);
                 } else if room == 0 || p.len() + DATAGRAM_OVERHEAD > space {
                     dropped += 1;
@@ -955,16 +1105,18 @@ async fn datagram_writer(link: Arc<PairLink>, drop_at: Option<u64>) {
         let mut failed = None;
         while !rest.is_empty() {
             if rest[0].len() > max {
-                link.counters.too_large.fetch_add(1, Ordering::Relaxed);
+                if to_stream {
+                    big.push(rest[0].clone());
+                } else {
+                    link.counters.too_large.fetch_add(1, Ordering::Relaxed);
+                }
                 rest = &rest[1..];
                 continue;
             }
             // As many as fit into the send buffer without displacing
             // queued datagrams, in one call (`send_many_datagrams` drops the
             // oldest to make room); else wait for room for one.
-            let space = ic
-                .datagram_send_buffer_space()
-                .saturating_sub(DATAGRAM_MARGIN);
+            let space = send_room(&ic, &link, margin);
             let mut k = 0;
             let mut used = 0;
             while k < rest.len()
@@ -999,6 +1151,14 @@ async fn datagram_writer(link: Arc<PairLink>, drop_at: Option<u64>) {
                     sent_bytes += rest[..k].iter().map(|p| p.len() as u64).sum::<u64>();
                     rest = &rest[k..];
                 }
+                // QUIC lowered the path MTU (black-hole detection) since
+                // `max` was read: the rest is measured against the new one.
+                Err(SendDatagramError::TooLarge)
+                    if ic.max_datagram_size().is_some_and(|m| m < max) =>
+                {
+                    max = ic.max_datagram_size().unwrap_or(0);
+                    link.counters.mtu_falls.fetch_add(1, Ordering::Relaxed);
+                }
                 Err(e) => {
                     failed = Some((rest.len(), e.to_string()));
                     break;
@@ -1009,6 +1169,7 @@ async fn datagram_writer(link: Arc<PairLink>, drop_at: Option<u64>) {
             .bytes_out
             .fetch_add(sent_bytes, Ordering::Relaxed);
         batch.clear();
+        oversized.send(&node, &link, &conn, &mut big).await;
         link.out.release(n, b);
         if let Some((lost, e)) = failed {
             link.counters
@@ -1030,7 +1191,12 @@ async fn datagram_reader(
     let ic = conn.iroh_connection().clone();
     let mut buf = vec![Bytes::new(); 64];
     let mut link: Option<Arc<PairLink>> = None;
+    // A slow reader: when it may read next.
+    let mut next_read = tokio::time::Instant::now();
     loop {
+        if node.dgram.read_rate.is_some() {
+            tokio::time::sleep_until(next_read).await;
+        }
         let n = ic.read_many_datagrams(&mut buf).await?;
         let l = link.get_or_insert_with(|| {
             let l = node.ensure_link(peer, 0, false);
@@ -1052,6 +1218,13 @@ async fn datagram_reader(
         l.counters
             .bytes_in
             .fetch_add(bytes as u64, Ordering::Relaxed);
+        if let Some(rate) = node.dgram.read_rate {
+            // Credit for oversleeping is kept, up to 10 ms (the timer's
+            // granularity is 1 ms); an idle reader does not save up more.
+            let floor = tokio::time::Instant::now() - std::time::Duration::from_millis(10);
+            next_read = next_read.max(floor)
+                + std::time::Duration::from_secs_f64(bytes as f64 / rate as f64);
+        }
         l.inq.push(packets, false);
         l.inq.wait_room().await;
         if l.inq.is_closed() {

@@ -452,6 +452,19 @@ pub struct FlowStats {
     /// retransmit), or delays it while the device refuses.
     #[serde(default)]
     pub fast_retransmits_missed: u64,
+    /// Retransmissions of the first unacknowledged segment without a fresh
+    /// third duplicate ACK, too soon after the last progress (a new ACK or
+    /// the previous retransmission of it) for a timeout (0.9 of the minimum
+    /// RTO): a fast retransmit the device refused and that went out later,
+    /// or SACK recovery resending a retransmission it found lost. Counted in
+    /// `fast_retransmits` too (smoltcp 0.14 only).
+    #[serde(default)]
+    pub fast_retransmits_unarmed: u64,
+    /// Retransmissions above the first unacknowledged segment that do not
+    /// continue what was sent since the last rewind: the holes SACK
+    /// recovery fills (and data skipped after a timeout).
+    #[serde(default)]
+    pub hole_retransmits: u64,
     /// Segments this end sent with a zero window.
     #[serde(default)]
     pub zero_windows_out: u64,
@@ -466,6 +479,13 @@ pub struct FlowStats {
     pub dup_segments_in: u64,
     #[serde(default)]
     pub dup_bytes_in: u64,
+    /// Out-of-order data segments this end did not answer before the next
+    /// segment arrived: smoltcp acknowledges an out-of-order segment at
+    /// once, unless it discards it (0.14: its assembler holds the most
+    /// ranges it can, `assembler-max-segment-count`). Inferred from the
+    /// packets; an ACK the device refused counts too.
+    #[serde(default)]
+    pub ooo_unanswered_in: u64,
     /// Pure ACKs sent that repeat the previous acknowledgement and window
     /// (this end reporting a hole or a duplicate).
     #[serde(default)]
@@ -589,6 +609,8 @@ struct RtoEmulation {
     rto_count: u8,
     rto_max: u32,
     v081: bool,
+    /// Lower bound of the RTO (0.14), ms.
+    min: u32,
 }
 
 impl Default for RtoEmulation {
@@ -603,6 +625,7 @@ impl Default for RtoEmulation {
             rto_count: 0,
             rto_max: 1000,
             v081: false,
+            min: 1000,
         }
     }
 }
@@ -650,7 +673,7 @@ impl RtoEmulation {
             self.rttvar = rtt / 2;
         }
         let margin = 5u32.max(self.rttvar * 4);
-        self.rto = (self.srtt + margin).clamp(1000, 60_000);
+        self.rto = (self.srtt + margin).clamp(self.min, 60_000);
         self.rto_max = self.rto_max.max(self.rto);
         self.rto_count = 0;
     }
@@ -742,6 +765,12 @@ struct Flow {
     rtt: RttHistogram,
     rto: RtoEmulation,
     first_send: Option<Instant>,
+    /// The last progress of the retransmission timer (0.14 restarts it on
+    /// a new ACK and on a retransmission of the first unacknowledged
+    /// segment): no timeout comes sooner than the minimum RTO after it.
+    progress_at: Option<Instant>,
+    /// An out-of-order data segment received and not answered yet.
+    ooo_pending: bool,
 }
 
 /// Reads the TCP headers of the packets that pass a device, and classifies
@@ -770,6 +799,9 @@ pub struct Sniffer {
     /// round); `None`: read the clock per packet.
     now: Option<Instant>,
     rules: TcpStack,
+    /// The stack's minimum RTO if set (0.14 with the SACK-recovery patch;
+    /// 1 s otherwise).
+    min_rto: Option<Duration>,
 }
 
 struct Segment {
@@ -849,6 +881,13 @@ impl Sniffer {
         }
     }
 
+    /// The sniffer of a stack whose minimum RTO is `min_rto` (`None`:
+    /// smoltcp's own).
+    pub fn with_min_rto(mut self, min_rto: Option<Duration>) -> Self {
+        self.min_rto = min_rto;
+        self
+    }
+
     /// Sets the time of the packets that pass until the next call.
     pub fn set_now(&mut self, now: Instant) {
         self.now = Some(now);
@@ -860,18 +899,37 @@ impl Sniffer {
 
     fn flow_mut(&mut self, key: (u32, u16, u16)) -> &mut Flow {
         let rules = self.rules;
-        self.flows.entry(key).or_insert_with(|| Flow {
-            rto: RtoEmulation::new(rules),
-            ..Flow::default()
+        let min = self.min_rto.map(|d| d.as_millis() as u32);
+        self.flows.entry(key).or_insert_with(|| {
+            let mut rto = RtoEmulation::new(rules);
+            if let (Some(m), TcpStack::V014) = (min, rules) {
+                rto.min = m;
+                rto.rto = rto.rto.max(m);
+            }
+            Flow {
+                rto,
+                ..Flow::default()
+            }
         })
+    }
+
+    /// The least time between the retransmission timer's last progress
+    /// and a timeout, taken as one (0.14).
+    fn rto_floor(&self) -> Duration {
+        self.min_rto.unwrap_or(Duration::from_secs(1)).mul_f64(0.9)
     }
 
     pub(crate) fn outbound(&mut self, packet: &[u8]) {
         let Some(s) = parse_tcp(packet) else { return };
         let now = self.now();
         let v081 = self.rules == TcpStack::V081;
+        let v014 = self.rules == TcpStack::V014;
         let kernel = self.rules == TcpStack::Kernel;
+        let rto_floor = self.rto_floor();
         let f = self.flow_mut((s.dst_ip, s.src, s.dst));
+        if s.ack.is_some() {
+            f.ooo_pending = false;
+        }
         f.stats.segments_out += 1;
         if s.syn {
             f.local_scale = s.window_scale.is_some();
@@ -902,6 +960,7 @@ impl Sniffer {
         let end = s.seq.wrapping_add(len);
         if len > 0 {
             f.first_send.get_or_insert(now);
+            f.progress_at.get_or_insert(now);
             f.rto.on_send(now, end);
         }
         if len > 0
@@ -915,6 +974,10 @@ impl Sniffer {
             // duplicate ACK; a timeout resends from there on.
             if Some(s.seq) == f.snd_una && !kernel {
                 let armed = f.fast_armed.take();
+                let since = f
+                    .progress_at
+                    .map_or(Duration::MAX, |t| now.saturating_duration_since(t));
+                f.progress_at = Some(now);
                 if armed.is_some_and(|t| now.saturating_duration_since(t) <= FAST_RETRANSMIT_WITHIN)
                 {
                     f.stats.fast_retransmits += 1;
@@ -922,6 +985,11 @@ impl Sniffer {
                         // 0.8.1 rewinds as for a timeout.
                         f.rls = Some(s.seq);
                     }
+                } else if v014 && since < rto_floor {
+                    // Too soon for a timeout: a late or repeated fast
+                    // retransmit (it rewinds nothing).
+                    f.stats.fast_retransmits += 1;
+                    f.stats.fast_retransmits_unarmed += 1;
                 } else {
                     if armed.is_some() {
                         f.stats.fast_retransmits_missed += 1;
@@ -931,6 +999,9 @@ impl Sniffer {
                     f.rls = Some(s.seq);
                 }
                 f.rto.on_retransmit();
+            } else if !kernel && f.snd_una.is_some_and(|u| seq_lt(u, s.seq)) && Some(s.seq) != f.rls
+            {
+                f.stats.hole_retransmits += 1;
             }
             // Segments sent again give no RTT sample (Karn).
             for u in f.unacked.iter_mut() {
@@ -1002,6 +1073,7 @@ impl Sniffer {
             }
             if f.snd_una.is_none_or(|u| seq_lt(u, ack)) {
                 f.snd_una = Some(ack);
+                f.progress_at = Some(now);
                 f.fast_armed = None;
                 f.rto.on_ack(now, ack);
                 while let Some(&(end, sent, again)) = f.unacked.front() {
@@ -1027,12 +1099,18 @@ impl Sniffer {
             f.rcv_nxt = Some(end);
         } else if s.payload > 0 {
             f.stats.data_segments_in += 1;
+            if std::mem::take(&mut f.ooo_pending) {
+                f.stats.ooo_unanswered_in += 1;
+            }
             match f.rcv_nxt {
                 Some(next) if !seq_lt(next, end) => {
                     f.stats.dup_segments_in += 1;
                     f.stats.dup_bytes_in += s.payload as u64;
                 }
-                Some(next) if seq_lt(next, start) => f.stats.ooo_segments_in += 1,
+                Some(next) if seq_lt(next, start) => {
+                    f.stats.ooo_segments_in += 1;
+                    f.ooo_pending = true;
+                }
                 _ => f.rcv_nxt = Some(end),
             }
         }
@@ -1162,6 +1240,9 @@ mod tests {
                 pass(&mut snd, &mut rcv, $p, $from_sender)
             };
         }
+        let t0 = Instant::now();
+        snd.set_now(t0);
+        rcv.set_now(t0);
         both!(tcp(1, 2, 99, None, SYN, 0), true);
         both!(tcp(2, 1, 499, Some(100), SYN, 0), false);
         // Five segments of 100 bytes; the first is lost.
@@ -1184,6 +1265,8 @@ mod tests {
         snd.outbound(&tcp(1, 2, 600, Some(500), 0, 100));
         both!(tcp(1, 2, 700, Some(500), 0, 100), true);
         both!(tcp(2, 1, 500, Some(600), 0, 0), false);
+        snd.set_now(t0 + Duration::from_millis(1200));
+        rcv.set_now(t0 + Duration::from_millis(1200));
         both!(tcp(1, 2, 600, Some(500), 0, 100), true);
         both!(tcp(2, 1, 500, Some(800), 0, 0), false);
         both!(tcp(1, 2, 700, Some(500), 0, 100), true);
@@ -1205,7 +1288,7 @@ mod tests {
 
         // A third loss: three duplicate ACKs, but no fast retransmit (the
         // device refused it); the timeout resends 1.2 s later.
-        let t = Instant::now();
+        let t = t0 + Duration::from_millis(2000);
         snd.set_now(t);
         for i in 0..4 {
             snd.outbound(&tcp(1, 2, 800 + i * 100, Some(500), 0, 100));
@@ -1223,11 +1306,66 @@ mod tests {
     }
 
     #[test]
+    fn sniffer_with_sack_recovery_and_a_lower_min_rto() {
+        const SYN: u8 = 0x02;
+        let min_rto = Some(Duration::from_millis(200));
+        let (mut snd, mut rcv) = (Sniffer::default().with_min_rto(min_rto), Sniffer::default());
+        let t0 = Instant::now();
+        let at = |ms: u64| t0 + Duration::from_millis(ms);
+        snd.set_now(t0);
+        rcv.set_now(t0);
+        snd.outbound(&tcp(1, 2, 99, None, SYN, 0));
+        rcv.inbound(&tcp(1, 2, 99, None, SYN, 0));
+        rcv.outbound(&tcp(2, 1, 499, Some(100), SYN, 0));
+        snd.inbound(&tcp(2, 1, 499, Some(100), SYN, 0));
+        // Eight segments; the first and the fourth are lost. The receiver
+        // answers the first out-of-order segment and discards the next
+        // one without an answer (its assembler is full).
+        for i in 0..8 {
+            snd.outbound(&tcp(1, 2, 100 + i * 100, Some(500), 0, 100));
+        }
+        rcv.inbound(&tcp(1, 2, 200, Some(500), 0, 100));
+        rcv.outbound(&tcp(2, 1, 500, Some(100), 0, 0));
+        rcv.inbound(&tcp(1, 2, 300, Some(500), 0, 100));
+        rcv.inbound(&tcp(1, 2, 500, Some(500), 0, 100));
+        rcv.outbound(&tcp(2, 1, 500, Some(100), 0, 0));
+        for _ in 0..4 {
+            snd.inbound(&tcp(2, 1, 500, Some(100), 0, 0));
+        }
+        // The fast retransmit and the hole SACK reported.
+        snd.set_now(at(10));
+        snd.outbound(&tcp(1, 2, 100, Some(500), 0, 100));
+        snd.outbound(&tcp(1, 2, 400, Some(500), 0, 100));
+        // The retransmission is lost too; SACK recovery resends it within
+        // a round trip, without three new duplicate ACKs.
+        snd.set_now(at(120));
+        snd.outbound(&tcp(1, 2, 100, Some(500), 0, 100));
+        // That one arrives; the hole's retransmission does not, and the
+        // timeout resends it 250 ms after the last progress.
+        snd.inbound(&tcp(2, 1, 500, Some(400), 0, 0));
+        snd.set_now(at(370));
+        snd.outbound(&tcp(1, 2, 400, Some(500), 0, 100));
+        let s = snd.flow(1001, 1002).unwrap();
+        assert_eq!(
+            (s.fast_retransmits, s.fast_retransmits_unarmed, s.rto_events),
+            (2, 1, 1)
+        );
+        assert_eq!((s.retransmits, s.hole_retransmits), (4, 1));
+        // The emulated RTO: the handshake's sample (0 ms) gives the minimum,
+        // doubled by the timeout.
+        assert_eq!(s.rto_ms, Some(400.0));
+        let r = rcv.flow(1002, 1001).unwrap();
+        assert_eq!((r.ooo_segments_in, r.ooo_unanswered_in), (3, 1));
+    }
+
+    #[test]
     fn sniffer_rules_of_081() {
         const SYN: u8 = 0x02;
         let mut v081 = Sniffer::new(TcpStack::V081);
         let mut v014 = Sniffer::default();
-        for s in [&mut v081, &mut v014] {
+        let t0 = Instant::now();
+        for (i, s) in [&mut v081, &mut v014].into_iter().enumerate() {
+            s.set_now(t0);
             s.outbound(&tcp(1, 2, 99, None, SYN, 0));
             s.inbound(&tcp(2, 1, 499, Some(100), SYN, 0));
             for i in 0..5 {
@@ -1239,7 +1377,11 @@ mod tests {
                 p[34..36].copy_from_slice(&(900 - w * 100).to_be_bytes());
                 s.inbound(&p);
             }
-            // The first segment again, then (0.8.1 rewinds) the second.
+            // The first segment again (from 0.14 a second later, as its
+            // timeout would be), then (0.8.1 rewinds) the second.
+            if i == 1 {
+                s.set_now(t0 + Duration::from_millis(1000));
+            }
             s.outbound(&tcp(1, 2, 100, Some(500), 0, 100));
             s.outbound(&tcp(1, 2, 200, Some(500), 0, 100));
         }

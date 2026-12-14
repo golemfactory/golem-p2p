@@ -1,9 +1,10 @@
 //! QUIC settings that decide how fast one connection can go on a long path:
-//! flow-control windows and congestion control. See [`TransportTuning`].
+//! flow-control windows and congestion control, and the buffers and path
+//! MTU of QUIC datagrams. See [`TransportTuning`].
 
 use std::sync::Arc;
 
-use iroh::endpoint::{QuicTransportConfigBuilder, VarInt};
+use iroh::endpoint::{MtuDiscoveryConfig, QuicTransportConfigBuilder, VarInt};
 use noq_proto::congestion::{Bbr3Config, ControllerFactory, CubicConfig, NewRenoConfig};
 
 /// The QUIC flow-control and congestion settings of an endpoint's
@@ -104,6 +105,31 @@ pub struct TransportTuning {
     /// start doubles the window once per round trip) at the risk of a burst
     /// of losses on a slow path.
     pub initial_window: Option<u64>,
+    /// Sending direction, QUIC datagrams: bytes of datagrams this endpoint
+    /// holds before QUIC sends them. When it is full, a new datagram makes
+    /// QUIC drop the oldest ones. `None` (the default): QUIC's own, 1 MiB.
+    pub datagram_send_buffer: Option<usize>,
+    /// Receiving direction, QUIC datagrams: bytes of received datagrams the
+    /// application has not read yet; when it is full the oldest are
+    /// dropped. It is also the largest datagram the peer may send. `None`
+    /// (the default): QUIC's own, 1 250 000.
+    pub datagram_receive_buffer: Option<usize>,
+    /// Path MTU: the UDP payload size a new path starts with, before MTU
+    /// discovery. At least 1200 (QUIC clamps lower values). `None` (the
+    /// default): QUIC's own, 1200.
+    pub initial_mtu: Option<u16>,
+    /// Path MTU: the UDP payload size the path is known to carry. QUIC never
+    /// goes below it: its black-hole detection lowers the MTU to this value
+    /// after repeated losses of large packets only, so setting it to the
+    /// path's MTU turns that lowering off (QUIC has no other switch for
+    /// it). A value the path does not carry loses every packet above it for
+    /// good. At least 1200 (QUIC clamps lower values). `None` (the
+    /// default): QUIC's own, 1200.
+    pub min_mtu: Option<u16>,
+    /// Path MTU: the largest UDP payload size MTU discovery tries. `None`
+    /// (the default): QUIC's own, 1452 (an IPv4 path of 1500 bytes; 1432 of
+    /// UDP payload on IPv6).
+    pub mtu_upper_bound: Option<u16>,
 }
 
 /// The congestion controllers of iroh's QUIC implementation (noq).
@@ -135,6 +161,11 @@ impl Default for TransportTuning {
             send_window: DEFAULT_SEND_WINDOW,
             congestion_controller: CongestionController::Cubic,
             initial_window: None,
+            datagram_send_buffer: None,
+            datagram_receive_buffer: None,
+            initial_mtu: None,
+            min_mtu: None,
+            mtu_upper_bound: None,
         }
     }
 }
@@ -154,6 +185,25 @@ impl TransportTuning {
             || self.initial_window.is_some()
         {
             b = b.congestion_controller_factory(self.controller_factory());
+        }
+        // The datagram and MTU settings only when set: `None` keeps QUIC's
+        // own values.
+        if let Some(v) = self.datagram_send_buffer {
+            b = b.datagram_send_buffer_size(v);
+        }
+        if let Some(v) = self.datagram_receive_buffer {
+            b = b.datagram_receive_buffer_size(Some(v));
+        }
+        if let Some(v) = self.initial_mtu {
+            b = b.initial_mtu(v);
+        }
+        if let Some(v) = self.min_mtu {
+            b = b.min_mtu(v);
+        }
+        if let Some(v) = self.mtu_upper_bound {
+            let mut d = MtuDiscoveryConfig::default();
+            d.upper_bound(v);
+            b = b.mtu_discovery_config(Some(d));
         }
         b
     }
@@ -238,5 +288,44 @@ mod tests {
             cfg.contains(&format!("receive_window: {}", VarInt::MAX)),
             "{cfg}"
         );
+    }
+
+    #[test]
+    fn datagram_and_mtu_settings_are_applied() {
+        let plain = format!("{:?}", base().build());
+        // QUIC's own values, which the documentation gives.
+        for v in [
+            "initial_mtu: 1200",
+            "min_mtu: 1200",
+            "upper_bound: 1452",
+            "datagram_receive_buffer_size: Some(1250000)",
+            "datagram_send_buffer_size: 1048576",
+        ] {
+            assert!(plain.contains(v), "{v}: {plain}");
+        }
+        let t = TransportTuning {
+            datagram_send_buffer: Some(4 << 20),
+            datagram_receive_buffer: Some(8 << 20),
+            initial_mtu: Some(1400),
+            min_mtu: Some(1300),
+            mtu_upper_bound: Some(8952),
+            ..TransportTuning::default()
+        };
+        let cfg = format!("{:?}", t.apply(base()).build());
+        for v in [
+            "initial_mtu: 1400",
+            "min_mtu: 1300",
+            "upper_bound: 8952",
+            &format!("datagram_receive_buffer_size: Some({})", 8 << 20),
+            &format!("datagram_send_buffer_size: {}", 4 << 20),
+        ] {
+            assert!(cfg.contains(v), "{v}: {cfg}");
+        }
+        // Only the bound of MTU discovery changes.
+        let bound = TransportTuning {
+            mtu_upper_bound: Some(1452),
+            ..TransportTuning::default()
+        };
+        assert_eq!(plain, format!("{:?}", bound.apply(base()).build()));
     }
 }

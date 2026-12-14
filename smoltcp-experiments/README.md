@@ -186,6 +186,28 @@ the first packet either node sends to the other.
   byte limit counts packets of the MTU) is dropped, as by a device queue,
   and the stack is never refused. TCP sees those drops as loss.
 
+Settings of the datagram carriers (`docs/datagram-carrier.md` measures
+them):
+
+* `carrier.mtu = "initial"` (the default) sizes the interface as above;
+  `"path"` waits after the handshake until QUIC's path MTU discovery has
+  settled (no change for 1 s or ten round trips, at most 20 s) and sets the
+  MTU one byte below the largest datagram then accepted. Black-hole
+  detection can later lower QUIC's limit below that MTU.
+* `carrier.oversized = "drop"` (the default) drops a packet larger than the
+  current datagram limit (`too_large`); `"stream"` sends it on a QUIC stream
+  of the same connection instead (length-prefixed, opened on demand,
+  `streamed`), so that TCP's segments still arrive after the limit fell. A
+  send QUIC refuses as too large because the limit fell while the packet
+  waited for room is counted in `mtu_falls` and handled the same way.
+* `carrier.read-rate = "200mbit"`: the receiving carrier reads datagrams
+  from QUIC no faster than this, a slow consumer, so that QUIC's receive
+  buffer (`quic.datagram-receive-buffer`) fills and drops.
+* `network.mtu` sets the links' IP MTU (larger packets are dropped,
+  `mtu_exceeded`), `network.mtu-step = { at = "8s", mtu = 1400 }` (`pair`
+  only) changes it during the run, counted from the start of the
+  simulator.
+
 Both datagram carriers sample their counters every millisecond and report
 how long the packets waited: in the carrier (its queue, and the writer
 waiting for room in QUIC's send buffer) and in QUIC's send buffer until
@@ -350,6 +372,8 @@ jitter = "0ms"
 hosts = 2             # star; dumbbell: clients = 1, servers = 1
 workers = 2           # simulator threads
 spin-us = 0           # simulator spin before a packet is due (0: sleep only)
+mtu = 1500            # IP MTU of the links
+# mtu-step = { at = "8s", mtu = 1400 }   # pair: the MTU changes at 8 s
 
 [tcp]                 # all nodes
 stack = "0.14"        # "0.14", "0.8.1" (smoltcp) or "kernel" (Linux)
@@ -361,11 +385,16 @@ nagle = true
 ack-delay = "10ms"    # or "off"
 # poll-tick = "250ms" # poll on packets and this tick, not smoltcp's timers
 checksums = true
+# sack-recovery = true  # the patched build only (patches/)
+# min-rto = "200ms"     # the patched build only: smoltcp's minimum RTO
 
 [carrier]
 kind = "stream"       # "stream", "stream-drop", "datagram", "datagram-drop"
 queue = "256KiB"      # per pair and direction: bytes or packets ("1024p")
 lanes = 1             # streams per pair, or "per-connection"
+mtu = "initial"       # datagram carriers: or "path"
+oversized = "drop"    # datagram carriers: or "stream"
+# read-rate = "200mbit" # datagram carriers: a slow reader
 
 [quic]                # golem-p2p TransportTuning of all nodes
 stream-window = "1250kB"
@@ -373,6 +402,11 @@ conn-window = "16MiB"   # default: no connection limit
 send-window = "10MB"
 cc = "cubic"            # "cubic", "new-reno", "bbr"
 initial-window = 12000
+datagram-send-buffer = "1MiB"        # QUIC's datagram buffers
+datagram-receive-buffer = "1250000"
+initial-mtu = 1200      # QUIC's MTU: the first, the least (also turns
+min-mtu = 1200          # black-hole detection off up to this size) and
+mtu-upper-bound = 1452  # the most path MTU discovery tries
 
 [run]
 threads = 4           # tokio worker threads
@@ -486,13 +520,23 @@ without data that repeats the previous acknowledgement while data is
 outstanding, and (0.14 only) the same window; a retransmission of the first
 unacknowledged segment within 100 ms of the third duplicate ACK is a fast
 retransmit, any other one a timeout (after which smoltcp resends everything
-outstanding; 0.8.1 does the same after a fast retransmit); a third
+outstanding; 0.8.1 does the same after a fast retransmit); on 0.14 a
+retransmission of the first unacknowledged segment that comes less than
+0.9 times the minimum RTO (1 s, or `tcp.min-rto`) after the last progress
+cannot be a timeout either and counts as a fast retransmit
+(`fast_retransmits_unarmed`: one the duplicate ACKs did not announce, as
+the SACK-recovery patch sends them), and a retransmission above the first
+unacknowledged segment that does not continue the previous one fills a
+hole (`hole_retransmits`); the receiver counts data segments that arrived
+while an out-of-order segment was still unanswered by any ACK
+(`ooo_unanswered_in`: smoltcp sends no ACK for an out-of-order segment it
+has no room to hold, as with all its out-of-order ranges in use); a third
 duplicate ACK followed by a timeout instead is a missed fast retransmit
 (smoltcp 0.14 drops a fast retransmit that the device refuses to take at
 that moment, a full carrier queue; 0.8.1 replaces it by its retransmission
 timer when it can send new data first). The RTO is emulated from the same
 round-trip samples smoltcp takes, with the version's estimator (0.14: RFC
-6298, 1 to 60 s, doubled on each timeout; 0.8.1: 700 ms before the first
+6298, 1 s (or `tcp.min-rto`) to 60 s, doubled on each timeout; 0.8.1: 700 ms before the first
 sample, then 10 ms to 10 s, not doubled). The largest data in flight stands in for the
 congestion window.
 
@@ -542,6 +586,18 @@ assembler fix, `shipped-fixes` and `patched-fixes` with those two and the
 retransmit fix (`patches/README.md`).
 An interrupted table resumes where it stopped. The tables take between 5
 minutes (G) and an hour and a half (B).
+
+`docs/datagram-carrier.md` has one TCP connection on the datagram carrier
+with smoltcp 0.14, no congestion control of its own, the carrier's
+back-pressure, 32 assembler segments and the SACK-recovery patch (build
+`smol`, from `patches/`), against the stream carrier (build `patched`):
+tables `DR` (round trip), `DW` (TCP buffer), `DM` (MTU), `DT` (minimum
+RTO), `DB` (QUIC's datagram buffers, the carrier queue, a slow reader),
+`DL` (link rate and queue), `DX` (60 s), `DS` (time to deliver a size),
+`DA` (direction, delayed ACK), `DZ` (random loss, Cubic and BBR), `DO` (the
+first version of the patch, build `smolorig`) and `DY` (experiments
+against the starting burst). The columns of that document are in
+`matrix.py` (`summary ... steady avg hole_retx ooo_unans ...`).
 
 `docs/kernel-tcp-over-quic.md` has the kernel's TCP on one or both ends
 (tables `KD`, `KC`, `K1` to `K8` and `K3L`; `KD` is the datagram carrier

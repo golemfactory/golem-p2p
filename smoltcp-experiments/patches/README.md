@@ -27,9 +27,23 @@ here. Nothing here is used by a normal build.
   and add the feature `assembler-max-segment-count-32` to the smoltcp
   dependency of `smoltcp-experiments`.
 
-* `add-smoltcp-settings.py TREE`: adds the settings `tcp.sack-recovery` and
-  `tcp.min-rto` to the tool in the copy `TREE`, for the build with the
-  patched smoltcp.
+* `smoltcp-0.14.0-sack-recovery-2.diff`: the same, reviewed and corrected
+  (`docs/datagram-carrier.md`, section 9): the reported ranges are
+  forgotten when the receiver discards data it reported (reneging), a
+  refused fast retransmit is dropped once the ACK passes it and the
+  retransmission timer re-armed, retransmitted segments stop where
+  reported data starts, retransmitted holes give no RTT sample, ranges
+  beyond the sent data are cut, a hole is resent once per recovery, and a
+  lost retransmission of the first missing segment is resent when data
+  sent after it is reported. Nine tests added; applied the same way, on
+  the same commit, instead of the first version. The D tables of
+  `matrix.py` use it (build `smol`); table `DO` the first version (build
+  `smolorig`).
+
+* `add-smoltcp-settings.py TREE`: switches on the settings
+  `tcp.sack-recovery` and `tcp.min-rto` of the tool in the copy `TREE`
+  (they exist in every build but are refused unless the build has the
+  patched smoltcp), for the build with the patched smoltcp.
 
 * `ya-smoltcp-0.1.0-timer-fix.diff`: `ya-smoltcp` 0.1.0 (smoltcp 0.8.1, the
   fork yagna's VPN links) with the retransmission timer kept running until
@@ -69,6 +83,7 @@ here. Nothing here is used by a normal build.
 
 Pass the binaries of the copies to `matrix.py` as `--bin patched=...`,
 `--bin asm32=...` (only the 32-segment feature), `--bin smol=...`, `--bin
+smolorig=...` (the first version of the SACK patch), `--bin
 shipped-timerfix=...` and `--bin patched-timerfix=...` (the timer fix
 without and with the noq-proto patch), `--bin shipped-asmfix=...` and
 `--bin patched-asmfix=...` (the assembler fix), `--bin shipped-fixes=...`

@@ -41,12 +41,12 @@ use serde_json::{Value, json};
 use tokio::sync::{oneshot, watch};
 
 use crate::{
-    carrier::{CarrierStats, NodeShared},
+    carrier::{CarrierStats, DatagramOptions, NodeShared, datagram_margin},
     kernel::{self, KernelTcp},
     link::FlowStats,
     report::round,
     router::{self, ConnOutcome, ConnPlan, Meter, NodeOutcome, NodePlan, Work},
-    scenario::{Dir, Kind, Lanes, Scenario, TcpStack},
+    scenario::{Dir, Kind, Lanes, MtuPolicy, Oversized, Scenario, TcpStack},
 };
 
 /// Arguments of `sim`.
@@ -279,8 +279,15 @@ struct QuicSampled {
     rtt_min_ms: f64,
     rtt_max_ms: f64,
     rtt_mean_ms: f64,
+    rtt_p50_ms: f64,
+    rtt_p99_ms: f64,
     cwnd_max: u64,
     samples: u64,
+    /// The path MTU (UDP payload) over the run: least and most, and each
+    /// change (seconds since the start, new MTU; the first 20).
+    mtu_min: u16,
+    mtu_max: u16,
+    mtu_changes: Vec<(f64, u16)>,
 }
 
 #[derive(Debug, Default)]
@@ -288,8 +295,37 @@ struct QuicAgg {
     rtt_min: f64,
     rtt_max: f64,
     rtt_sum: f64,
+    rtts: Vec<f64>,
     cwnd_max: u64,
     n: u64,
+    mtu_min: u16,
+    mtu_max: u16,
+    mtu_last: u16,
+    mtu_changes: Vec<(f64, u16)>,
+}
+
+impl QuicAgg {
+    fn summary(&self) -> QuicSampled {
+        let mut r = self.rtts.clone();
+        r.sort_by(f64::total_cmp);
+        let q = |f: f64| {
+            r.get(((r.len() as f64 * f).ceil() as usize).saturating_sub(1))
+                .copied()
+                .unwrap_or(0.0)
+        };
+        QuicSampled {
+            rtt_min_ms: round(self.rtt_min, 2),
+            rtt_max_ms: round(self.rtt_max, 2),
+            rtt_mean_ms: round(self.rtt_sum / self.n.max(1) as f64, 2),
+            rtt_p50_ms: round(q(0.5), 2),
+            rtt_p99_ms: round(q(0.99), 2),
+            cwnd_max: self.cwnd_max,
+            samples: self.n,
+            mtu_min: self.mtu_min,
+            mtu_max: self.mtu_max,
+            mtu_changes: self.mtu_changes.clone(),
+        }
+    }
 }
 
 /// Samples the receive meter and QUIC's RTT and window until `stop`.
@@ -314,10 +350,8 @@ async fn sample(
             _ = stop.changed() => {}
         }
         let now = Instant::now();
-        tl.samples.push((
-            now.saturating_duration_since(t0).as_secs_f64(),
-            read(&meter),
-        ));
+        let t = now.saturating_duration_since(t0).as_secs_f64();
+        tl.samples.push((t, read(&meter)));
         {
             let mut agg = agg.lock().expect("poisoned");
             for (i, n) in nodes.iter().enumerate() {
@@ -332,7 +366,18 @@ async fn sample(
                     }
                     a.rtt_max = a.rtt_max.max(q.rtt_ms);
                     a.rtt_sum += q.rtt_ms;
+                    if a.rtts.len() < 100_000 {
+                        a.rtts.push(q.rtt_ms);
+                    }
                     a.cwnd_max = a.cwnd_max.max(q.cwnd);
+                    if a.n == 0 {
+                        (a.mtu_min, a.mtu_max) = (q.mtu, q.mtu);
+                    } else if q.mtu != a.mtu_last && a.mtu_changes.len() < 20 {
+                        a.mtu_changes.push((round(t, 3), q.mtu));
+                    }
+                    a.mtu_min = a.mtu_min.min(q.mtu);
+                    a.mtu_max = a.mtu_max.max(q.mtu);
+                    a.mtu_last = q.mtu;
                     a.n += 1;
                 }
             }
@@ -340,6 +385,42 @@ async fn sample(
         if *stop.borrow() {
             return tl;
         }
+    }
+}
+
+/// Waits until the path MTU of every pair's connection, both ways, has
+/// stayed the same for a second and for ten round trips, at most 20 s.
+async fn settle_mtu(nodes: &[SimNode], pairs: &BTreeSet<(usize, usize)>, ids: &[NodeId]) {
+    let conns: Vec<_> = pairs
+        .iter()
+        .flat_map(|&(a, b)| [(a, b), (b, a)])
+        .filter_map(|(from, to)| {
+            nodes[from]
+                .endpoint()
+                .connections()
+                .into_iter()
+                .find(|c| c.peer().contains(&ids[to]))
+        })
+        .collect();
+    let deadline = Instant::now() + Duration::from_secs(20);
+    let mut last: Vec<u16> = Vec::new();
+    let mut since = Instant::now();
+    while Instant::now() < deadline {
+        let q: Vec<QuicStats> = conns
+            .iter()
+            .map(|c| QuicStats::of(c.iroh_connection()))
+            .collect();
+        let now: Vec<u16> = q.iter().map(|q| q.mtu).collect();
+        if now != last {
+            last = now;
+            since = Instant::now();
+        }
+        let rtt = q.iter().map(|q| q.rtt_ms).fold(0.0, f64::max);
+        let quiet = Duration::from_secs(1).max(Duration::from_secs_f64(rtt * 10.0 / 1e3));
+        if since.elapsed() >= quiet {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(20)).await;
     }
 }
 
@@ -519,44 +600,63 @@ async fn run_bound(
     let handshake_s = handshake_start.elapsed().as_secs_f64();
 
     // The interface MTU: the scenario's, and with datagrams at most the
-    // largest datagram at QUIC's initial path MTU (1200 bytes; path MTU
+    // largest datagram at a path MTU of `min` (`carrier.mtu = "initial"`:
+    // the initial MTU, 1200 bytes of UDP payload by default; path MTU
     // discovery may raise the limit later and black-hole detection lower it
-    // back to that floor, never below), less one byte: when black-hole
-    // detection lowers the MTU, noq-proto drops every queued datagram that
-    // is not strictly smaller than the new limit (`drop_oversized`), so
-    // datagrams of exactly the floor would all be lost (up to its whole
-    // 1 MiB send buffer at once).
+    // back to `quic.min-mtu`, never below) or at the MTU discovery settled
+    // on (`"path"`), less one byte: when black-hole detection lowers the
+    // MTU, noq-proto drops every queued datagram that is not strictly
+    // smaller than the new limit (`drop_oversized`), so datagrams of exactly
+    // the floor would all be lost (up to its whole send buffer at once).
     let mut mtu = sc.tcp.mtu;
     let mut dgram_info = Vec::new();
     if datagram {
+        let settle_start = Instant::now();
+        if sc.carrier.mtu == MtuPolicy::Path {
+            settle_mtu(nodes, &pairs, &ids).await;
+        }
+        let settle_s = settle_start.elapsed().as_secs_f64();
         for &(a, b) in &pairs {
-            let c = nodes[a]
-                .endpoint()
-                .connections()
-                .into_iter()
-                .find(|c| c.peer().contains(&ids[b]))
-                .ok_or_else(|| anyhow::anyhow!("no connection after connecting"))?;
-            let ic = c.iroh_connection();
-            let max = ic
-                .max_datagram_size()
-                .ok_or_else(|| anyhow::anyhow!("the peer does not accept datagrams"))?;
-            let path_mtu = usize::from(QuicStats::of(ic).mtu);
-            let floor = max
-                .saturating_sub(path_mtu.saturating_sub(1200))
+            for (from, to) in [(a, b), (b, a)] {
+                let c = nodes[from]
+                    .endpoint()
+                    .connections()
+                    .into_iter()
+                    .find(|c| c.peer().contains(&ids[to]))
+                    .ok_or_else(|| anyhow::anyhow!("no connection after connecting"))?;
+                let ic = c.iroh_connection();
+                let max = ic
+                    .max_datagram_size()
+                    .ok_or_else(|| anyhow::anyhow!("the peer does not accept datagrams"))?;
+                let path_mtu = usize::from(QuicStats::of(ic).mtu);
+                let min = usize::from(sc.tuning(from)?.initial_mtu.unwrap_or(1200).max(1200));
+                let floor = match sc.carrier.mtu {
+                    MtuPolicy::Initial => max.saturating_sub(path_mtu.saturating_sub(min)),
+                    MtuPolicy::Path => max,
+                }
                 .saturating_sub(1);
-            dgram_info.push(json!({
-                "pair": [sc.nodes[a].name, sc.nodes[b].name],
-                "max_datagram_size": max,
-                "path_mtu": path_mtu,
-                "floor": floor,
-            }));
-            mtu = mtu.min(floor);
+                dgram_info.push(json!({
+                    "pair": [sc.nodes[from].name, sc.nodes[to].name],
+                    "policy": sc.carrier.mtu,
+                    "max_datagram_size": max,
+                    "path_mtu": path_mtu,
+                    "floor": floor,
+                    "settle_s": round(settle_s, 3),
+                }));
+                mtu = mtu.min(floor);
+            }
         }
     }
 
     // Carriers and stacks.
     let limit = sc.carrier.limit()?;
     for (i, n) in nodes.iter().enumerate() {
+        let send_buffer = sc.tuning(i)?.datagram_send_buffer.unwrap_or(1 << 20);
+        let dgram = DatagramOptions {
+            margin: datagram_margin(send_buffer),
+            oversized: sc.carrier.oversized,
+            read_rate: sc.carrier.read_rate()?,
+        };
         let s = NodeShared::new(
             i,
             n.endpoint().clone(),
@@ -564,10 +664,12 @@ async fn run_bound(
             sc.carrier.kind,
             limit,
             mtu,
+            dgram,
         );
         if datagram {
             s.start_datagram_readers();
-        } else {
+        }
+        if !datagram || sc.carrier.oversized == Oversized::Stream {
             s.start_accepting();
         }
         shared.push(s);
@@ -676,13 +778,7 @@ async fn run_bound(
             };
             let ic = c.iroh_connection();
             let st = ic.stats();
-            let sampled = agg.get(&(me, c.stable_id())).map(|a| QuicSampled {
-                rtt_min_ms: round(a.rtt_min, 2),
-                rtt_max_ms: round(a.rtt_max, 2),
-                rtt_mean_ms: round(a.rtt_sum / a.n.max(1) as f64, 2),
-                cwnd_max: a.cwnd_max,
-                samples: a.n,
-            });
+            let sampled = agg.get(&(me, c.stable_id())).map(QuicAgg::summary);
             let carrier = shared[me]
                 .links()
                 .iter()

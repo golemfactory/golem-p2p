@@ -14,7 +14,12 @@ use std::{
 use anyhow::{Context as _, anyhow, bail, ensure};
 use golem_p2p::{CongestionController, TransportTuning};
 use golem_p2p_sim::{
-    gns::core::{LinkOverrides, NodeKind, QueueLimit, Selector, Topology, units},
+    gns::core::{
+        LinkOverrides, NodeKind, QueueLimit, Selector, Topology,
+        timeline::{Event, EventAction, Target},
+        topology::TopologyBuilder,
+        units,
+    },
     topology,
 };
 use serde::{Deserialize, Deserializer, Serialize, de};
@@ -89,6 +94,24 @@ pub struct Network {
     /// spins, microseconds (0: never spins).
     #[serde(default)]
     pub spin_us: u64,
+    /// IP MTU of those links: larger packets are dropped (`mtu_exceeded`).
+    /// Default: the simulator's, 1500.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu: Option<u32>,
+    /// `pair` only: the link's MTU changes to `mtu` at `at` (from the start
+    /// of the simulator, before the connections and the MTU discovery of
+    /// `carrier.mtu = "path"`), e.g. `{ at = "8s", mtu = 1400 }`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu_step: Option<MtuStep>,
+}
+
+/// A change of a link's MTU during the run.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MtuStep {
+    #[serde(with = "duration_str")]
+    pub at: Duration,
+    pub mtu: u32,
 }
 
 /// A loss model of the scenario's links.
@@ -155,6 +178,16 @@ pub struct Tcp {
     /// and checksum settings are smoltcp's only (the kernel's buffers are
     /// the namespace's `net.ipv4.tcp_rmem` and `tcp_wmem`).
     pub stack: TcpStack,
+    /// SACK-based loss recovery (`Socket::set_sack_recovery`): every hole
+    /// the receiver reports is sent again at once, not only the first
+    /// unacknowledged segment. smoltcp 0.14 with the SACK-recovery patch
+    /// only (`patches/`, `router::SMOLTCP_PATCHED`).
+    pub sack_recovery: bool,
+    /// Lower bound of the retransmission timeout (`Socket::set_min_rto`;
+    /// smoltcp's own is 1 s), e.g. `"200ms"`. The patched smoltcp only, as
+    /// `sack-recovery`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_rto: Option<String>,
 }
 
 impl Default for Tcp {
@@ -170,6 +203,8 @@ impl Default for Tcp {
             poll_tick: None,
             checksums: true,
             stack: TcpStack::V014,
+            sack_recovery: false,
+            min_rto: None,
         }
     }
 }
@@ -249,6 +284,11 @@ impl Tcp {
         Ok(Some(parse_duration(&self.ack_delay)?))
     }
 
+    /// `min-rto`, if set.
+    pub fn min_rto(&self) -> anyhow::Result<Option<Duration>> {
+        self.min_rto.as_deref().map(parse_duration).transpose()
+    }
+
     pub fn poll_tick(&self) -> anyhow::Result<Option<Duration>> {
         let Some(t) = &self.poll_tick else {
             return Ok(None);
@@ -284,6 +324,19 @@ impl Tcp {
         }
         self.ack_delay()?;
         self.poll_tick()?;
+        if self.sack_recovery || self.min_rto.is_some() {
+            ensure!(
+                crate::router::SMOLTCP_PATCHED && self.stack == TcpStack::V014,
+                "tcp.sack-recovery and tcp.min-rto need smoltcp 0.14 with the SACK-recovery \
+                 patch (a build made as smoltcp-experiments/patches/README.md says)"
+            );
+        }
+        if let Some(d) = self.min_rto()? {
+            ensure!(
+                (Duration::from_millis(1)..=Duration::from_secs(60)).contains(&d),
+                "tcp.min-rto must be 1 ms to 60 s"
+            );
+        }
         Ok(())
     }
 }
@@ -369,6 +422,16 @@ pub struct CarrierConfig {
     /// Streams per pair (stream carriers only).
     #[serde(default = "one_lane")]
     pub lanes: Lanes,
+    /// Datagram carriers: the interfaces' IP MTU (never above `tcp.mtu`).
+    pub mtu: MtuPolicy,
+    /// Datagram carriers: a packet larger than QUIC's datagram limit at the
+    /// moment it is sent (after QUIC lowered the path MTU) is dropped, or
+    /// sent on a stream of the same connection.
+    pub oversized: Oversized,
+    /// Datagram carriers: the most the reader takes from QUIC, per second
+    /// (`"100mbit"`; a slow reader). Default: as fast as the stack takes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_rate: Option<String>,
 }
 
 impl Default for CarrierConfig {
@@ -377,8 +440,41 @@ impl Default for CarrierConfig {
             kind: CarrierKind::Stream,
             queue: None,
             lanes: Lanes::Fixed(1),
+            mtu: MtuPolicy::Initial,
+            oversized: Oversized::Drop,
+            read_rate: None,
         }
     }
+}
+
+/// The datagram carriers' choice of the interfaces' IP MTU, in bytes of the
+/// largest QUIC datagram less one (QUIC drops a queued datagram that is not
+/// strictly smaller than a new, lower limit). Written `"initial"` or
+/// `"path"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum MtuPolicy {
+    /// The largest datagram at QUIC's initial path MTU (1200 bytes of UDP
+    /// payload, or `quic.initial-mtu`): datagrams that fit the smallest MTU
+    /// QUIC ever uses (`quic.min-mtu`), so they always fit.
+    #[default]
+    Initial,
+    /// The largest datagram once MTU discovery has settled, before the
+    /// transfers start: datagrams that stop fitting when QUIC lowers the
+    /// MTU again (see `oversized`).
+    Path,
+}
+
+/// What a datagram carrier does with a packet that no longer fits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Oversized {
+    /// Drop it (TCP repairs the loss).
+    #[default]
+    Drop,
+    /// Send it on a QUIC stream of the same connection (opened when first
+    /// needed; the peer reads it like a stream carrier's).
+    Stream,
 }
 
 /// A queue limit of the carrier.
@@ -390,6 +486,17 @@ pub enum Limit {
 }
 
 impl CarrierConfig {
+    /// `read-rate` in bytes per second, if set.
+    pub fn read_rate(&self) -> anyhow::Result<Option<u64>> {
+        let Some(r) = &self.read_rate else {
+            return Ok(None);
+        };
+        match units::parse_rate(r).map_err(anyhow::Error::msg)? {
+            units::Rate::Bps(b) => Ok(Some((b / 8).max(1))),
+            units::Rate::Unlimited => Ok(None),
+        }
+    }
+
     pub fn limit(&self) -> anyhow::Result<Limit> {
         let s = match (&self.queue, self.kind) {
             (Some(q), _) => q.clone(),
@@ -436,6 +543,29 @@ pub struct Quic {
         skip_serializing_if = "Option::is_none"
     )]
     pub initial_window: Option<u64>,
+    /// QUIC's datagram send and receive buffers (default 1 MiB and
+    /// 1.25 MB).
+    #[serde(
+        default,
+        with = "opt_size_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub datagram_send_buffer: Option<u64>,
+    #[serde(
+        default,
+        with = "opt_size_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub datagram_receive_buffer: Option<u64>,
+    /// Path MTU in bytes of UDP payload: where it starts, the least QUIC
+    /// goes down to (black-hole detection), and the most MTU discovery
+    /// tries (defaults 1200, 1200, 1452).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub initial_mtu: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_mtu: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mtu_upper_bound: Option<u16>,
 }
 
 impl Quic {
@@ -447,6 +577,13 @@ impl Quic {
             send_window: over.send_window.or(self.send_window),
             cc: over.cc.clone().or_else(|| self.cc.clone()),
             initial_window: over.initial_window.or(self.initial_window),
+            datagram_send_buffer: over.datagram_send_buffer.or(self.datagram_send_buffer),
+            datagram_receive_buffer: over
+                .datagram_receive_buffer
+                .or(self.datagram_receive_buffer),
+            initial_mtu: over.initial_mtu.or(self.initial_mtu),
+            min_mtu: over.min_mtu.or(self.min_mtu),
+            mtu_upper_bound: over.mtu_upper_bound.or(self.mtu_upper_bound),
         }
     }
 
@@ -466,6 +603,31 @@ impl Quic {
             Some(c) => bail!("quic.cc: cubic, new-reno or bbr, not {c:?}"),
         };
         t.initial_window = self.initial_window;
+        let size = |v: Option<u64>, name: &str| -> anyhow::Result<Option<usize>> {
+            v.map(|b| {
+                ensure!(
+                    (1200..=(1 << 30)).contains(&b),
+                    "quic.{name} must be 1200 bytes to 1 GiB"
+                );
+                Ok(b as usize)
+            })
+            .transpose()
+        };
+        t.datagram_send_buffer = size(self.datagram_send_buffer, "datagram-send-buffer")?;
+        t.datagram_receive_buffer = size(self.datagram_receive_buffer, "datagram-receive-buffer")?;
+        for (name, v) in [
+            ("initial-mtu", self.initial_mtu),
+            ("min-mtu", self.min_mtu),
+            ("mtu-upper-bound", self.mtu_upper_bound),
+        ] {
+            ensure!(
+                v.is_none_or(|m| m >= 1200),
+                "quic.{name} must be at least 1200 (QUIC's minimum)"
+            );
+        }
+        t.initial_mtu = self.initial_mtu;
+        t.min_mtu = self.min_mtu;
+        t.mtu_upper_bound = self.mtu_upper_bound;
         Ok(t)
     }
 }
@@ -749,6 +911,13 @@ impl Network {
         if !self.jitter.is_zero() {
             l = l.jitter(self.jitter);
         }
+        if let Some(m) = self.mtu {
+            ensure!(
+                (1280..=65535).contains(&m),
+                "network.mtu must be 1280 to 65535"
+            );
+            l = l.mtu(m);
+        }
         Ok(l)
     }
 
@@ -756,6 +925,27 @@ impl Network {
     pub fn topology(&self, base: &Path) -> anyhow::Result<Topology> {
         if let Some(f) = &self.file {
             return topology::load(&base.join(f));
+        }
+        if let Some(step) = &self.mtu_step {
+            ensure!(
+                self.topology == "pair",
+                "network.mtu-step needs the pair topology"
+            );
+            ensure!(
+                (1280..=65535).contains(&step.mtu),
+                "network.mtu-step: an MTU of 1280 to 65535"
+            );
+            // As `topology::two_hosts`, with the change.
+            let mut b = TopologyBuilder::new();
+            b.host("a").ip("10.0.0.1".parse().expect("an address"));
+            b.host("b").ip("10.0.0.2".parse().expect("an address"));
+            b.link("a", "b").params(self.link()?);
+            b.event(Event::new(
+                step.at.as_nanos() as u64,
+                Target::Link("a--b".into()),
+                EventAction::Set(LinkOverrides::default().mtu(step.mtu)),
+            ));
+            return Ok(b.build()?);
         }
         match self.topology.as_str() {
             "pair" => topology::two_hosts(self.link()?),
@@ -842,11 +1032,19 @@ impl Scenario {
     fn complete(&mut self) -> anyhow::Result<()> {
         self.tcp.check()?;
         self.carrier.limit()?;
+        self.carrier.read_rate()?;
         self.quic.tuning()?;
         if self.carrier.kind.is_datagram() {
             ensure!(
                 self.carrier.lanes == Lanes::Fixed(1),
                 "carrier.lanes applies to stream carriers only"
+            );
+        } else {
+            ensure!(
+                self.carrier.mtu == MtuPolicy::Initial
+                    && self.carrier.oversized == Oversized::Drop
+                    && self.carrier.read_rate.is_none(),
+                "carrier.mtu, carrier.oversized and carrier.read-rate apply to datagram carriers only"
             );
         }
         ensure!((1..=64).contains(&self.run.threads), "run.threads: 1 to 64");
@@ -1019,6 +1217,47 @@ mod tests {
         assert!(matches!(sc.network.link().unwrap(), LinkOverrides { .. }));
         assert_eq!(sc.transfers[0].duration, Duration::from_secs(5));
         assert_eq!(sc.end(), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn datagram_carrier_settings() {
+        let sc = parse(
+            PAIR,
+            &[
+                "carrier.kind=datagram".into(),
+                "carrier.mtu=path".into(),
+                "carrier.oversized=stream".into(),
+                "carrier.read-rate=200mbit".into(),
+                "quic.datagram-send-buffer=256KiB".into(),
+                "quic.min-mtu=1452".into(),
+                "quic.mtu-upper-bound=1472".into(),
+                "network.mtu=9000".into(),
+                r#"network.mtu-step={ at = "8s", mtu = 1400 }"#.into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(sc.carrier.mtu, MtuPolicy::Path);
+        assert_eq!(sc.carrier.oversized, Oversized::Stream);
+        assert_eq!(sc.carrier.read_rate().unwrap(), Some(25_000_000));
+        let t = sc.quic.tuning().unwrap();
+        assert_eq!(t.datagram_send_buffer, Some(256 << 10));
+        assert_eq!((t.min_mtu, t.mtu_upper_bound), (Some(1452), Some(1472)));
+        assert_eq!((t.initial_mtu, t.datagram_receive_buffer), (None, None));
+        // The MTU change is an event of the pair's link.
+        let topo = sc.network.topology(Path::new(".")).unwrap();
+        assert_eq!(topo.timeline.events().len(), 1);
+        // Only the datagram carriers take them, only the pair the MTU step.
+        for set in ["carrier.mtu=path", "carrier.oversized=stream"] {
+            assert!(parse(PAIR, &[set.into()]).is_err(), "{set}");
+        }
+        let sc = parse(
+            PAIR,
+            &[
+                "network.topology=star".into(),
+                r#"network.mtu-step={ at = "8s", mtu = 1400 }"#.into(),
+            ],
+        );
+        assert!(sc.is_err() || sc.unwrap().network.topology(Path::new(".")).is_err());
     }
 
     #[test]

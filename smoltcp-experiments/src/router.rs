@@ -463,7 +463,7 @@ impl Smol014 {
         if !plan.tcp.checksums {
             caps.checksum = ChecksumCapabilities::ignored();
         }
-        let mut sniffer = Sniffer::default();
+        let mut sniffer = Sniffer::default().with_min_rto(plan.tcp.min_rto().ok().flatten());
         let mut config = Config::new(HardwareAddress::Ip);
         config.random_seed = plan.seed;
         let mut iface = {
@@ -916,6 +916,14 @@ async fn run_with<S: NodeStack>(
         .collect();
     out
 }
+
+/// Whether smoltcp 0.14 is the one with the SACK-recovery patch
+/// (`patches/smoltcp-0.14.0-sack-recovery-2.diff`), which has
+/// `Socket::set_sack_recovery` and `Socket::set_min_rto`: false here; a
+/// measurement build sets it and calls both in `new_socket`
+/// (`patches/add-smoltcp-settings.py`). The scenario refuses
+/// `tcp.sack-recovery` and `tcp.min-rto` without it.
+pub const SMOLTCP_PATCHED: bool = false;
 
 fn new_socket(t: &Tcp) -> tcp::Socket<'static> {
     let mut s = tcp::Socket::new(
