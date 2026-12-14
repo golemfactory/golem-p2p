@@ -96,6 +96,10 @@ What these numbers say:
 * Whether a bulk transfer delays small control messages on the same
   connection, and whether QUIC lets us treat the two kinds of traffic
   differently inside one connection or only by using two connections.
+* Which behaviours of smoltcp 0.14 need attention for this use: the fixed
+  one-second minimum retransmission timeout is known; window scaling, the
+  congestion controllers and the delayed acknowledgement are to be checked
+  under loss and long round trips.
 * What the queue between the TCP stack and the stream should do when the
   stream is busy. The shipped VPN drops frames when its queue is full. The
   experiment tool refuses to take more from TCP instead. The two differ in
@@ -170,6 +174,13 @@ decisions only after the steps above give numbers.
 
 5. **Decide the carrier by measurement.** Stream or datagrams, per the
    results of steps 5 and 6.
+
+6. **Move the VPN to current smoltcp.** The shipped VPN uses a fork of
+   smoltcp 0.8.1. All experiments here use smoltcp 0.14.0, so that the
+   results apply to the version the VPN should move to, and the legacy code
+   around the old fork can be removed with the upgrade. Before that, the
+   changes carried in the old fork have to be listed and checked against
+   0.14: which are obsolete, and which the new version still needs.
 
 Not proposed: more connections or more streams per pair of nodes to gain
 speed, and any change to yagna or the exe unit before the measurements are
