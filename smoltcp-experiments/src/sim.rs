@@ -1454,7 +1454,12 @@ mod tests {
         mixed("stream", &[]).await;
     }
 
+    /// Not run by default: about one run in eight never completes. The
+    /// upload of the 0.8.1 node stops delivering after a loss and is still
+    /// stalled three minutes later, at 1 % and at 0.1 % loss alike
+    /// (`docs/smoltcp-versions.md`, section 10).
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "0.8.1 can stall for good after a loss on the datagram carrier"]
     async fn mixed_stacks_lossy_datagram() {
         mixed("datagram", &["network.loss=\"1%\""]).await;
     }

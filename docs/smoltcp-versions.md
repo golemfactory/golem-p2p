@@ -862,6 +862,13 @@ version (published, and table VA/VB). One cell
   limit whenever frames are lost in front of it, which the provider's
   queue of 1024 frames does when it overflows (inferred). Section 11
   measures such a download, from a 0.14 sender with Cubic.
+* One mixed case can hang (measured, in the tool's tests): with data in
+  both directions between a 0.8.1 node and a 0.14 node on the datagram
+  carrier, 100 Mbit/s, 20 ms round trip, 256 KiB buffers and 2 MiB each
+  way, the upload of the 0.8.1 node never completed in 2 of 16 runs at
+  0.1 % loss, and was still stalled after three minutes. The cause was not
+  isolated. The test (`mixed_stacks_lossy_datagram`) is therefore not run
+  by default.
 
 ## 11. The VPN as shipped
 

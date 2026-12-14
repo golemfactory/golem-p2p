@@ -16,8 +16,8 @@ path = "src/main.rs"
 golem-p2p = { workspace = true, features = ["custom-transport"] }
 # The simulator: hosts, routers and links in real time on its own worker
 # threads, with in-process UDP sockets. Pinned by revision; see deny.toml.
-gns = { git = "https://github.com/scx1332/global-net-simulator", rev = "a7084dee1a17227190c46ac3049d7c5045ff60ff" }
-gns-core = { git = "https://github.com/scx1332/global-net-simulator", rev = "a7084dee1a17227190c46ac3049d7c5045ff60ff" }
+gns = { git = "https://github.com/scx1332/global-net-simulator", rev = "13ffdcddd141c0173725ffd1a9cf7c495fe1308d" }
+gns-core = { git = "https://github.com/scx1332/global-net-simulator", rev = "13ffdcddd141c0173725ffd1a9cf7c495fe1308d" }
 iroh = { workspace = true, features = ["unstable-custom-transports"] }
 # Types of iroh's custom transport API that iroh does not re-export
 # (`CustomAddr`, the receive metadata, the address watcher). Keep them at

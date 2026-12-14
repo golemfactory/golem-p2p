@@ -683,7 +683,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c54e03a951783e8b327515db3f2a2fd0e3bed362a96b066f341ce66ed49b4ead"
 dependencies = [
  "data-encoding",
- "syn 3.0.9",
+ "syn 2.0.119",
 ]
 
 [[package]]
@@ -1165,7 +1165,7 @@ dependencies = [
 [[package]]
 name = "gns"
 version = "0.1.0"
-source = "git+https://github.com/scx1332/global-net-simulator?rev=a7084dee1a17227190c46ac3049d7c5045ff60ff#a7084dee1a17227190c46ac3049d7c5045ff60ff"
+source = "git+https://github.com/scx1332/global-net-simulator?rev=13ffdcddd141c0173725ffd1a9cf7c495fe1308d#13ffdcddd141c0173725ffd1a9cf7c495fe1308d"
 dependencies = [
  "bytes",
  "gns-core",
@@ -1176,7 +1176,7 @@ dependencies = [
 [[package]]
 name = "gns-core"
 version = "0.1.0"
-source = "git+https://github.com/scx1332/global-net-simulator?rev=a7084dee1a17227190c46ac3049d7c5045ff60ff#a7084dee1a17227190c46ac3049d7c5045ff60ff"
+source = "git+https://github.com/scx1332/global-net-simulator?rev=13ffdcddd141c0173725ffd1a9cf7c495fe1308d#13ffdcddd141c0173725ffd1a9cf7c495fe1308d"
 dependencies = [
  "bytes",
  "serde",
