@@ -140,6 +140,8 @@ The steps, each ending in a table of results:
    First in a stream, then in datagrams.
 6. The queue between TCP and the carrier: back-pressure against dropping,
    under loss.
+7. Steps 5 and 6 again with the smoltcp 0.8.1 fork that the VPN ships, for
+   the comparison of the two versions.
 
 ## 5. Proposal
 
@@ -175,12 +177,14 @@ decisions only after the steps above give numbers.
 5. **Decide the carrier by measurement.** Stream or datagrams, per the
    results of steps 5 and 6.
 
-6. **Move the VPN to current smoltcp.** The shipped VPN uses a fork of
-   smoltcp 0.8.1. All experiments here use smoltcp 0.14.0, so that the
-   results apply to the version the VPN should move to, and the legacy code
-   around the old fork can be removed with the upgrade. Before that, the
-   changes carried in the old fork have to be listed and checked against
-   0.14: which are obsolete, and which the new version still needs.
+6. **Weigh the move of the VPN to current smoltcp.** The shipped VPN uses a
+   fork of smoltcp 0.8.1. The experiments here use smoltcp 0.14.0 first, to
+   understand the current version. When they are finished, the same cases
+   are repeated on 0.8.1 (step 7), and the two are compared: throughput,
+   behaviour under loss, CPU and memory. Together with a list of the changes
+   carried in the old fork, and whether 0.14 still needs each of them, that
+   gives the pros and cons of upgrading and of removing the legacy code
+   around the old fork.
 
 Not proposed: more connections or more streams per pair of nodes to gain
 speed, and any change to yagna or the exe unit before the measurements are
