@@ -656,6 +656,13 @@ pub struct RunConfig {
     /// before the transfers start. The carrier itself is always opened on
     /// demand, by the first packet.
     pub preconnect: bool,
+    /// Record a per-second series of each node's loop, TCP connections,
+    /// QUIC connections, carrier queues, threads and simulated links
+    /// (`series` in the result).
+    pub series: bool,
+    /// Classify the TCP packets (the sniffer). Off: no TCP counters (to
+    /// measure what the sniffer costs).
+    pub sniffer: bool,
 }
 
 impl Default for RunConfig {
@@ -668,6 +675,8 @@ impl Default for RunConfig {
             sample: Duration::from_millis(100),
             stall: Duration::from_millis(200),
             preconnect: true,
+            series: false,
+            sniffer: true,
         }
     }
 }

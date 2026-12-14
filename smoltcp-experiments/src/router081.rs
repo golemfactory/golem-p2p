@@ -33,7 +33,7 @@ use smoltcp_081::{
 };
 
 use crate::{
-    link::{FlowStats, Sniffer},
+    link::{FlowGlance, FlowStats, Sniffer},
     router::{LaneIo, NodePlan, NodeStack, TcpOps, TcpState},
     scenario::{Tcp, TcpStack},
     spec::Cc,
@@ -49,6 +49,8 @@ pub(crate) struct Smol081 {
     /// The time of this round, for the sniffers.
     now: Instant,
     tcp: Tcp,
+    /// The sniffers look at no packet (`run.sniffer = false`).
+    sniffer_off: bool,
     /// Errors `poll` returned (smoltcp 0.8.1 reports a packet it could not
     /// send as an error of the whole poll), and the first one.
     errors: u64,
@@ -148,6 +150,7 @@ impl Smol081 {
             clock,
             now: clock,
             tcp: plan.tcp.clone(),
+            sniffer_off: !plan.sniffer,
             errors: 0,
             first_error: None,
         }
@@ -195,7 +198,7 @@ impl NodeStack for Smol081 {
         let dev = Device081 {
             caps: self.caps.clone(),
             io,
-            sniffer: Sniffer::new(TcpStack::V081),
+            sniffer: Sniffer::new(TcpStack::V081).switched_off(self.sniffer_off),
             ingress_only: false,
         };
         // A seed of its own per interface (0.8.1 draws initial sequence
@@ -274,6 +277,10 @@ impl NodeStack for Smol081 {
         lane.iface.device().sniffer.flow_with(peer, local, remote)
     }
 
+    fn glance(&self, lane: &Lane081, peer: [u8; 4], local: u16, remote: u16) -> Option<FlowGlance> {
+        lane.iface.device().sniffer.glance(peer, local, remote)
+    }
+
     fn error(&self) -> Option<String> {
         self.first_error.as_ref().map(|e| {
             format!(
@@ -319,6 +326,10 @@ impl TcpOps for TcpSocket<'static> {
 
     fn send_room(&self) -> usize {
         self.send_capacity() - self.send_queue()
+    }
+
+    fn queues(&self) -> (usize, usize) {
+        (self.send_queue(), self.recv_queue())
     }
 
     fn send_with(&mut self, f: impl FnOnce(&mut [u8]) -> usize) -> usize {

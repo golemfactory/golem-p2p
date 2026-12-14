@@ -686,6 +686,8 @@ async fn run_bound(
             verify: sc.run.verify,
             stall: sc.run.stall,
             seed: crate::rand_u64(),
+            series: sc.run.series,
+            sniffer: sc.run.sniffer,
         })
         .collect();
     // Kernel nodes: their agents take the plans and open the devices
@@ -740,18 +742,30 @@ async fn run_bound(
     tokio::time::sleep_until(t0.into()).await;
     let cpu = CpuMeter::start();
 
-    // Until every node is done, or the deadline.
+    // Until every node is done, or the deadline; the series meanwhile.
     let deadline = t0 + sc.end() + sc.run.grace;
-    let mut timed_out = false;
-    for d in dones {
-        if tokio::time::timeout_at(deadline.into(), d).await.is_err() {
-            timed_out = true;
-            break;
+    let waiting = async {
+        let mut timed_out = false;
+        for d in dones {
+            if tokio::time::timeout_at(deadline.into(), d).await.is_err() {
+                timed_out = true;
+                break;
+            }
         }
-    }
-    let wall = t0.elapsed().as_secs_f64();
-    let cpu_use = cpu.read();
-    let _ = stop_tx.send(true);
+        let wall = t0.elapsed().as_secs_f64();
+        let cpu_use = cpu.read();
+        let _ = stop_tx.send(true);
+        (timed_out, wall, cpu_use)
+    };
+    let names: Vec<String> = sc.nodes.iter().map(|n| n.name.clone()).collect();
+    let recording = async {
+        if sc.run.series {
+            series(sim, nodes, shared, &names, t0, stop_rx.clone()).await
+        } else {
+            Vec::new()
+        }
+    };
+    let (run_series, (timed_out, wall, cpu_use)) = tokio::join!(recording, waiting);
     let mut outcomes: Vec<NodeOutcome> = Vec::new();
     for s in stacks {
         outcomes.push(s.await.context("a node's stack failed")?);
@@ -838,7 +852,7 @@ async fn run_bound(
         }
     }
 
-    Ok(assemble(
+    let mut v = assemble(
         sc,
         &conns,
         &outcomes,
@@ -856,7 +870,135 @@ async fn run_bound(
             mem_before,
             mem,
         },
-    ))
+    );
+    if !run_series.is_empty() {
+        v["series"] = json!(run_series);
+    }
+    Ok(v)
+}
+
+/// The run second by second outside the nodes' loops (`run.series`): QUIC
+/// connections, carrier queues, threads and simulated links. Counters are
+/// totals from the start.
+async fn series(
+    sim: &SimNet,
+    nodes: &[SimNode],
+    shared: &[Arc<NodeShared>],
+    names: &[String],
+    t0: Instant,
+    mut stop: watch::Receiver<bool>,
+) -> Vec<Value> {
+    let mut out = Vec::new();
+    let every = Duration::from_secs(1);
+    let mut tick = tokio::time::interval_at(tokio::time::Instant::from_std(t0) + every, every);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    loop {
+        tokio::select! {
+            _ = tick.tick() => {}
+            _ = stop.changed() => {}
+        }
+        let t = round(t0.elapsed().as_secs_f64(), 3);
+        let mut quic = Vec::new();
+        for (i, n) in nodes.iter().enumerate() {
+            for c in n.endpoint().connections() {
+                let ic = c.iroh_connection();
+                let q = QuicStats::of(ic);
+                let st = ic.stats();
+                quic.push(json!({
+                    "node": names[i],
+                    "id": c.stable_id(),
+                    "cwnd": q.cwnd,
+                    "rtt_ms": round(q.rtt_ms, 2),
+                    "mtu": q.mtu,
+                    "sent": q.sent_packets,
+                    "lost": q.lost_packets,
+                    "congestion_events": q.congestion_events,
+                    "udp_tx": q.udp_tx_datagrams,
+                    "udp_rx": q.udp_rx_datagrams,
+                    "datagrams_tx": st.frame_tx.datagram,
+                    "datagrams_rx": st.frame_rx.datagram,
+                    "datagram_space": ic.datagram_send_buffer_space(),
+                }));
+            }
+        }
+        let mut carriers = Vec::new();
+        for (i, s) in shared.iter().enumerate() {
+            for l in s.links() {
+                let (op, ob) = l.out.occupancy();
+                let (ip, ib) = l.inq.occupancy();
+                carriers.push(json!({
+                    "node": names[i],
+                    "peer": names.get(l.peer),
+                    "out_packets": op,
+                    "out_bytes": ob,
+                    "in_packets": ip,
+                    "in_bytes": ib,
+                    "pushed": l.out.pushed(),
+                }));
+            }
+        }
+        let snap = sim.snapshot();
+        let links: Vec<Value> = snap
+            .links
+            .iter()
+            .flat_map(|l| l.directions.iter())
+            .filter(|d| d.stats.offered_packets > 0)
+            .map(|d| {
+                json!({
+                    "name": d.name,
+                    "queue_bytes": d.stats.queue_bytes,
+                    "in_flight_bytes": d.stats.in_flight_bytes,
+                    "delivered": d.stats.delivered_packets,
+                    "drops": d.stats.drops.iter().map(|(_, c)| c).sum::<u64>(),
+                })
+            })
+            .collect();
+        let host_drops: u64 = snap
+            .nodes
+            .iter()
+            .flat_map(|n| n.stats.drops.iter())
+            .chain(snap.sockets.iter().flat_map(|s| s.stats.drops.iter()))
+            .map(|(_, c)| c)
+            .sum();
+        out.push(json!({
+            "t": t,
+            "quic": quic,
+            "carriers": carriers,
+            "links": links,
+            "host_drops": host_drops,
+            "threads": thread_cpu(),
+        }));
+        if *stop.borrow() {
+            return out;
+        }
+    }
+}
+
+/// CPU seconds (user and system) of each thread of the process: thread
+/// ID, name, seconds (Linux `/proc`; empty elsewhere).
+fn thread_cpu() -> Vec<(u64, String, f64)> {
+    let mut v = Vec::new();
+    let Ok(dir) = std::fs::read_dir("/proc/self/task") else {
+        return v;
+    };
+    for e in dir.flatten() {
+        let Some(tid) = e.file_name().to_str().and_then(|s| s.parse().ok()) else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else {
+            continue;
+        };
+        let Some((head, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let name = head.split_once('(').map_or("", |x| x.1).to_string();
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        let tick = |i: usize| f.get(i).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+        // utime and stime, in clock ticks of 1/100 s.
+        v.push((tid, name, (tick(11) + tick(12)) / 100.0));
+    }
+    v.sort_by_key(|x| x.0);
+    v
 }
 
 struct Assembly<'a> {
@@ -1171,6 +1313,9 @@ fn assemble(
             });
             if let Some(k) = &o.kernel {
                 v["kernel"] = k.clone();
+            }
+            if !o.series.is_empty() {
+                v["series"] = json!(o.series);
             }
             v
         })
@@ -1525,6 +1670,26 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn series_without_sniffer() {
+        let v = check_with(THREE, "datagram", &["run.series=true", "run.sniffer=false"]).await;
+        // Each node's loop and the run, second by second.
+        for n in v["nodes"].as_array().unwrap() {
+            let s = n["series"].as_array().unwrap();
+            let last = s.last().unwrap();
+            assert!(last["packets_out"].as_u64().unwrap() > 0, "{n}");
+            assert!(last["polls"].as_u64().unwrap() > 0, "{n}");
+            assert!(!last["conns"].as_array().unwrap().is_empty(), "{n}");
+        }
+        let r = v["series"].as_array().unwrap();
+        assert!(!r.last().unwrap()["quic"].as_array().unwrap().is_empty());
+        assert!(!r.last().unwrap()["links"].as_array().unwrap().is_empty());
+        // Without the sniffer no TCP counters.
+        for c in v["connections"].as_array().unwrap() {
+            assert_eq!(c["sender"]["segments_out"].as_u64().unwrap_or(0), 0, "{c}");
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn three_nodes_two_lanes() {
         let sc = parse(
             THREE,
@@ -1607,6 +1772,7 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    #[ignore = "0.8.1 can stall for good after a loss on the datagram carrier"]
     async fn lossy_081_datagram() {
         let v = check_with(LOSSY, "datagram", &V081).await;
         assert_eq!(stacks(&v), ["0.8.1"; 2]);

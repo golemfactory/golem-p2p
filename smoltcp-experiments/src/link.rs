@@ -403,6 +403,41 @@ where
     tokio::try_join!(read, write).map(|_| ())
 }
 
+/// A connection's state at one moment, from the packets that passed the
+/// device (the per-second series, `run.series`). Counters are totals so
+/// far.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct FlowGlance {
+    /// Highest acknowledgement received, end of the highest segment sent,
+    /// and the next byte expected from the peer (raw sequence numbers).
+    pub snd_una: u32,
+    pub snd_max: u32,
+    pub rcv_nxt: u32,
+    /// Bytes sent and not acknowledged (`snd_max - snd_una`).
+    pub inflight: u64,
+    /// Segments in the sniffer's list of segments not acknowledged yet.
+    pub unacked: usize,
+    pub segments_out: u64,
+    pub retransmits: u64,
+    pub hole_retransmits: u64,
+    pub rto_events: u64,
+    pub dup_acks_in: u64,
+    /// The peer's last window, and this end's last advertised window
+    /// (both scaled).
+    pub peer_window: u64,
+    pub window_out: u64,
+    pub acks_out: u64,
+    pub data_segments_in: u64,
+    pub ooo_segments_in: u64,
+    /// SACK blocks of the last ACK this end sent, and the bytes from the
+    /// next expected byte to the highest SACK edge in it (the receiver's
+    /// out-of-order span).
+    pub sack_blocks_out: u8,
+    pub ooo_span: u64,
+    /// The emulated smoothed RTT, ms.
+    pub srtt_ms: u32,
+}
+
 /// TCP counters of one connection, from the packets that pass the device.
 ///
 /// The sending side's counters (retransmissions, duplicate ACKs received,
@@ -759,6 +794,11 @@ struct Flow {
     /// hole).
     rcv_nxt: Option<u32>,
     last_win_out: Option<u16>,
+    /// This end's window scale (from its SYN), and the SACK blocks of the
+    /// last segment it sent with their highest right edge.
+    local_shift: u8,
+    sack_blocks_out: u8,
+    sack_max_out: Option<u32>,
     /// Segments sent once and not yet acknowledged: end sequence number,
     /// time sent, whether sent again since.
     unacked: VecDeque<(u32, Instant, bool)>,
@@ -802,6 +842,8 @@ pub struct Sniffer {
     /// The stack's minimum RTO if set (0.14 with the SACK-recovery patch;
     /// 1 s otherwise).
     min_rto: Option<Duration>,
+    /// Look at no packet (`run.sniffer = false`): no TCP counters.
+    off: bool,
 }
 
 struct Segment {
@@ -815,6 +857,9 @@ struct Segment {
     fin: bool,
     window: u16,
     window_scale: Option<u8>,
+    /// SACK blocks, and the highest right edge of them.
+    sack_blocks: u8,
+    sack_max: Option<u32>,
     payload: usize,
 }
 
@@ -839,6 +884,7 @@ fn parse_tcp(p: &[u8]) -> Option<Segment> {
     let off = usize::from(t[12] >> 4) * 4;
     let flags = t[13];
     let mut window_scale = None;
+    let (mut sack_blocks, mut sack_max) = (0u8, None);
     let mut opts = t.get(20..off)?;
     while let Some((&kind, rest)) = opts.split_first() {
         match kind {
@@ -851,6 +897,15 @@ fn parse_tcp(p: &[u8]) -> Option<Segment> {
                 }
                 if kind == 3 && len == 3 {
                     window_scale = Some(opts[2]);
+                }
+                if kind == 5 && len >= 10 {
+                    for b in opts[2..len].chunks_exact(8) {
+                        let right = u32::from_be_bytes([b[4], b[5], b[6], b[7]]);
+                        sack_blocks += 1;
+                        if sack_max.is_none_or(|m| seq_lt(m, right)) {
+                            sack_max = Some(right);
+                        }
+                    }
                 }
                 opts = &opts[len..];
             }
@@ -867,6 +922,8 @@ fn parse_tcp(p: &[u8]) -> Option<Segment> {
         fin: flags & 0x01 != 0,
         window: be16(14),
         window_scale,
+        sack_blocks,
+        sack_max,
         payload: t.len().saturating_sub(off),
     })
 }
@@ -885,6 +942,12 @@ impl Sniffer {
     /// smoltcp's own).
     pub fn with_min_rto(mut self, min_rto: Option<Duration>) -> Self {
         self.min_rto = min_rto;
+        self
+    }
+
+    /// A sniffer that looks at no packet (`off`): it reports no flow.
+    pub fn switched_off(mut self, off: bool) -> Self {
+        self.off = off;
         self
     }
 
@@ -920,6 +983,9 @@ impl Sniffer {
     }
 
     pub(crate) fn outbound(&mut self, packet: &[u8]) {
+        if self.off {
+            return;
+        }
         let Some(s) = parse_tcp(packet) else { return };
         let now = self.now();
         let v081 = self.rules == TcpStack::V081;
@@ -933,6 +999,11 @@ impl Sniffer {
         f.stats.segments_out += 1;
         if s.syn {
             f.local_scale = s.window_scale.is_some();
+            f.local_shift = s.window_scale.unwrap_or(0).min(14);
+        }
+        if s.ack.is_some() {
+            f.sack_blocks_out = s.sack_blocks;
+            f.sack_max_out = s.sack_max;
         }
         if s.window == 0 && !s.syn {
             f.stats.zero_windows_out += 1;
@@ -1037,6 +1108,9 @@ impl Sniffer {
     }
 
     pub(crate) fn inbound(&mut self, packet: &[u8]) {
+        if self.off {
+            return;
+        }
         let Some(s) = parse_tcp(packet) else { return };
         let now = self.now();
         let v081 = self.rules == TcpStack::V081;
@@ -1139,6 +1213,51 @@ impl Sniffer {
             .iter()
             .find(|((_, l, r), _)| *l == local_port && *r == remote_port)
             .map(|(_, f)| self.finish(f))
+    }
+
+    /// The state of the connection with `remote` between these ports now
+    /// (the per-second series).
+    pub fn glance(&self, remote: [u8; 4], local_port: u16, remote_port: u16) -> Option<FlowGlance> {
+        let f = self
+            .flows
+            .get(&(u32::from_be_bytes(remote), local_port, remote_port))?;
+        let st = &f.stats;
+        let inflight = match (f.snd_max, f.snd_una) {
+            (Some(m), Some(u)) => u64::from(m.wrapping_sub(u)),
+            _ => 0,
+        };
+        let ooo_span = match (f.rcv_nxt, f.sack_max_out) {
+            (Some(n), Some(m)) if seq_lt(n, m) => u64::from(m.wrapping_sub(n)),
+            _ => 0,
+        };
+        let window_out = f.last_win_out.map_or(0, |w| {
+            let shift = if f.local_scale && f.peer_scale.is_some() {
+                f.local_shift
+            } else {
+                0
+            };
+            u64::from(w) << shift
+        });
+        Some(FlowGlance {
+            snd_una: f.snd_una.unwrap_or(0),
+            snd_max: f.snd_max.unwrap_or(0),
+            rcv_nxt: f.rcv_nxt.unwrap_or(0),
+            inflight,
+            unacked: f.unacked.len(),
+            segments_out: st.segments_out,
+            retransmits: st.retransmits,
+            hole_retransmits: st.hole_retransmits,
+            rto_events: st.rto_events,
+            dup_acks_in: st.dup_acks_in,
+            peer_window: f.last_win_in.unwrap_or(0),
+            window_out,
+            acks_out: st.acks_out,
+            data_segments_in: st.data_segments_in,
+            ooo_segments_in: st.ooo_segments_in,
+            sack_blocks_out: f.sack_blocks_out,
+            ooo_span,
+            srtt_ms: f.rto.srtt,
+        })
     }
 
     /// The counters of the connection with `remote` between these ports.

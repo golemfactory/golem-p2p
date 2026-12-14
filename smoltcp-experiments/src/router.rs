@@ -46,7 +46,7 @@ use tokio::sync::{oneshot, watch};
 
 use crate::{
     carrier::{NodeShared, PairLink},
-    link::{FlowStats, Sniffer},
+    link::{FlowGlance, FlowStats, Sniffer},
     scenario::{Limit, Tcp, TcpStack},
     spec::{self, Cc},
 };
@@ -102,6 +102,10 @@ pub struct NodePlan {
     pub verify: bool,
     pub stall: Duration,
     pub seed: u64,
+    /// Record the per-second series (`run.series`).
+    pub series: bool,
+    /// Classify the TCP packets (`run.sniffer`).
+    pub sniffer: bool,
 }
 
 /// Bytes received per connection slot, for sampling.
@@ -181,6 +185,46 @@ pub struct NodeOutcome {
     /// A kernel node: its namespace, device and agent (`kernel::run_node`).
     #[serde(skip_serializing_if = "Option::is_none")]
     pub kernel: Option<serde_json::Value>,
+    /// The loop second by second (`run.series`).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub series: Vec<NodeSecond>,
+}
+
+/// A node's loop at the end of one second of the run (`run.series`).
+/// Counters are totals from the start.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct NodeSecond {
+    /// Seconds from the start of the run.
+    pub t: u64,
+    pub polls: u64,
+    pub waits: u64,
+    /// Time in the loop's rounds (not waiting, not yielding to the
+    /// runtime), and in its parts: packets in, the workload, packets out
+    /// (ms).
+    pub work_ms: f64,
+    pub ingress_ms: f64,
+    pub step_ms: f64,
+    pub egress_ms: f64,
+    pub packets_in: u64,
+    pub packets_out: u64,
+    pub refused: u64,
+    /// Carrier queues now: packets to send, packets received and not
+    /// processed yet.
+    pub out_packets: usize,
+    pub in_packets: usize,
+    pub conns: Vec<ConnSecond>,
+}
+
+/// A TCP connection at the end of one second.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct ConnSecond {
+    pub slot: usize,
+    /// Bytes in the send buffer (not acknowledged) and the receive buffer
+    /// (not read).
+    pub send_queue: usize,
+    pub recv_queue: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tcp: Option<FlowGlance>,
 }
 
 /// The device side of one peer and lane: packets taken from the carrier
@@ -327,6 +371,9 @@ pub(crate) trait TcpOps {
     fn may_recv(&self) -> bool;
     /// Free room in the send buffer.
     fn send_room(&self) -> usize;
+    /// Bytes in the send buffer (not acknowledged yet) and in the receive
+    /// buffer (not read yet).
+    fn queues(&self) -> (usize, usize);
     /// Lets `f` fill the free send buffer (one contiguous piece); `f`
     /// returns how many bytes it wrote. 0 on an error.
     fn send_with(&mut self, f: impl FnOnce(&mut [u8]) -> usize) -> usize;
@@ -370,6 +417,14 @@ pub(crate) trait NodeStack {
     fn socket(lane: &mut Self::Lane, handle: Self::Handle) -> &mut Self::Socket;
     /// What the packets showed of a connection.
     fn flow(&self, lane: &Self::Lane, peer: [u8; 4], local: u16, remote: u16) -> Option<FlowStats>;
+    /// What the packets show of a connection now.
+    fn glance(
+        &self,
+        lane: &Self::Lane,
+        peer: [u8; 4],
+        local: u16,
+        remote: u16,
+    ) -> Option<FlowGlance>;
     /// An error of the stack over the run, if any.
     fn error(&self) -> Option<String> {
         None
@@ -463,7 +518,9 @@ impl Smol014 {
         if !plan.tcp.checksums {
             caps.checksum = ChecksumCapabilities::ignored();
         }
-        let mut sniffer = Sniffer::default().with_min_rto(plan.tcp.min_rto().ok().flatten());
+        let mut sniffer = Sniffer::default()
+            .with_min_rto(plan.tcp.min_rto().ok().flatten())
+            .switched_off(!plan.sniffer);
         let mut config = Config::new(HardwareAddress::Ip);
         config.random_seed = plan.seed;
         let mut iface = {
@@ -578,6 +635,16 @@ impl NodeStack for Smol014 {
     fn flow(&self, _lane: &Lane014, peer: [u8; 4], local: u16, remote: u16) -> Option<FlowStats> {
         self.sniffer.flow_with(peer, local, remote)
     }
+
+    fn glance(
+        &self,
+        _lane: &Lane014,
+        peer: [u8; 4],
+        local: u16,
+        remote: u16,
+    ) -> Option<FlowGlance> {
+        self.sniffer.glance(peer, local, remote)
+    }
 }
 
 impl TcpOps for tcp::Socket<'static> {
@@ -614,6 +681,10 @@ impl TcpOps for tcp::Socket<'static> {
 
     fn send_room(&self) -> usize {
         self.send_capacity() - self.send_queue()
+    }
+
+    fn queues(&self) -> (usize, usize) {
+        (self.send_queue(), self.recv_queue())
     }
 
     fn send_with(&mut self, f: impl FnOnce(&mut [u8]) -> usize) -> usize {
@@ -754,10 +825,17 @@ async fn run_with<S: NodeStack>(
     let mut zero_delays = 0;
     let mut waited = Duration::ZERO;
     let mut error = None;
+    // The series: the loop's time in rounds and their parts, and the
+    // second recorded last.
+    let mut sec = Seconds::default();
     loop {
         tokio::task::coop::consume_budget().await;
         out.polls += 1;
         let now = Instant::now();
+        let round_start = now;
+        if plan.series {
+            sec.record(now, t0, &out, &conns, &mut lanes, &stack);
+        }
         // Links the accept loop or a reader created since the last round.
         let v = node.links_version.load(Ordering::Acquire);
         if v != links_seen {
@@ -783,6 +861,7 @@ async fn run_with<S: NodeStack>(
             }
             stack.ingress(lane, now);
         }
+        let t_ingress = Instant::now();
 
         // The workload.
         let mut progress = false;
@@ -799,6 +878,7 @@ async fn run_with<S: NodeStack>(
                 &mut out.socket_buffers,
             );
         }
+        let t_step = Instant::now();
 
         for lane in lanes.values_mut() {
             if !S::has_sockets(lane) {
@@ -818,6 +898,12 @@ async fn run_with<S: NodeStack>(
                 }
             }
         }
+        if plan.series {
+            let e = Instant::now();
+            sec.ingress += t_ingress - now;
+            sec.step += t_step - t_ingress;
+            sec.egress += e - t_step;
+        }
 
         if done.is_some() && conns.iter().all(|c| c.out.done) {
             let _ = done.take().expect("checked").send(());
@@ -828,7 +914,7 @@ async fn run_with<S: NodeStack>(
         if let Some(e) = lanes
             .values_mut()
             .filter_map(|l| S::io(l).link.as_ref())
-            .find_map(|l| l.stats().error)
+            .find_map(|l| l.error())
             && done.is_some()
         {
             error = Some(format!("carrier: {e}"));
@@ -839,6 +925,9 @@ async fn run_with<S: NodeStack>(
             !io.rx.is_empty() || io.link.as_ref().is_some_and(|k| !k.inq.is_empty())
         });
         if progress || pending_input {
+            if plan.series {
+                sec.work += round_start.elapsed();
+            }
             continue;
         }
 
@@ -868,6 +957,9 @@ async fn run_with<S: NodeStack>(
         if want_now {
             zero_delays += 1;
             if zero_delays < 3 {
+                if plan.series {
+                    sec.work += round_start.elapsed();
+                }
                 continue;
             }
             out.spin_guards += 1;
@@ -885,6 +977,9 @@ async fn run_with<S: NodeStack>(
             .min();
         out.waits += 1;
         let wait_start = Instant::now();
+        if plan.series {
+            sec.work += wait_start.saturating_duration_since(round_start);
+        }
         tokio::select! {
             r = stop.changed() => if r.is_err() { break },
             _ = node.wake.notified() => {}
@@ -892,6 +987,17 @@ async fn run_with<S: NodeStack>(
             _ = tokio::time::sleep_until(deadline.unwrap_or(now).into()), if deadline.is_some() => {}
         }
         waited += wait_start.elapsed();
+    }
+    if plan.series {
+        sec.record(
+            Instant::now() + Duration::from_secs(1),
+            t0,
+            &out,
+            &conns,
+            &mut lanes,
+            &stack,
+        );
+        out.series = std::mem::take(&mut sec.points);
     }
     out.idle_s = secs(waited);
     out.busy_s = secs(clock.elapsed().saturating_sub(waited));
@@ -966,6 +1072,85 @@ fn next_deadline<H>(c: &Conn<H>, t0: Instant) -> Option<Instant> {
         }
         _ => None,
     }
+}
+
+/// The series of a node's loop (`run.series`).
+#[derive(Default)]
+struct Seconds {
+    work: Duration,
+    ingress: Duration,
+    step: Duration,
+    egress: Duration,
+    /// The second recorded last (`None`: none yet).
+    last: Option<u64>,
+    points: Vec<NodeSecond>,
+}
+
+impl Seconds {
+    /// Records the state once per second of the run, at the first call
+    /// after the second ended (a second without a call has no point).
+    fn record<S: NodeStack>(
+        &mut self,
+        now: Instant,
+        t0: Instant,
+        out: &NodeOutcome,
+        conns: &[Conn<S::Handle>],
+        lanes: &mut BTreeMap<(usize, u32), S::Lane>,
+        stack: &S,
+    ) {
+        let Some(since) = now.checked_duration_since(t0) else {
+            return;
+        };
+        let s = since.as_secs();
+        if s == 0 || self.last.is_some_and(|l| l + 1 >= s) {
+            return;
+        }
+        self.last = Some(s - 1);
+        let ms = |d: Duration| round3(d.as_secs_f64() * 1e3);
+        let mut p = NodeSecond {
+            t: s,
+            polls: out.polls,
+            waits: out.waits,
+            work_ms: ms(self.work),
+            ingress_ms: ms(self.ingress),
+            step_ms: ms(self.step),
+            egress_ms: ms(self.egress),
+            ..NodeSecond::default()
+        };
+        for lane in lanes.values_mut() {
+            let io = S::io(lane);
+            p.packets_in += io.stats.packets_in;
+            p.packets_out += io.stats.packets_out;
+            p.refused += io.stats.tx_refused;
+            if let Some(l) = &io.link {
+                p.out_packets += l.out.occupancy().0;
+                p.in_packets += l.inq.occupancy().0 + io.rx.len();
+            }
+        }
+        for c in conns {
+            let Some(lane) = lanes.get_mut(&c.key) else {
+                continue;
+            };
+            let tcp = stack.glance(
+                lane,
+                c.plan.peer_addr.octets(),
+                c.plan.local_port,
+                c.plan.remote_port,
+            );
+            let (send_queue, recv_queue) = c.handle.map_or((0, 0), |h| S::socket(lane, h).queues());
+            p.conns.push(ConnSecond {
+                slot: c.plan.slot,
+                send_queue,
+                recv_queue,
+                tcp,
+            });
+        }
+        self.points.push(p);
+    }
+}
+
+fn round3(x: f64) -> f64 {
+    (x * 1e3).round() / 1e3
 }
 
 /// Moves the workload of connection `i` on; returns whether anything

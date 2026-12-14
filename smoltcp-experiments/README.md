@@ -416,6 +416,8 @@ verify = false        # send a known pattern and check every byte
 sample = "100ms"      # sampling of the received bytes
 stall = "200ms"       # gaps without data longer than this are stalls
 preconnect = true
+series = false        # record the run second by second (`series`)
+sniffer = true        # classify the TCP packets (off: no TCP counters)
 
 [[node]]              # default: one node per host, named after it
 name = "requestor"
@@ -501,8 +503,22 @@ main fields:
   millisecond; also the most and mean packets QUIC held unsent and the
   least room it reported);
 * `nodes`: per node, its smoltcp version (`tcp_stack`), socket buffer
-  bytes, the poll loop's busy and idle time, and per lane the packets,
-  refused transmit tokens and drops;
+  bytes, the poll loop's busy and idle time (busy includes the time the
+  task waited for a worker thread), and per lane the packets, refused
+  transmit tokens and drops;
+* `series` (with `run.series`): the run at the end of every second. Per
+  node (`nodes[].series`): the loop's rounds and waits, the time it spent
+  in its rounds and in their parts (packets in, the workload, packets
+  out), packets in and out, refused tokens, the carrier queues now, and
+  per TCP connection its send and receive buffers and what the packets
+  show (sequence numbers, bytes in flight, the windows both ways,
+  retransmissions, the SACK blocks of the last ACK sent and the
+  receiver's out-of-order span). For the run (`series`): per QUIC
+  connection its window, RTT, MTU, packets sent and lost, congestion
+  events, DATAGRAM frames and the room in the datagram send buffer; per
+  carrier the queues now; per simulated link direction its queue and
+  bytes in propagation now, deliveries and drops; the host drops; and the
+  CPU seconds of every thread. Counters are totals from the start;
 * `cpu` (process, simulator and tokio threads, busiest thread, CPU seconds
   per GiB delivered), `memory` (resident set size before, at the end and the
   peak of the run), `simulator` (link counters, drops, timing error) and the

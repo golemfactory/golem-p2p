@@ -722,8 +722,7 @@ def table_dl():
 
 
 def table_dx():
-    """60 s transfers; and chosen at 36 ms with 4 tokio worker threads (the
-    decline over time is not the CPU of 2 threads)."""
+    """60 s transfers; and chosen at 36 ms with 4 tokio worker threads."""
     return [_dcell(f'DX-{c}-r{r}', c, '--set transfer.0.duration=60s', rtt=r) for r in ['36', '90'] for c in CONFS3] + [
         _dcell('DX-chosen-r36-t4', 'chosen', '--set transfer.0.duration=60s', '--set run.threads=4', rtt='36')]
 

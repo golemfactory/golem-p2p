@@ -156,6 +156,14 @@ impl PacketQueue {
         !self.has_room(0, 0)
     }
 
+    /// Packets and bytes queued or in the consumer's hands now.
+    pub fn occupancy(&self) -> (usize, usize) {
+        (
+            self.packets.load(Ordering::Acquire),
+            self.bytes.load(Ordering::Acquire),
+        )
+    }
+
     /// Queues `packets`. With `drop_when_full`, a packet that finds the
     /// queue full is dropped (the newest is lost); otherwise everything is
     /// queued (the producer checks for room first). Returns the dropped
@@ -513,6 +521,12 @@ impl PairLink {
 
     fn has_stream(&self) -> bool {
         self.writer.lock().expect("poisoned").0.is_some()
+    }
+
+    /// The carrier's error, if it failed (cheap: the stack checks it every
+    /// round; `stats` summarises the sampled waits too).
+    pub fn error(&self) -> Option<String> {
+        self.error.lock().expect("poisoned").clone()
     }
 
     pub fn stats(&self) -> CarrierStats {
