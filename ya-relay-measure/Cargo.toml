@@ -1,0 +1,44 @@
+[package]
+name = "ya-relay-measure"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "Measures yagna's old network library (ya-relay) the way smoltcp-experiments measures golem-p2p"
+
+# Not a member of the repository's workspace, on purpose: the old library and
+# its dependencies stay out of the workspace's lock file and out of the
+# security checks that run on it (cargo deny, cargo audit). This crate has its
+# own lock file and its own toolchain (rust-toolchain.toml).
+[workspace]
+
+[features]
+# yagna's default build enables `encryption` (not `encryption-strict`) in
+# ya-relay-client, through ya-net. `--no-default-features` measures the
+# library without it.
+default = ["encryption"]
+encryption = ["ya-relay-client/encryption"]
+
+# The revision yagna pins for ya-relay-client (yagna Cargo.toml). The server
+# comes from the same revision.
+[dependencies]
+ya-relay-client = { git = "https://github.com/golemfactory/ya-relay.git", rev = "7cbe72a74ad5e1b099829937c4faa5aa20fefd59" }
+ya-relay-core = { git = "https://github.com/golemfactory/ya-relay.git", rev = "7cbe72a74ad5e1b099829937c4faa5aa20fefd59" }
+ya-relay-server = { git = "https://github.com/golemfactory/ya-relay.git", rev = "7cbe72a74ad5e1b099829937c4faa5aa20fefd59" }
+actix-rt = "2.7"
+anyhow = "1"
+bytes = "1"
+clap = { version = "4", features = ["derive"] }
+env_logger = { version = "0.10", default-features = false, features = ["humantime"] }
+futures = "0.3"
+humantime = "2"
+log = "0.4"
+metrics = "0.21"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt", "net", "time", "macros", "io-util", "signal", "sync"] }
+url = "2"
+socket2 = "0.5"
+
+[profile.release]
+debug = 1

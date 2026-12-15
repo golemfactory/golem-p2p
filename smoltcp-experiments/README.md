@@ -123,6 +123,15 @@ connection. `--relay-only` (on both ends) uses the relays only, no direct
 UDP. `--relay-amount` caps the amount of a run that does not start on a
 direct path, so that a shared relay carries a bounded amount.
 
+`--requests` measures request latency beside the workload: the dialer
+opens a new stream per request, as yagna's golem-p2p branch does for each
+GSB call, writes `--request-size` bytes (100) and finishes it, and the
+listener answers with `--response-size` bytes (1000). One request at a
+time, a new one every `--request-interval` (20ms), or at once if the
+answer came later. With `--conns 0` there is no workload, only the
+requests. `ya-relay-measure` makes the same measurement for yagna's old
+network library (`docs/ya-relay-comparison.md`).
+
 `--quic-stream-window`, `--quic-conn-window` and `--quic-send-window` set
 the endpoint's QUIC windows (golem-p2p's `TransportTuning`; the receiving
 end's receive windows and the sending end's send window limit a transfer,
@@ -144,7 +153,8 @@ The main fields:
   largest window the peer advertised, zero windows);
 * `total`: all connections, from the receiver's first byte to its last,
   and the steady rate (`steady_mib_s`, `steady_gbit_s`) over the second
-  half of that time;
+  half of that time; `ttfb_ms`, the receiver's first byte from its start of
+  the run;
 * `link`: per end, packets and bytes on the carrier, refused transmit tokens,
   largest queue depths, polls, waits and the poll loop's busy and idle time;
 * `cpu`: per end, user and system seconds, the average cores used, and the
@@ -155,6 +165,11 @@ The main fields:
 * `path` (`dial` only): whether the path was direct or relayed at the start
   and the end, the time to bind the endpoint and then to connect
   (`bind_ms`, `connect_ms`), and QUIC's RTT when the run started (`rtt_ms`);
+* `memory` (`dial` only): each end's peak and current resident memory at
+  the end of the run (`peak_kib`, `rss_kib`; a process's peak covers its
+  whole life);
+* `requests` (with `--requests`): requests sent and answered, errors, and
+  the answer times (min, p50, p90, p99, max, mean, milliseconds);
 * `complete` and `error`.
 
 The exit code is 0 when every run completed, 3 when a run was incomplete and

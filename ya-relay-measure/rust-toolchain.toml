@@ -1,0 +1,3 @@
+# The toolchain ya-relay pins at the measured revision.
+[toolchain]
+channel = "1.97.0"

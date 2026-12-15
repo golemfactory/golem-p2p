@@ -80,6 +80,21 @@ impl Tcp {
     }
 }
 
+/// Request latency, measured by the dialer of `listen` and `dial` beside the
+/// workload (or alone, with no connections): one new stream per request, as
+/// yagna's golem-p2p branch opens one per GSB call; the dialer writes the
+/// request and finishes the stream, the listener answers and finishes. One
+/// request at a time.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Requests {
+    /// Bytes of a request (after the stream's 13-byte header).
+    pub size: usize,
+    /// Bytes of the answer.
+    pub response_size: usize,
+    /// Least time between the starts of two requests, milliseconds.
+    pub interval_ms: f64,
+}
+
 /// One run.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RunSpec {
@@ -97,6 +112,9 @@ pub struct RunSpec {
     /// Send a known pattern and check every byte that arrives.
     pub verify: bool,
     pub tcp: Tcp,
+    /// Request latency beside the workload (`listen` and `dial` only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<Requests>,
 }
 
 /// Limits a listener accepts, so that a peer cannot ask for unbounded work.
@@ -104,13 +122,25 @@ pub const MAX_CONNECTIONS: usize = 64;
 const MAX_DURATION_S: f64 = 600.0;
 const MAX_AMOUNT: u64 = 64 << 30;
 const MAX_BUFFER: usize = 64 << 20;
+pub const MAX_REQUEST: usize = 1 << 20;
 
 impl RunSpec {
     /// Checks the settings against the limits of both ends.
     pub fn check(&self) -> Result<(), String> {
         let t = &self.tcp;
-        if !(1..=MAX_CONNECTIONS).contains(&self.connections) {
-            return Err(format!("connections must be 1 to {MAX_CONNECTIONS}"));
+        // No connections: requests only.
+        let least = usize::from(self.requests.is_none());
+        if !(least..=MAX_CONNECTIONS).contains(&self.connections) {
+            return Err(format!("connections must be {least} to {MAX_CONNECTIONS}"));
+        }
+        if let Some(r) = &self.requests {
+            if !(1..=MAX_REQUEST).contains(&r.size) || !(1..=MAX_REQUEST).contains(&r.response_size)
+            {
+                return Err("request and answer sizes must be 1 B to 1 MiB".into());
+            }
+            if !(r.interval_ms >= 0.0 && r.interval_ms <= 60_000.0) {
+                return Err("the request interval must be 0 to 60 s".into());
+            }
         }
         if !(self.duration_s > 0.0 && self.duration_s <= MAX_DURATION_S) {
             return Err(format!(
@@ -273,6 +303,7 @@ mod tests {
             amount: Some(10),
             verify: true,
             tcp: t,
+            requests: None,
         };
         assert_eq!((0..3).map(|i| spec.amount_of(i)).sum::<u64>(), 10);
         assert!(spec.check().is_ok());

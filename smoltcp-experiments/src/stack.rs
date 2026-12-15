@@ -387,6 +387,7 @@ mod tests {
                 checksums: true,
                 queue,
             },
+            requests: None,
         }
     }
 

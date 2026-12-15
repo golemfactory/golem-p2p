@@ -32,7 +32,7 @@ use std::{path::PathBuf, process::ExitCode, time::Duration};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
-use crate::spec::{Carrier, Cc, Direction, RunSpec, Tcp};
+use crate::spec::{Carrier, Cc, Direction, Requests, RunSpec, Tcp};
 
 #[derive(Parser)]
 #[command(version, about = "smoltcp over golem-p2p: throughput experiments")]
@@ -93,7 +93,7 @@ enum Cmd {
     /// it and prints one JSON line per run.
     Dial {
         #[command(flatten)]
-        dial: node::DialArgs,
+        dial: Box<node::DialArgs>,
         /// stream: smoltcp's packets on one golem-p2p stream; raw: the bytes
         /// on golem-p2p streams, one per connection. Several (`raw,stream`):
         /// the runs of each, in this order, on the same connection.
@@ -124,7 +124,8 @@ struct RunArgs {
     /// download: the reverse.
     #[arg(long, value_enum, default_value = "upload")]
     direction: Directions,
-    /// TCP connections (raw: streams) at once.
+    /// TCP connections (raw: streams) at once; 0 with `--requests`: no
+    /// workload, requests only.
     #[arg(long, default_value_t = 1)]
     conns: usize,
     /// Every connection sends for this long.
@@ -166,6 +167,20 @@ struct RunArgs {
     /// Send a known pattern and check every received byte (costs CPU).
     #[arg(long)]
     verify: bool,
+    /// Request latency beside the workload (`dial` only): the dialer opens
+    /// a new stream per request (as yagna's golem-p2p branch does for each
+    /// GSB call), writes `--request-size` bytes and finishes it, and the
+    /// listener answers with `--response-size` bytes; one request at a
+    /// time, a new one every `--request-interval` (at once if the answer
+    /// came later). Reported as `requests` (milliseconds).
+    #[arg(long)]
+    requests: bool,
+    #[arg(long, default_value = "100", value_parser = spec::parse_bytes)]
+    request_size: u64,
+    #[arg(long, default_value = "1000", value_parser = spec::parse_bytes)]
+    response_size: u64,
+    #[arg(long, default_value = "20ms", value_parser = spec::parse_duration)]
+    request_interval: Duration,
     /// Runs of each direction.
     #[arg(long, default_value_t = 1)]
     repeat: u32,
@@ -193,6 +208,14 @@ impl RunArgs {
             checksums: self.checksums,
             queue: size(self.queue)?,
         };
+        let requests = match self.requests {
+            true => Some(Requests {
+                size: size(self.request_size)?,
+                response_size: size(self.response_size)?,
+                interval_ms: self.request_interval.as_secs_f64() * 1000.0,
+            }),
+            false => None,
+        };
         let mut specs = Vec::new();
         for _ in 0..self.repeat {
             for d in dirs {
@@ -205,6 +228,7 @@ impl RunArgs {
                     amount: self.amount,
                     verify: self.verify,
                     tcp: tcp.clone(),
+                    requests,
                 };
                 spec.check()?;
                 specs.push(spec);
@@ -297,6 +321,9 @@ async fn start(cli: Cli) -> ExitCode {
 async fn run(cmd: Cmd) -> anyhow::Result<bool> {
     match cmd {
         Cmd::Local { run, delay, pipe } => {
+            if run.requests {
+                anyhow::bail!("--requests needs `listen` and `dial`");
+            }
             let mut all_ok = true;
             for spec in run.specs(Carrier::Pipe).map_err(anyhow::Error::msg)? {
                 let pipe = usize::try_from(pipe)?;

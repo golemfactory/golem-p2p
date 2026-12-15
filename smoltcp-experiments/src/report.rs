@@ -119,6 +119,13 @@ pub struct SideResult {
     /// This end's QUIC counters over the run (golem-p2p runs only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quic: Option<Value>,
+    /// Peak and current resident memory of this end's process at the end
+    /// of the run (`listen` and `dial`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub memory: Option<Memory>,
+    /// Request latencies (the dialer, with `--requests`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub requests: Option<Value>,
     pub error: Option<String>,
 }
 
@@ -126,6 +133,53 @@ impl SideResult {
     pub fn complete(&self) -> bool {
         self.error.is_none() && self.conns.iter().all(|c| c.done && c.error.is_none())
     }
+}
+
+/// Peak and current resident memory of this process, KiB (Linux:
+/// `VmHWM` and `VmRSS` in `/proc/self/status`).
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+pub struct Memory {
+    pub peak_kib: u64,
+    pub rss_kib: u64,
+}
+
+pub fn memory() -> Option<Memory> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    let field = |name: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(name))
+            .and_then(|v| v.split_whitespace().next())
+            .and_then(|v| v.parse::<u64>().ok())
+    };
+    Some(Memory {
+        peak_kib: field("VmHWM:")?,
+        rss_kib: field("VmRSS:")?,
+    })
+}
+
+/// Request latencies in milliseconds: how many were sent and answered,
+/// errors, and percentiles (nearest rank, as `sim` reports them).
+pub fn latencies(mut ms: Vec<f64>, errors: u64, sent: u64) -> Value {
+    ms.sort_by(|a, b| a.total_cmp(b));
+    let pct = |p: f64| -> Value {
+        match ms.len() {
+            0 => Value::Null,
+            n => json!(round(ms[((n - 1) as f64 * p).round() as usize], 3)),
+        }
+    };
+    let mean = (!ms.is_empty()).then(|| round(ms.iter().sum::<f64>() / ms.len() as f64, 3));
+    json!({
+        "sent": sent,
+        "answered": ms.len(),
+        "errors": errors,
+        "min_ms": pct(0.0),
+        "p50_ms": pct(0.5),
+        "p90_ms": pct(0.9),
+        "p99_ms": pct(0.99),
+        "max_ms": pct(1.0),
+        "mean_ms": mean,
+    })
 }
 
 /// CPU time of this process so far, from `/proc/self/stat` (Linux; user
@@ -291,10 +345,16 @@ pub fn report(
             "gbit_s": gbit_s,
             "steady_mib_s": steady_mib_s,
             "steady_gbit_s": steady_gbit_s,
+            // Time to first byte: the receiver's first byte, from its start
+            // of the run.
+            "ttfb_ms": first.is_finite().then(|| round(first * 1000.0, 2)),
         },
         "conns": conns,
         "link": smoltcp.then(|| json!({"dialer": dialer.link, "listener": listener.link})),
         "cpu": cpu,
+        "memory": (dialer.memory.is_some() || listener.memory.is_some())
+            .then(|| json!({"dialer": dialer.memory, "listener": listener.memory})),
+        "requests": dialer.requests,
         "complete": dialer.complete() && listener.complete(),
         "error": dialer.error.clone().or_else(|| listener.error.clone()),
     });
@@ -341,6 +401,12 @@ pub fn human(v: &Value) -> String {
         .sum();
     if v["tcp"].is_object() {
         s += &format!(", retransmits={retrans}");
+    }
+    if let Some(r) = v["requests"].as_object() {
+        s += &format!(
+            ", requests {} p50 {} ms p99 {} ms",
+            r["answered"], r["p50_ms"], r["p99_ms"]
+        );
     }
     if let Some(cpu) = v["cpu"].as_object() {
         let parts: Vec<String> = cpu

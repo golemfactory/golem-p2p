@@ -8,7 +8,9 @@
 //! [`Msg::Result`], and a last [`Msg::Ok`] from the listener once it is
 //! free for the next run. The run's data streams start with [`TAG_PACKETS`] (the
 //! one carrier stream of smoltcp's packets) or [`TAG_RAW`] (one per raw
-//! connection), the run ID and the connection index. The listener serves one
+//! connection), the run ID and the connection index. With `--requests`, the
+//! dialer opens one more stream per request, starting with [`TAG_REQUEST`],
+//! the run ID and the size of the answer it wants. The listener serves one
 //! run at a time.
 
 use std::{
@@ -38,13 +40,14 @@ use crate::{
     link::{self, Queue},
     raw,
     report::{self, CpuMeter, SideResult},
-    spec::{Carrier, Direction, RunSpec},
+    spec::{Carrier, Direction, MAX_REQUEST, Requests, RunSpec},
     stack::{self, Role},
 };
 
 const TAG_CONTROL: u8 = b'C';
 const TAG_PACKETS: u8 = b'P';
 const TAG_RAW: u8 = b'R';
+const TAG_REQUEST: u8 = b'Q';
 
 /// Longest control message.
 const MAX_LINE: u64 = 1 << 20;
@@ -52,6 +55,8 @@ const MAX_LINE: u64 = 1 << 20;
 const GRACE: Duration = Duration::from_secs(60);
 /// How long to wait for the peer's streams and messages around the data.
 const STEP_TIMEOUT: Duration = Duration::from_secs(20);
+/// A request without an answer by then counts as an error.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 
 #[derive(Debug, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -377,8 +382,97 @@ async fn serve_stream(
                 .await
                 .map_err(|_| anyhow!("run ended"))
         }
+        TAG_REQUEST => serve_request(router, send, recv).await,
         t => bail!("unknown stream tag {t}"),
     }
+}
+
+/// Answers one request of the current run: reads it to its end, then
+/// writes the answer and finishes the stream.
+async fn serve_request(
+    router: &Router,
+    mut send: SendStream,
+    mut recv: RecvStream,
+) -> anyhow::Result<()> {
+    let mut head = [0u8; 12];
+    tokio::time::timeout(STEP_TIMEOUT, recv.read_exact(&mut head)).await??;
+    let run = u64::from_be_bytes(head[..8].try_into().expect("8 bytes"));
+    let size = u32::from_be_bytes(head[8..].try_into().expect("4 bytes")) as usize;
+    match &*router.current.lock().expect("poisoned") {
+        Some((r, _)) if *r == run => {}
+        _ => bail!("request of a run that is not running"),
+    }
+    let mut n = 0;
+    while let Some(chunk) =
+        tokio::time::timeout(STEP_TIMEOUT, recv.read_chunk(usize::MAX)).await??
+    {
+        n += chunk.len();
+        if n > MAX_REQUEST {
+            bail!("request larger than {MAX_REQUEST} bytes");
+        }
+    }
+    send.write_all(&vec![0u8; size.min(MAX_REQUEST)]).await?;
+    send.finish()?;
+    Ok(())
+}
+
+/// The dialer's requests of a run, one at a time, until `until`.
+async fn request_loop(
+    conn: Connection,
+    from: NodeId,
+    to: NodeId,
+    run: u64,
+    r: Requests,
+    until: Instant,
+) -> Value {
+    let interval = Duration::from_secs_f64(r.interval_ms / 1000.0);
+    let body = vec![0u8; r.size];
+    let (mut ms, mut errors, mut sent) = (Vec::new(), 0u64, 0u64);
+    let mut next = Instant::now();
+    while next < until {
+        tokio::time::sleep_until(next.into()).await;
+        let t0 = Instant::now();
+        next = t0 + interval;
+        sent += 1;
+        let once = request(&conn, from, to, run, &r, &body);
+        match tokio::time::timeout(REQUEST_TIMEOUT, once).await {
+            Ok(Ok(())) => ms.push(t0.elapsed().as_secs_f64() * 1000.0),
+            Ok(Err(e)) => {
+                tracing::warn!("request {sent}: {e:#}");
+                errors += 1;
+            }
+            Err(_) => errors += 1,
+        }
+        next = next.max(Instant::now());
+    }
+    report::latencies(ms, errors, sent)
+}
+
+/// One request on a new stream, and its whole answer.
+async fn request(
+    conn: &Connection,
+    from: NodeId,
+    to: NodeId,
+    run: u64,
+    r: &Requests,
+    body: &[u8],
+) -> anyhow::Result<()> {
+    let (mut s, mut recv) = conn.open_bi(from, to).await?;
+    let mut msg = Vec::with_capacity(13 + body.len());
+    msg.push(TAG_REQUEST);
+    msg.extend_from_slice(&run.to_be_bytes());
+    msg.extend_from_slice(&(r.response_size as u32).to_be_bytes());
+    msg.extend_from_slice(body);
+    s.write_all(&msg).await?;
+    s.finish()?;
+    let mut got = 0;
+    while let Some(chunk) = recv.read_chunk(usize::MAX).await? {
+        got += chunk.len();
+    }
+    if got != r.response_size {
+        bail!("an answer of {got} bytes, not {}", r.response_size);
+    }
+    Ok(())
 }
 
 /// The listener's side of one run.
@@ -468,8 +562,9 @@ async fn run_side(
     let clock = Instant::now();
     let cpu = CpuMeter::start();
     let quic0 = quic_snapshot(conn);
-    // The data streams of this run.
+    // The data streams of this run (none with requests only).
     let wanted = match spec.carrier {
+        _ if spec.connections == 0 => 0,
         Carrier::Stream => 1,
         _ => spec.connections,
     };
@@ -502,8 +597,25 @@ async fn run_side(
         streams.push((index, s, r));
     }
     let deadline = spec.duration() + GRACE;
+    let requests = match (spec.requests, open) {
+        (Some(r), Some((ep, to))) => {
+            let until = Instant::now() + spec.duration();
+            let task = request_loop(conn.clone(), ep.node_id(), to, spec.run, r, until);
+            Some(tokio::spawn(task))
+        }
+        _ => None,
+    };
 
     let (mut local, carrier) = match spec.carrier {
+        // Requests only: both ends stay for the duration.
+        _ if spec.connections == 0 => {
+            tokio::time::sleep(spec.duration()).await;
+            let r = SideResult {
+                cpu: cpu.read(),
+                ..SideResult::default()
+            };
+            (r, None)
+        }
         Carrier::Raw => {
             let r = tokio::time::timeout(deadline, raw::run(spec, streams, sends, clock)).await;
             let mut r = r.unwrap_or_else(|_| SideResult {
@@ -547,7 +659,11 @@ async fn run_side(
             (local, Some((stop_tx, task, writer, reader)))
         }
     };
+    if let Some(task) = requests {
+        local.requests = task.await.ok();
+    }
     local.quic = Some(quic_delta(&quic0, &quic_snapshot(conn)));
+    local.memory = report::memory();
     let result = finish(local, control, lines).await;
     // Both ends are done (or one gave up): stop the stack, which finishes
     // the carrier stream.
@@ -998,7 +1114,7 @@ mod tests {
             panic!("dial expected");
         };
         let specs = carrier.iter().flat_map(|c| run.specs(*c).unwrap());
-        (dial, specs.map(|s| (s, None)).collect())
+        (*dial, specs.map(|s| (s, None)).collect())
     }
 
     #[test]
@@ -1129,6 +1245,68 @@ mod tests {
             .expect("the listener ends after its runs");
         assert!(served.unwrap().unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn requests_are_answered_alone_and_beside_a_transfer() {
+        let dir = test_dir("requests");
+        let record = dir.join("listener.record");
+        let listener = {
+            let record = record.clone();
+            tokio::spawn(async move {
+                let limit = Some(Duration::from_secs(60));
+                listen(&loopback(), limit, Some(record), Some(2), None).await
+            })
+        };
+        for _ in 0..200 {
+            let rec = std::fs::read_to_string(&record).unwrap_or_default();
+            if hex::decode(rec.trim()).is_ok_and(|b| VerifiedRecord::verify(&b).is_ok()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let peer = format!("@{}", record.display());
+        let base = [
+            "--bind",
+            "127.0.0.1:0",
+            "--peer-record",
+            &peer,
+            "--duration",
+            "1s",
+            "--carrier",
+            "raw",
+            "--requests",
+            "--request-interval",
+            "50ms",
+        ];
+        for conns in ["0", "1"] {
+            let (args, specs) = dial_command(&[&base[..], &["--conns", conns]].concat());
+            assert!(dial(&args, specs).await.unwrap());
+        }
+        let served = tokio::time::timeout(Duration::from_secs(30), listener)
+            .await
+            .expect("the listener ends after its runs");
+        assert!(served.unwrap().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn no_connections_need_requests() {
+        let (_, specs) = dial_command(&["--peer-record", "00", "--conns", "0", "--requests"]);
+        assert_eq!(specs[0].0.connections, 0);
+        assert!(specs[0].0.requests.is_some());
+        let cli = crate::Cli::try_parse_from([
+            "smoltcp-experiments",
+            "dial",
+            "--peer-record",
+            "00",
+            "--conns",
+            "0",
+        ]);
+        assert!(cli.is_ok_and(|c| match c.cmd {
+            crate::Cmd::Dial { run, carrier, .. } => run.specs(carrier[0]).is_err(),
+            _ => false,
+        }));
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

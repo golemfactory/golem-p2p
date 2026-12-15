@@ -1,0 +1,23 @@
+# ya-relay-measure
+
+Measures yagna's old network library, ya-relay, the way
+`smoltcp-experiments listen|dial` measures golem-p2p, so that one table
+holds both: a relay server and two nodes as separate processes on real UDP
+sockets, bulk data on one channel for a set time, request latency alone or
+beside it, one JSON line per run with the field names of
+`smoltcp-experiments`. What it measures, its options, the deviations from
+yagna's settings and the first figures: `docs/ya-relay-comparison.md`,
+sections 8 and 9.
+
+A crate of its own, outside the workspace (an empty `[workspace]` and its
+own `Cargo.lock`), so that the old library's dependencies do not enter the
+workspace or its security checks. It depends on ya-relay at the revision
+yagna pins and builds with the toolchain ya-relay pins
+(`rust-toolchain.toml`):
+
+    cd ya-relay-measure
+    cargo build --release                        # encryption on, as yagna
+    cargo build --release --no-default-features  # encryption off
+
+`compare.py` runs the cells of the comparison for both libraries and writes
+`results.jsonl` and `summary.md` (`python3 compare.py --help`).
