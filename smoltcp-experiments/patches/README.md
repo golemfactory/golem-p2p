@@ -15,6 +15,17 @@ here. Nothing here is used by a normal build.
       [patch.crates-io]
       noq-proto = { path = "/path/to/noq-proto-1.6.0" }
 
+* `noq-1.6.0-driver-budget.diff`: noq 1.6.0 whose connection driver
+  handles at most 64 events (mostly received datagrams) per poll and then
+  transmits. Each event costs a unit of tokio's cooperative budget (128 per
+  poll of a task); with more waiting, the unpatched driver spends the whole
+  budget on them, its transmits then find the socket "not ready", and a
+  busy receiver sends its acknowledgements and stream data late or, through
+  iroh, not at all (iroh drops a transmit its socket is not ready for). Used
+  with the patch above by `harness/relay-test/build.sh patched-driver`;
+  applied the same way to the sources of noq 1.6.0, with
+  `noq = { path = "/path/to/noq-1.6.0" }` added to `[patch.crates-io]`.
+
 * `smoltcp-0.14.0-sack-recovery.diff`: smoltcp 0.14.0 with SACK-based loss
   recovery (`Socket::set_sack_recovery`), a settable minimum retransmission
   timeout (`Socket::set_min_rto`) and a refused fast retransmit kept

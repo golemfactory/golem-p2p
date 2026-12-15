@@ -24,6 +24,12 @@ name: Relay test
 # `connection: fresh` gives each carrier a connection of its own instead of
 # starting it with the congestion window the previous run left.
 #
+# The receiving end's own sending: how many QUIC packets it sent per packet
+# it received, its congestion window, and TCP's round trip against QUIC's.
+# `quic_library: patched-driver` builds QUIC with a connection driver that
+# keeps part of tokio's cooperative budget for its transmits
+# (smoltcp-experiments/patches/README.md), to compare against `patched`.
+#
 # How the two node jobs of a pair meet: they run at the same time and exchange
 # public data through artifacts of this run, named with the pair's key
 # (harness/relay-test/wait-artifact.sh):
@@ -71,9 +77,9 @@ on:
         type: string
         default: 32MiB
       quic_library:
-        description: "patched: noq 1.6.0 with the gap limit raised (large windows); shipped: Cargo.lock as is (window 2MiB at most)"
+        description: "patched: noq 1.6.0 with the gap limit raised (large windows); patched-driver: also leaves the connection driver's transmits part of the task budget; shipped: Cargo.lock as is (window 2MiB at most)"
         type: choice
-        options: [patched, shipped]
+        options: [patched, patched-driver, shipped]
         default: patched
       relay_amount:
         description: Most data a run sends if it starts on the relay, 1MiB to 256MiB

@@ -1,0 +1,69 @@
+--- src/connection.rs.orig
++++ src/connection.rs
+@@ -265,11 +265,16 @@
+         let span = debug_span!("drive", id = conn.handle.0);
+         let _guard = span.enter();
+ 
+-        if let Err(e) = conn.process_conn_events(&self.0.shared, cx) {
+-            conn.terminate(e, &self.0.shared);
+-            return Poll::Ready(Ok(()));
+-        }
++        let more_events = match conn.process_conn_events(&self.0.shared, cx) {
++            Ok(more) => more,
++            Err(e) => {
++                conn.terminate(e, &self.0.shared);
++                return Poll::Ready(Ok(()));
++            }
++        };
+         let mut keep_going = conn.drive_transmit(cx)?;
++        // Events left waiting for the next poll.
++        keep_going |= more_events;
+         // If a timer expires, there might be more to transmit. When we transmit something, we
+         // might need to reset a timer. Hence, we must loop until neither happens.
+         keep_going |= conn.drive_timer(cx);
+@@ -1693,13 +1698,15 @@
+         }
+     }
+ 
++    /// Handles at most [`MAX_EVENTS_PER_POLL`] events; returns whether more may be waiting.
++    ///
+     /// If this returns `Err`, the endpoint is dead, so the driver should exit immediately.
+     fn process_conn_events(
+         &mut self,
+         shared: &Shared,
+         cx: &mut Context<'_>,
+-    ) -> Result<(), ConnectionError> {
+-        loop {
++    ) -> Result<bool, ConnectionError> {
++        for _ in 0..MAX_EVENTS_PER_POLL {
+             match self.conn_events.poll_recv(cx) {
+                 Poll::Ready(Some(ConnectionEvent::Rebind(sender))) => {
+                     self.sender = sender;
+@@ -1722,10 +1729,11 @@
+                     )));
+                 }
+                 Poll::Pending => {
+-                    return Ok(());
++                    return Ok(false);
+                 }
+             }
+         }
++        Ok(true)
+     }
+ 
+     fn forward_app_events(&mut self, shared: &Shared) {
+@@ -2041,6 +2049,14 @@
+ /// and allows other tasks (like receiving ACKs) to run in between.
+ const MAX_TRANSMIT_DATAGRAMS: usize = 20;
+ 
++/// The most events (received datagrams and others) the connection driver
++/// handles in one poll. Each costs one unit of tokio's cooperative budget,
++/// 128 per poll of a task; the transmits that follow need units too, or the
++/// socket reports that it is not ready and they wait for the next poll. A
++/// receiver with more events than the budget waiting at every poll would
++/// then not send its acknowledgements and other frames.
++const MAX_EVENTS_PER_POLL: usize = 64;
++
+ /// The maximum amount of datagrams that are sent in a single transmit
+ ///
+ /// This can be lower than the maximum platform capabilities, to avoid excessive

@@ -31,7 +31,8 @@
 #   RT_WINDOW        QUIC stream and connection windows and TCP buffers of
 #                    both ends (the QUIC send window is twice that): 1MiB to
 #                    64MiB; 2MiB at most with the shipped QUIC library
-#   RT_QUIC_LIBRARY  patched or shipped (harness/relay-test/build.sh)
+#   RT_QUIC_LIBRARY  patched, patched-driver or shipped
+#                    (harness/relay-test/build.sh)
 #   RT_RELAY_AMOUNT  most data a run sends if it starts on the relay:
 #                    1MiB to 256MiB
 #   RT_CONNECTION    shared (all runs on one connection: a run starts with
@@ -88,7 +89,8 @@ check() {
   n=${BASH_REMATCH[1]}
   ((10#$n >= 1 && 10#$n <= 256)) || fail "relay amount must be 1MiB to 256MiB"
   [[ ${RT_DIRECTION:-} =~ ^(upload|both)$ ]] || fail "direction must be upload or both"
-  [[ ${RT_QUIC_LIBRARY:-} =~ ^(patched|shipped)$ ]] || fail "QUIC library must be patched or shipped"
+  [[ ${RT_QUIC_LIBRARY:-} =~ ^(patched|patched-driver|shipped)$ ]] ||
+    fail "QUIC library must be patched, patched-driver or shipped"
   [[ ${RT_WINDOW:-} =~ ^([0-9]{1,2})MiB$ ]] || fail "window must be 1MiB to 64MiB"
   WINDOW_MIB=$((10#${BASH_REMATCH[1]}))
   ((WINDOW_MIB >= 1 && WINDOW_MIB <= 64)) || fail "window must be 1MiB to 64MiB"

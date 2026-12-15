@@ -192,6 +192,48 @@ def sending_quic(r):
     return r.get("quic") if r.get("direction") == "upload" else r.get("quic_listener")
 
 
+def receiving_quic(r):
+    """The QUIC counters of the run's receiving end."""
+    return r.get("quic_listener") if r.get("direction") == "upload" else r.get("quic")
+
+
+def per_packet_received(r):
+    """How many packets the receiving end got per packet it sent (the
+    sending end's packets stand for those it got), or None."""
+    snd, rcv = sending_quic(r) or {}, receiving_quic(r) or {}
+    got, sent = snd.get("sent_packets"), rcv.get("sent_packets")
+    if not got or not sent:
+        return None
+    return got / sent
+
+
+def tcp_rtt_factor(r):
+    """TCP's median round trip of the data, and it as a multiple of the
+    sending end's QUIC round trip; None without TCP."""
+    tcp = ((r.get("conns") or [{}])[0]).get("sender_tcp") or {}
+    p50 = (tcp.get("rtt_ms") or {}).get("p50")
+    path = (sending_quic(r) or {}).get("rtt_ms")
+    if p50 is None:
+        return None
+    return p50, (p50 / path if path else None)
+
+
+def reverse_text(r):
+    """The receiving end's sending: packets, what they carried, its
+    congestion window."""
+    rcv = receiving_quic(r)
+    if not rcv:
+        return "-"
+    ratio = per_packet_received(r)
+    text = f"{count(rcv.get('sent_packets'))} packets"
+    if ratio is not None:
+        text += f", 1 per {ratio:.0f} received"
+    acks = (((r.get("conns") or [{}])[0]).get("receiver_tcp") or {}).get("acks_out")
+    if acks is not None and rcv.get("sent_packets"):
+        text += f"; {count(acks)} TCP acknowledgements in them ({acks / rcv['sent_packets']:.1f} per packet)"
+    return text + f"; window {size(rcv.get('cwnd_start'))} → {size(rcv.get('cwnd'))}"
+
+
 def run_column(r):
     """The rows of one run, as text."""
     p = r.get("path") or {}
@@ -204,6 +246,7 @@ def run_column(r):
     tcp = conn.get("sender_tcp")
     rtt = (tcp or {}).get("rtt_ms") or {}
     relayed = p.get("start") != "direct"
+    factor = tcp_rtt_factor(r)
     rate = f"{num(t.get('steady_mib_s'), ' MiB/s')} ({num(t.get('steady_gbit_s'), ' Gbit/s')})"
     if relayed:
         rate += " relay path, not a throughput measurement"
@@ -221,6 +264,7 @@ def run_column(r):
         if not quic[sender]
         else f"{size(quic[sender].get('cwnd_start'))} → {size(quic[sender].get('cwnd'))}",
         "QUIC, receiving end": f"{receiver}: {quic_text(quic[receiver])}",
+        "receiving end's own sending": f"{receiver}: {reverse_text(r)}",
         "TCP resent (segments, bytes)": "-"
         if tcp is None
         else f"{tcp.get('retransmits')}, {tcp.get('retransmitted_bytes')}",
@@ -230,6 +274,7 @@ def run_column(r):
         "TCP RTT of the data (min, median, p90)": "-"
         if tcp is None
         else f"{num(rtt.get('min'))}, {num(rtt.get('p50'))}, {num(rtt.get('p90'))} ms",
+        "TCP's median RTT, times QUIC's": "-" if not factor or factor[1] is None else f"{factor[1]:.1f}",
     }
 
 
@@ -429,6 +474,24 @@ def losses_short(p, sender="dialer"):
         f"{count(ls['lost'])}: receiver {count(sum(ls['receiver'].values()))}, "
         f"sender {count(sum(ls['sender'].values()))}, not seen {count(ls['unseen'])}"
     )
+
+
+def reverse_short(r):
+    """The receiving end's sending in a run, short: 1 packet per N it
+    received, its window at the end, and TCP's median RTT as a multiple of
+    QUIC's."""
+    if not r:
+        return "-"
+    ratio = per_packet_received(r)
+    rcv = receiving_quic(r) or {}
+    factor = tcp_rtt_factor(r)
+    parts = [
+        "-" if ratio is None else f"1 per {ratio:.0f}",
+        size(rcv.get("cwnd")),
+    ]
+    if factor and factor[1] is not None:
+        parts.append(f"{factor[1]:.1f}×")
+    return ", ".join(parts)
 
 
 def netem_drops(p):
@@ -780,8 +843,9 @@ def render(env, results, attempt):
         "| pair | clouds, listener / dialer | added RTT | RTT (base) | path | raw: steady / avg MiB/s "
         "| TCP: steady / avg MiB/s | window per RTT, MiB/s | busiest thread, dialer / listener: raw; TCP "
         "| QUIC lost of sent, congestion events: raw; TCP | dialer → listener losses: where "
+        "| receiving end: packets per packet received, window; TCP RTT × QUIC's: raw; TCP "
         "| TCP resent, timeouts | netem drops, dialer / listener | result |",
-        "| --- " * 14 + "|",
+        "| --- " * 15 + "|",
     ]
     for p in ps:
         raw, tcp = p.run("raw"), p.run("stream")
@@ -797,7 +861,8 @@ def render(env, results, attempt):
             f"| {delay} ms{' (netem)' if p.pair.get('netem') and not delay else ''} "
             f"| {rtt} | {first.get('start', '-')} | {rates(raw)} | {rates(tcp)} "
             f"| {'-' if w is None else f'{w:.0f}'} | {busiest(raw)}; {busiest(tcp)} "
-            f"| {loss(raw)}; {loss(tcp)} | {losses_short(p)} | {tcp_resent(tcp)} | {netem_drops(p)} "
+            f"| {loss(raw)}; {loss(tcp)} | {losses_short(p)} | {reverse_short(raw)}; {reverse_short(tcp)} "
+            f"| {tcp_resent(tcp)} | {netem_drops(p)} "
             f"| {p.result()} |"
         )
     out += [
@@ -809,7 +874,15 @@ def render(env, results, attempt):
         "limit, not the network; time the kernel spends in the qdisc is not counted. "
         "QUIC: the sending end's counters. Losses: packets the dialer sent that QUIC "
         "declared lost, against the drops the receiving and the sending runner's kernels "
-        "counted; the rest was not seen on either runner (each pair's details).",
+        "counted; the rest was not seen on either runner (each pair's details). "
+        "Receiving end: one QUIC packet it sent per so many it received (its "
+        "acknowledgements, flow control and, in the TCP run, TCP's acknowledgements), "
+        "its congestion window at the end, and TCP's median round trip as a multiple of "
+        "QUIC's. One packet per hundreds received, the smallest window (2.8 KiB) after "
+        "losses that neither kernel counted, and a TCP round trip several times QUIC's "
+        "are the signs of a receiving end whose QUIC could not send in time: TCP's "
+        "acknowledgements wait, and TCP's window carries less per round trip "
+        "(quic_library `patched-driver` is the build in which it can).",
         "",
     ]
     for p in ps:
