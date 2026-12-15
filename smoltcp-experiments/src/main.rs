@@ -70,6 +70,19 @@ enum Cmd {
         /// Keep the latest record (hex) in this file.
         #[arg(long)]
         record_file: Option<PathBuf>,
+        /// Exit after this many runs; the exit code is 0 only if all of
+        /// them completed at both ends (3 if not, or if fewer came in time).
+        #[arg(long, value_parser = clap::value_parser!(u32).range(1..))]
+        runs: Option<u32>,
+        /// Refuse streams of any other node.
+        #[arg(long, value_name = "NODE_ID")]
+        accept_from: Option<golem_p2p::NodeId>,
+    },
+    /// Write a new secret identity key (hex, for `--key`) to a file that
+    /// does not exist yet, and print its node ID.
+    Keygen {
+        #[arg(long)]
+        out: PathBuf,
     },
     /// The agent of a kernel node, in the node's network namespace (started
     /// by kernel-netns.sh; `sim` talks to it).
@@ -81,9 +94,10 @@ enum Cmd {
         #[command(flatten)]
         dial: node::DialArgs,
         /// stream: smoltcp's packets on one golem-p2p stream; raw: the bytes
-        /// on golem-p2p streams, one per connection.
-        #[arg(long, value_enum, default_value = "stream")]
-        carrier: Carrier,
+        /// on golem-p2p streams, one per connection. Several (`raw,stream`):
+        /// the runs of each, in this order, on the same connection.
+        #[arg(long, value_enum, value_delimiter = ',', default_value = "stream")]
+        carrier: Vec<Carrier>,
         #[command(flatten)]
         run: RunArgs,
     },
@@ -311,20 +325,23 @@ async fn run(cmd: Cmd) -> anyhow::Result<bool> {
             node,
             duration,
             record_file,
-        } => {
-            node::listen(&node, duration, record_file).await?;
+            runs,
+            accept_from,
+        } => node::listen(&node, duration, record_file, runs, accept_from).await,
+        Cmd::Keygen { out } => {
+            println!("{}", node::keygen(&out)?);
             Ok(true)
         }
         Cmd::Dial { dial, carrier, run } => {
-            if carrier == Carrier::Pipe {
+            if carrier.contains(&Carrier::Pipe) {
                 anyhow::bail!("the pipe carrier is for `local` only");
             }
-            let specs = run
-                .specs(carrier)
-                .map_err(anyhow::Error::msg)?
-                .into_iter()
-                .map(|s| (s, run.label.clone()))
-                .collect();
+            let mut specs = Vec::new();
+            for c in carrier {
+                for s in run.specs(c).map_err(anyhow::Error::msg)? {
+                    specs.push((s, run.label.clone()));
+                }
+            }
             node::dial(&dial, specs).await
         }
         Cmd::Sim(args) => sim::run(&args).await,
@@ -367,7 +384,7 @@ mod tests {
         let Cmd::Dial { carrier, run, .. } = cli.cmd else {
             panic!("dial expected");
         };
-        let specs = run.specs(carrier).unwrap();
+        let specs = run.specs(carrier[0]).unwrap();
         assert_eq!(specs.len(), 4);
         assert_eq!(specs[1].direction, Direction::Download);
         let t = &specs[0].tcp;
@@ -375,5 +392,55 @@ mod tests {
             (t.ack_delay_ms, t.nagle, t.rx_buffer),
             (None, false, 4 << 20)
         );
+    }
+
+    #[test]
+    fn listener_runs_and_keyed_dialer() {
+        let id = "0x00000000000000000000000000000000000000aa";
+        let relay = "https://relay.example:443,quic=7842";
+        let cli = Cli::try_parse_from([
+            "smoltcp-experiments",
+            "listen",
+            "--relay",
+            relay,
+            "--relay-only",
+            "--runs",
+            "2",
+            "--accept-from",
+            id,
+        ])
+        .unwrap();
+        let Cmd::Listen {
+            runs, accept_from, ..
+        } = cli.cmd
+        else {
+            panic!("listen expected");
+        };
+        assert_eq!(runs, Some(2));
+        assert_eq!(accept_from.map(|a| a.to_string()), Some(id.to_string()));
+        // Relays only, but no relay: refused.
+        assert!(Cli::try_parse_from(["smoltcp-experiments", "listen", "--relay-only"]).is_err());
+        let cli = Cli::try_parse_from([
+            "smoltcp-experiments",
+            "dial",
+            "--peer-record",
+            "00",
+            "--key",
+            "dialer.key",
+            "--relay-amount",
+            "64MiB",
+            "--carrier",
+            "raw,stream",
+            "--quic-stream-window",
+            "32MiB",
+        ])
+        .unwrap();
+        let Cmd::Dial { dial, carrier, .. } = cli.cmd else {
+            panic!("dial expected");
+        };
+        assert_eq!(dial.relay_amount, Some(64 << 20));
+        assert_eq!(carrier, [Carrier::Raw, Carrier::Stream]);
+        assert!(Cli::try_parse_from(["smoltcp-experiments", "listen", "--runs", "0"]).is_err());
+        assert!(Cli::try_parse_from(["smoltcp-experiments", "keygen", "--out", "k"]).is_ok());
     }
 }

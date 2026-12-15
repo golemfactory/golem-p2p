@@ -318,6 +318,7 @@ fn step(c: &mut Conn, s: &mut tcp::Socket, spec: &RunSpec, clock: Instant, now: 
                 c.side.first_s = at();
             }
             c.side.last_s = at();
+            c.side.received_at(secs(now - clock));
             progress = true;
         }
         if !s.may_recv() {

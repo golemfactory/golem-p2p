@@ -100,12 +100,13 @@ async fn sink(
         {
             return Err(format!("received data differs at offset {at}"));
         }
-        let t = Some(secs(clock.elapsed()));
+        let t = secs(clock.elapsed());
         if side.first_s.is_none() {
-            side.first_s = t;
+            side.first_s = Some(t);
         }
-        side.last_s = t;
+        side.last_s = Some(t);
         side.bytes += chunk.len() as u64;
+        side.received_at(t);
     }
     Ok(())
 }

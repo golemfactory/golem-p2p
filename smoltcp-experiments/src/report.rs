@@ -26,6 +26,44 @@ pub struct ConnSide {
     pub error: Option<String>,
     /// TCP counters of the connection seen at this end (smoltcp carriers).
     pub tcp: Option<FlowStats>,
+    /// The receiver's bytes so far, every `PROGRESS_EVERY` seconds at
+    /// most: (seconds as in `first_s`, bytes). For the steady rate.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub progress: Vec<(f64, u64)>,
+}
+
+/// Least time between two `progress` samples, seconds.
+const PROGRESS_EVERY: f64 = 0.1;
+
+impl ConnSide {
+    /// Records the bytes received by `t` (seconds), at most every
+    /// `PROGRESS_EVERY`.
+    pub fn received_at(&mut self, t: f64) {
+        if self
+            .progress
+            .last()
+            .is_none_or(|(last, _)| t - last >= PROGRESS_EVERY)
+        {
+            self.progress.push((t, self.bytes));
+        }
+    }
+}
+
+/// The steady part of a transfer the receivers saw from `first` to `last`
+/// (seconds) with `bytes` in total: bytes and seconds from the latest
+/// `progress` sample at or before half the transfer to its end (exact for
+/// one connection). `None` without such a sample.
+fn steady(conns: &[ConnSide], bytes: u64, first: f64, last: f64) -> Option<(u64, f64)> {
+    let mid = first + (last - first) / 2.0;
+    let (mut from_bytes, mut from_s) = (0u64, None::<f64>);
+    for c in conns {
+        if let Some((t, b)) = c.progress.iter().take_while(|(t, _)| *t <= mid).last() {
+            from_bytes += b;
+            from_s = Some(from_s.map_or(*t, |s| s.max(*t)));
+        }
+    }
+    let from_s = from_s?;
+    (last > from_s).then(|| (bytes.saturating_sub(from_bytes), last - from_s))
 }
 
 /// User and system CPU time of this process over an interval.
@@ -38,6 +76,35 @@ pub struct Cpu {
     pub cores: f64,
     /// Worker threads of the process's runtime.
     pub threads: usize,
+    /// The same for the busiest thread of the process (Linux): near 1.0,
+    /// that thread was the limit.
+    #[serde(default)]
+    pub busiest_thread: f64,
+}
+
+/// CPU seconds (user and system) of each thread of this process by thread
+/// ID (Linux `/proc`; empty elsewhere).
+fn thread_times() -> std::collections::HashMap<u64, f64> {
+    let mut m = std::collections::HashMap::new();
+    let Ok(dir) = std::fs::read_dir("/proc/self/task") else {
+        return m;
+    };
+    for e in dir.flatten() {
+        let Some(tid) = e.file_name().to_str().and_then(|s| s.parse().ok()) else {
+            continue;
+        };
+        let Ok(stat) = std::fs::read_to_string(e.path().join("stat")) else {
+            continue;
+        };
+        // utime and stime are fields 14 and 15, after the command name.
+        let Some((_, rest)) = stat.rsplit_once(')') else {
+            continue;
+        };
+        let f: Vec<&str> = rest.split_whitespace().collect();
+        let tick = |i: usize| f.get(i).and_then(|x| x.parse::<f64>().ok()).unwrap_or(0.0);
+        m.insert(tid, (tick(11) + tick(12)) / 100.0);
+    }
+    m
 }
 
 /// Worker threads of this process's runtime (set once at start).
@@ -77,6 +144,7 @@ pub fn cpu_times() -> Option<(f64, f64)> {
 pub struct CpuMeter {
     start: Instant,
     times: Option<(f64, f64)>,
+    threads: std::collections::HashMap<u64, f64>,
 }
 
 impl CpuMeter {
@@ -84,6 +152,7 @@ impl CpuMeter {
         Self {
             start: Instant::now(),
             times: cpu_times(),
+            threads: thread_times(),
         }
     }
 
@@ -92,12 +161,17 @@ impl CpuMeter {
         let (u1, s1) = cpu_times()?;
         let wall_s = self.start.elapsed().as_secs_f64();
         let (user_s, sys_s) = (u1 - u0, s1 - s0);
+        let busiest = thread_times()
+            .iter()
+            .map(|(tid, s)| s - self.threads.get(tid).copied().unwrap_or(0.0))
+            .fold(0.0, f64::max);
         Some(Cpu {
             user_s: round(user_s, 2),
             sys_s: round(sys_s, 2),
             wall_s: round(wall_s, 3),
             cores: round((user_s + sys_s) / wall_s.max(1e-9), 3),
             threads: THREADS.get().copied().unwrap_or(0),
+            busiest_thread: round(busiest / wall_s.max(1e-9), 3),
         })
     }
 }
@@ -176,6 +250,10 @@ pub fn report(
     }
     let seconds = if last > first { last - first } else { 0.0 };
     let (mib_s, gbit_s) = rate(bytes, seconds);
+    let (steady_mib_s, steady_gbit_s) = match steady(&receiver.conns, bytes, first, last) {
+        Some((b, s)) if seconds > 0.0 => rate(b, s),
+        _ => (Value::Null, Value::Null),
+    };
     let t = &spec.tcp;
     let smoltcp = spec.carrier != crate::spec::Carrier::Raw;
     let mut v = json!({
@@ -211,6 +289,8 @@ pub fn report(
             "seconds": round(seconds, 4),
             "mib_s": mib_s,
             "gbit_s": gbit_s,
+            "steady_mib_s": steady_mib_s,
+            "steady_gbit_s": steady_gbit_s,
         },
         "conns": conns,
         "link": smoltcp.then(|| json!({"dialer": dialer.link, "listener": listener.link})),
@@ -246,9 +326,10 @@ pub fn human(v: &Value) -> String {
     }
     let total = &v["total"];
     s += &format!(
-        ": {} MiB/s ({} Gbit/s), {:.1} MiB in {} s",
+        ": {} MiB/s ({} Gbit/s, steady {} MiB/s), {:.1} MiB in {} s",
         total["mib_s"],
         total["gbit_s"],
+        total["steady_mib_s"],
         total["bytes"].as_u64().unwrap_or(0) as f64 / (1 << 20) as f64,
         total["seconds"],
     );
@@ -264,7 +345,13 @@ pub fn human(v: &Value) -> String {
     if let Some(cpu) = v["cpu"].as_object() {
         let parts: Vec<String> = cpu
             .iter()
-            .filter_map(|(k, c)| Some(format!("{k} {}", c["cores"].as_f64()?)))
+            .filter_map(|(k, c)| {
+                Some(format!(
+                    "{k} {} (busiest thread {})",
+                    c["cores"].as_f64()?,
+                    c["busiest_thread"]
+                ))
+            })
             .collect();
         s += &format!(", cpu cores: {}", parts.join(", "));
     }
@@ -286,4 +373,54 @@ fn unix_time() -> f64 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default();
     round(t.as_secs_f64(), 3)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn steady_rate_is_the_second_half() {
+        // 1 MB in the first second, then 4 MB per second for two seconds.
+        let mut c = ConnSide::default();
+        for (t, bytes) in [
+            (0.0, 0),
+            (1.0, 1_000_000),
+            (1.5, 3_000_000),
+            (2.0, 5_000_000),
+        ] {
+            c.bytes = bytes;
+            c.received_at(t);
+        }
+        // Samples closer than PROGRESS_EVERY are not kept.
+        c.bytes = 5_100_000;
+        c.received_at(2.05);
+        assert_eq!(c.progress.len(), 4);
+        let (first, last, total) = (0.0, 3.0, 9_000_000);
+        // Half is at 1.5 s: 6 MB in the last 1.5 s.
+        assert_eq!(
+            steady(&[c.clone()], total, first, last),
+            Some((6_000_000, 1.5))
+        );
+        // Without a sample before the middle there is no steady rate.
+        c.progress.clear();
+        assert_eq!(steady(&[c], total, first, last), None);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn busiest_thread_is_measured() {
+        let meter = CpuMeter::start();
+        let t = Instant::now();
+        let mut x = 0u64;
+        while t.elapsed() < Duration::from_millis(200) {
+            x = std::hint::black_box(x.wrapping_add(1));
+        }
+        let cpu = meter.read().expect("Linux");
+        // One thread spun for most of the time.
+        assert!(
+            cpu.busiest_thread > 0.5 && cpu.busiest_thread <= cpu.cores + 0.05,
+            "{cpu:?}"
+        );
+    }
 }

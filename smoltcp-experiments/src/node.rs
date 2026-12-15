@@ -13,7 +13,7 @@
 
 use std::{
     net::SocketAddr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -22,7 +22,8 @@ use anyhow::{Context as _, anyhow, bail};
 use clap::Args;
 use golem_p2p::{
     Connection, Endpoint, Event, HttpDirectory, Identities, InMemorySigner, MemoryDiscovery,
-    MultiDiscovery, NodeId, PathKind, RecvStream, SendStream, TransportMode, VerifiedRecord,
+    MultiDiscovery, NodeId, PathKind, RecvStream, SendStream, TransportMode, TransportTuning,
+    VerifiedRecord,
     iroh::{RelayConfig, tls::CaTlsConfig},
 };
 use rustls_pki_types::{CertificateDer, pem::PemObject};
@@ -81,6 +82,77 @@ pub struct NodeArgs {
     /// `127.0.0.1:0` for loopback runs.
     #[arg(long)]
     bind: Option<SocketAddr>,
+    /// Use the relays only, no direct UDP: the connection stays relayed.
+    #[arg(long, requires = "relay")]
+    relay_only: bool,
+    /// File with the secret identity key (hex, from `keygen`) instead of a
+    /// new temporary identity.
+    #[arg(long, value_name = "FILE")]
+    key: Option<PathBuf>,
+    /// QUIC: this end's receive window of one stream, e.g. `16MiB`
+    /// (default 1 250 000 bytes; with noq-proto 1.4.0 keep it at 2 MiB or
+    /// less, see `docs/simulated-network.md`, section 5).
+    #[arg(long, value_parser = crate::spec::parse_bytes)]
+    quic_stream_window: Option<u64>,
+    /// QUIC: this end's receive window of a connection, all streams
+    /// together (default: no limit beyond the stream windows).
+    #[arg(long, value_parser = crate::spec::parse_bytes)]
+    quic_conn_window: Option<u64>,
+    /// QUIC: what this end keeps unacknowledged on a connection (default
+    /// 10 000 000 bytes).
+    #[arg(long, value_parser = crate::spec::parse_bytes)]
+    quic_send_window: Option<u64>,
+}
+
+impl NodeArgs {
+    /// The QUIC settings of `--quic-*`, or `None` for golem-p2p's defaults.
+    fn tuning(&self) -> Option<TransportTuning> {
+        if self.quic_stream_window.is_none()
+            && self.quic_conn_window.is_none()
+            && self.quic_send_window.is_none()
+        {
+            return None;
+        }
+        let mut t = TransportTuning::default();
+        if let Some(w) = self.quic_stream_window {
+            t.stream_receive_window = w;
+        }
+        t.receive_window = self.quic_conn_window.or(t.receive_window);
+        if let Some(w) = self.quic_send_window {
+            t.send_window = w;
+        }
+        Some(t)
+    }
+}
+
+/// Writes a new secret identity key (hex) to `path`, which must not exist
+/// (created with mode 0600), and returns its node ID.
+pub fn keygen(path: &Path) -> anyhow::Result<NodeId> {
+    use std::io::Write;
+    let signer = InMemorySigner::new();
+    let id = signer.generate();
+    let secret = signer.secret(id).context("the new key")?;
+    let mut opts = std::fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    opts.open(path)
+        .and_then(|mut f| f.write_all(hex::encode(secret).as_bytes()))
+        .with_context(|| format!("writing {}", path.display()))?;
+    Ok(id)
+}
+
+/// Reads a secret identity key written by [`keygen`].
+fn read_key(path: &Path) -> anyhow::Result<[u8; 32]> {
+    let text =
+        std::fs::read_to_string(path).with_context(|| format!("reading {}", path.display()))?;
+    let mut key = [0u8; 32];
+    hex::decode_to_slice(text.trim(), &mut key)
+        .with_context(|| format!("{} must hold 64 hex digits", path.display()))?;
+    Ok(key)
 }
 
 fn parse_relay(s: &str) -> Result<RelayConfig, String> {
@@ -95,15 +167,19 @@ fn parse_relay(s: &str) -> Result<RelayConfig, String> {
     })
 }
 
-/// Binds an endpoint with a new temporary identity (its key is never
-/// written anywhere). `peer` is a record the dialer was given.
+/// Binds an endpoint with the `--key` identity, or a new temporary identity
+/// (its key is never written anywhere). `peer` is a record the dialer was
+/// given.
 async fn bind(
     args: &NodeArgs,
     peer: Option<&VerifiedRecord>,
     record_ttl: Option<Duration>,
 ) -> anyhow::Result<Endpoint> {
     let signer = InMemorySigner::new();
-    let id = signer.generate();
+    let id = match &args.key {
+        Some(path) => signer.add_secret(&read_key(path)?)?,
+        None => signer.generate(),
+    };
     let memory = MemoryDiscovery::new();
     if let Some(rec) = peer {
         memory.store().insert(rec);
@@ -114,6 +190,8 @@ async fn bind(
     }
     let mode = if args.relay.is_empty() {
         TransportMode::DirectOnly
+    } else if args.relay_only {
+        TransportMode::RelayOnly
     } else {
         TransportMode::DirectAndRelay
     };
@@ -139,6 +217,9 @@ async fn bind(
     if let Some(ttl) = record_ttl {
         b = b.record_ttl(ttl);
     }
+    if let Some(t) = args.tuning() {
+        b = b.transport_tuning(t);
+    }
     Ok(b.bind().await?)
 }
 
@@ -162,16 +243,24 @@ type DataStream = (u8, usize, SendStream, RecvStream);
 #[derive(Default)]
 struct Router {
     current: Mutex<Option<(u64, mpsc::Sender<DataStream>)>>,
+    /// Told when a run ends (whether it completed at both ends) and on
+    /// which connection, with `--runs`.
+    ended: Option<mpsc::UnboundedSender<(bool, Connection)>>,
 }
 
 /// Runs a listener until `duration` (or forever) or SIGINT/SIGTERM. Prints
 /// its `ready` line on stdout and, if `record_file` is given, keeps its
-/// latest record there (hex).
+/// latest record there (hex). With `accept_from`, streams of any other node
+/// are refused. With `runs`, it ends after that many runs instead, and
+/// returns whether all of them completed at both ends (false if fewer
+/// came).
 pub async fn listen(
     args: &NodeArgs,
     duration: Option<Duration>,
     record_file: Option<PathBuf>,
-) -> anyhow::Result<()> {
+    runs: Option<u32>,
+    accept_from: Option<NodeId>,
+) -> anyhow::Result<bool> {
     // A long-lived record, so that a dialer given it at the start can still
     // use it hours later.
     let ep = bind(args, None, Some(Duration::from_secs(12 * 3600))).await?;
@@ -185,11 +274,25 @@ pub async fn listen(
         }
     };
     write_record(&ep.local_record());
-    let router = Arc::new(Router::default());
+    let (ended_tx, mut ended_rx) = mpsc::unbounded_channel();
+    let router = Arc::new(Router {
+        ended: runs.map(|_| ended_tx),
+        ..Router::default()
+    });
     let accept = async {
         while let Some(inc) = ep.accept().await {
-            let router = router.clone();
             let peer = inc.from();
+            if accept_from.is_some_and(|id| id != peer) {
+                eprintln!("refused a stream from {peer}: not the expected dialer");
+                tokio::spawn(async move {
+                    let (mut send, _recv) = inc.into_streams();
+                    let msg = Msg::Error("not the expected dialer".into());
+                    let _ = write_msg(&mut send, &msg).await;
+                    let _ = send.finish();
+                });
+                continue;
+            }
+            let router = router.clone();
             let conn = inc.connection().clone();
             tokio::spawn(async move {
                 let (send, recv) = inc.into_streams();
@@ -214,14 +317,41 @@ pub async fn listen(
             None => std::future::pending().await,
         }
     };
+    // With `runs`: whether all completed, and the last one's connection.
+    let served = async {
+        let (mut all_complete, mut last) = (true, None);
+        for _ in 0..runs.unwrap_or(0) {
+            let (complete, conn) = ended_rx.recv().await?;
+            all_complete &= complete;
+            last = Some(conn);
+        }
+        Some((all_complete, last?))
+    };
+    let mut done = None;
     tokio::select! {
         _ = accept => {}
         _ = records => {}
         _ = stop => {}
         _ = crate::shutdown_signal() => {}
+        Some(d) = served, if runs.is_some() => done = Some(d),
     }
+    let Some(runs) = runs else {
+        ep.close().await;
+        return Ok(true);
+    };
+    let complete = match done {
+        Some((complete, conn)) => {
+            // Let the dialer read the last messages and close first.
+            let _ = tokio::time::timeout(STEP_TIMEOUT, conn.closed()).await;
+            complete
+        }
+        None => {
+            eprintln!("fewer than {runs} runs from a dialer before the listener stopped");
+            false
+        }
+    };
     ep.close().await;
-    Ok(())
+    Ok(complete)
 }
 
 async fn serve_stream(
@@ -307,14 +437,17 @@ async fn serve_run(
             local.complete(),
             peer.complete()
         );
-        Ok(())
+        Ok(local.complete() && peer.complete())
     }
     .await;
     *router.current.lock().expect("poisoned") = None;
     // Tell the dialer this end is free for the next run.
     let _ = write_msg(&mut send, &Msg::Ok).await;
     let _ = send.finish();
-    result
+    if let Some(ended) = &router.ended {
+        let _ = ended.send((matches!(result, Ok(true)), conn.clone()));
+    }
+    result.map(drop)
 }
 
 /// One end's part of a run once both ends agreed on `spec`: sets up the
@@ -486,6 +619,19 @@ pub struct DialArgs {
     /// report the path).
     #[arg(long)]
     pub require_direct: bool,
+    /// A run that starts on a path that is not direct (through a relay)
+    /// sends at most this much, whatever `--amount` says, e.g. `64MiB`.
+    #[arg(long, value_parser = crate::spec::parse_bytes)]
+    pub relay_amount: Option<u64>,
+}
+
+/// The amount of a run that starts on `path`: `--relay-amount` caps it
+/// unless the path is direct.
+fn run_amount(amount: Option<u64>, path: PathKind, relay_amount: Option<u64>) -> Option<u64> {
+    match (path, relay_amount) {
+        (PathKind::Direct, _) | (_, None) => amount,
+        (_, Some(cap)) => Some(amount.map_or(cap, |a| a.min(cap))),
+    }
 }
 
 /// Samples the connection's path while runs go on.
@@ -559,8 +705,12 @@ pub async fn dial(args: &DialArgs, specs: Vec<(RunSpec, Option<String>)>) -> any
         (Some(r), None) => r.default_id(),
         (None, None) => bail!("give --peer-record or --to"),
     };
+    if args.relay_amount == Some(0) {
+        bail!("--relay-amount must be above 0");
+    }
     let started = Instant::now();
     let ep = bind(&args.node, record.as_ref(), None).await?;
+    let bound = started.elapsed();
     let conn = tokio::time::timeout(STEP_TIMEOUT, ep.connect(to))
         .await
         .context("connect timed out")??;
@@ -606,8 +756,9 @@ pub async fn dial(args: &DialArgs, specs: Vec<(RunSpec, Option<String>)>) -> any
     }
 
     let mut all_ok = true;
-    for (spec, label) in specs {
+    for (mut spec, label) in specs {
         let start_path = conn.path();
+        spec.amount = run_amount(spec.amount, start_path, args.relay_amount);
         let first_sample = log.lock().expect("poisoned").samples.len();
         let quic0 = quic_snapshot(&conn);
         let run = dial_run(&ep, &conn, to, &spec).await;
@@ -635,6 +786,9 @@ pub async fn dial(args: &DialArgs, specs: Vec<(RunSpec, Option<String>)>) -> any
                         "relay_samples": samples.iter().filter(|p| **p == PathKind::Relay).count(),
                         "samples": samples.len(),
                         "time_to_direct_ms": log.lock().expect("poisoned").first_direct.map(|d| d.as_millis()),
+                        "bind_ms": bound.as_millis(),
+                        "connect_ms": (connected - bound).as_millis(),
+                        "rtt_ms": quic0["rtt_ms"],
                     }),
                 ),
                 ("quic", quic_delta(&quic0, &quic1)),
@@ -687,4 +841,141 @@ async fn dial_run(
     // Wait until the listener is free for the next run.
     let _ = tokio::time::timeout(STEP_TIMEOUT, read_msg(&mut lines)).await;
     r
+}
+
+#[cfg(test)]
+mod tests {
+    use clap::Parser;
+
+    use super::*;
+
+    /// A new empty directory for one test.
+    fn test_dir(name: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("smoltcp-experiments-{}-{name}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    /// Loopback only, no relay.
+    fn loopback() -> NodeArgs {
+        NodeArgs {
+            relay: Vec::new(),
+            relay_ca: Vec::new(),
+            directory: Vec::new(),
+            bind: Some(([127, 0, 0, 1], 0).into()),
+            relay_only: false,
+            key: None,
+            // Large windows, as for the measurements between machines.
+            quic_stream_window: Some(16 << 20),
+            quic_conn_window: Some(16 << 20),
+            quic_send_window: Some(32 << 20),
+        }
+    }
+
+    /// The dialer's settings and runs, from its command line.
+    fn dial_command(args: &[&str]) -> (DialArgs, Vec<(RunSpec, Option<String>)>) {
+        let cli =
+            crate::Cli::try_parse_from(["smoltcp-experiments", "dial"].iter().chain(args)).unwrap();
+        let crate::Cmd::Dial { dial, carrier, run } = cli.cmd else {
+            panic!("dial expected");
+        };
+        let specs = carrier.iter().flat_map(|c| run.specs(*c).unwrap());
+        (dial, specs.map(|s| (s, None)).collect())
+    }
+
+    #[test]
+    fn relay_amount_caps_runs_off_the_direct_path() {
+        let (cap, big) = (Some(64 << 20), Some(1 << 30));
+        assert_eq!(run_amount(None, PathKind::Direct, cap), None);
+        assert_eq!(run_amount(big, PathKind::Direct, cap), big);
+        assert_eq!(run_amount(None, PathKind::Relay, cap), cap);
+        assert_eq!(run_amount(big, PathKind::Unknown, cap), cap);
+        assert_eq!(
+            run_amount(Some(1 << 20), PathKind::Relay, cap),
+            Some(1 << 20)
+        );
+        assert_eq!(run_amount(big, PathKind::Relay, None), big);
+    }
+
+    #[test]
+    fn keygen_writes_a_key_that_bind_reads() {
+        let dir = test_dir("keygen");
+        let path = dir.join("node.key");
+        let id = keygen(&path).unwrap();
+        let signer = InMemorySigner::new();
+        assert_eq!(signer.add_secret(&read_key(&path).unwrap()).unwrap(), id);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        // An existing file is never overwritten.
+        assert!(keygen(&path).is_err());
+        assert_eq!(signer.add_secret(&read_key(&path).unwrap()).unwrap(), id);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn listener_serves_its_runs_to_the_expected_dialer_only() {
+        let dir = test_dir("runs");
+        let key = dir.join("dialer.key");
+        let other = dir.join("other.key");
+        let record = dir.join("listener.record");
+        let expected = keygen(&key).unwrap();
+        keygen(&other).unwrap();
+        let listener = {
+            let record = record.clone();
+            tokio::spawn(async move {
+                let limit = Some(Duration::from_secs(60));
+                listen(&loopback(), limit, Some(record), Some(2), Some(expected)).await
+            })
+        };
+        for _ in 0..200 {
+            let rec = std::fs::read_to_string(&record).unwrap_or_default();
+            if hex::decode(rec.trim()).is_ok_and(|b| VerifiedRecord::verify(&b).is_ok()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let peer = format!("@{}", record.display());
+        let run = [
+            "--bind",
+            "127.0.0.1:0",
+            "--peer-record",
+            &peer,
+            "--duration",
+            "1s",
+            "--amount",
+            "1MiB",
+            "--verify",
+        ];
+        // Another node is refused, and the listener goes on waiting.
+        let (args, specs) = dial_command(&[&run[..], &["--key", other.to_str().unwrap()]].concat());
+        assert!(!dial(&args, specs).await.unwrap());
+        assert!(!listener.is_finished());
+        // The expected dialer gets its two runs on one connection, then the
+        // listener ends.
+        let ours = ["--key", key.to_str().unwrap(), "--carrier", "raw,stream"];
+        let (args, specs) = dial_command(&[&run[..], &ours].concat());
+        assert_eq!(specs.len(), 2);
+        assert!(dial(&args, specs).await.unwrap());
+        let served = tokio::time::timeout(Duration::from_secs(30), listener)
+            .await
+            .expect("the listener ends after its run");
+        assert!(served.unwrap().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn listener_without_its_runs_fails() {
+        let wait = Some(Duration::from_millis(300));
+        assert!(
+            !listen(&loopback(), wait, None, Some(1), None)
+                .await
+                .unwrap()
+        );
+    }
 }

@@ -73,7 +73,7 @@ latest record in `--record-file`. The dialer is given that record
 (`--peer-record HEX` or `--peer-record @FILE`), so no directory is needed;
 with a directory, use `--directory URL` on both and `--to NODE_ID` on the
 dialer. Each process uses a fresh, throwaway identity that is never
-written to disk.
+written to disk, unless `--key` gives it one (see below).
 
 On one machine (loopback, no relay, direct UDP only):
 
@@ -103,6 +103,34 @@ A listener serves one run at a time and refuses a second dialer while busy.
 Both ends exchange their results over a control stream, so the dialer prints
 complete results, including the listener's CPU time.
 
+For a fixed set of runs between two machines, open to no one else (as in
+`.github/workflows/relay-test.yml`):
+
+    W=(--quic-stream-window 32MiB --quic-conn-window 32MiB --quic-send-window 64MiB)
+    $B keygen --out dialer.key        # on the dialing machine; prints its node ID
+    $B listen --relay "$RELAY" "${W[@]}" --record-file listener.record \
+        --runs 2 --accept-from NODE_ID --duration 420s
+    $B dial --relay "$RELAY" "${W[@]}" --key dialer.key --peer-record @listener.record \
+        --carrier raw,stream --buffer 32MiB --duration 15s --relay-amount 16MiB
+
+`keygen` writes a new secret key to a file that must not exist (mode 0600);
+`--key` gives a node that identity instead of a temporary one.
+`--accept-from` makes the listener refuse streams of any other node, and
+`--runs N` ends it after N runs: exit code 0 if all of them completed at
+both ends, 3 if not or if fewer came before `--duration`. Several carriers
+(`--carrier raw,stream`) make the dialer run each in turn on the same
+connection. `--relay-only` (on both ends) uses the relays only, no direct
+UDP. `--relay-amount` caps the amount of a run that does not start on a
+direct path, so that a shared relay carries a bounded amount.
+
+`--quic-stream-window`, `--quic-conn-window` and `--quic-send-window` set
+the endpoint's QUIC windows (golem-p2p's `TransportTuning`; the receiving
+end's receive windows and the sending end's send window limit a transfer,
+so give both ends the same). With the noq-proto 1.4.0 of `Cargo.lock` a
+stream window above about 2 MiB can close the connection
+(`docs/simulated-network.md`, section 5); larger windows need the patched
+build (`patches/README.md`, or `harness/relay-test/build.sh patched`).
+
 ## Output
 
 One JSON line per run on stdout, one human-readable line per run on stderr.
@@ -114,15 +142,19 @@ The main fields:
   receiver, and what the stack's packets show (`sender_tcp`,
   `receiver_tcp`: segments, retransmissions, largest data in flight,
   largest window the peer advertised, zero windows);
-* `total`: all connections, from the receiver's first byte to its last;
+* `total`: all connections, from the receiver's first byte to its last,
+  and the steady rate (`steady_mib_s`, `steady_gbit_s`) over the second
+  half of that time;
 * `link`: per end, packets and bytes on the carrier, refused transmit tokens,
   largest queue depths, polls, waits and the poll loop's busy and idle time;
-* `cpu`: per end, user and system seconds and the average cores used;
+* `cpu`: per end, user and system seconds, the average cores used, and the
+  cores the busiest thread used (`busiest_thread`);
 * `quic` and `quic_listener` (`dial` only): each end's QUIC counters over
   the run: RTT and congestion window of the selected path, packets sent and
   lost, UDP bytes;
 * `path` (`dial` only): whether the path was direct or relayed at the start
-  and the end;
+  and the end, the time to bind the endpoint and then to connect
+  (`bind_ms`, `connect_ms`), and QUIC's RTT when the run started (`rtt_ms`);
 * `complete` and `error`.
 
 The exit code is 0 when every run completed, 3 when a run was incomplete and

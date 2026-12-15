@@ -1,0 +1,287 @@
+name: Relay test
+
+# Two golem-p2p nodes on two GitHub-hosted runners find each other through a
+# public relay, connect (directly after hole punching if that works) and
+# measure the throughput between the two machines with large windows, on one
+# connection, in this order: one raw golem-p2p stream (the reference: what the
+# path and QUIC carry), then one TCP connection (smoltcp 0.14) on one QUIC
+# stream; uploads, optionally downloads too. The nodes are
+# smoltcp-experiments `listen` and `dial` (its README) with throwaway
+# identities: no registry, no directory, no secrets.
+#
+# How the two node jobs meet: they run at the same time and exchange public
+# data through artifacts of this run (harness/relay-test/wait-artifact.sh):
+#   1. the dialer creates its identity on its runner (the key never leaves
+#      it) and publishes its node ID;
+#   2. the listener waits for that ID, starts with `--runs N --accept-from
+#      ID` and publishes its signed node record (node ID, relay, addresses);
+#   3. the dialer waits for the record and connects, retrying for 90 s.
+# The listener serves the dialer's runs, from that node ID only, then
+# exits. Every wait has a deadline (harness/relay-test/node.sh); each side
+# waits at most 300 s for the other's artifact.
+#
+# Relay load: two runs (four with downloads) of at most `duration` each (30 s
+# at most). A run that starts on the relay sends at most `relay_amount`
+# (16 MiB by default, 256 MiB at most): it measures the shared relay, not the
+# machines, and the report says so. A run that starts direct and loses that
+# path goes on through the relay until its duration ends.
+#
+# Start (manual only, one run at a time):
+#   gh workflow run relay-test.yml --ref main -f path=auto
+on:
+  workflow_dispatch:
+    inputs:
+      relay:
+        description: Relay URL (https), with its QUIC address discovery port
+        type: string
+        default: https://puppet.golemp2p.arkiv-global.net:56002,quic=56003
+      path:
+        description: "auto: direct after hole punching if it works, else the relay; relay: relay only"
+        type: choice
+        options: [auto, relay]
+        default: auto
+      duration:
+        description: Length of each run, 1s to 30s
+        type: string
+        default: 15s
+      direction:
+        description: "upload: the dialer sends; both: each upload followed by a download"
+        type: choice
+        options: [upload, both]
+        default: upload
+      window:
+        description: QUIC stream and connection windows and TCP buffers (send window twice that), 1MiB to 64MiB
+        type: string
+        default: 32MiB
+      quic_library:
+        description: "patched: noq 1.6.0 with the gap limit raised (large windows); shipped: Cargo.lock as is (window 2MiB at most)"
+        type: choice
+        options: [patched, shipped]
+        default: patched
+      relay_amount:
+        description: Most data a run sends if it starts on the relay, 1MiB to 256MiB
+        type: string
+        default: 16MiB
+
+permissions:
+  contents: read
+
+concurrency:
+  # One run at a time: a later start waits until the running one has ended
+  # (GitHub keeps one waiting run per group; a newer start replaces it).
+  group: relay-test
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned as in ci.yml.
+  RUST_TOOLCHAIN: "1.96.0"
+  # Read by harness/relay-test/node.sh, which checks them.
+  RT_RELAY: ${{ inputs.relay }}
+  RT_PATH: ${{ inputs.path }}
+  RT_DURATION: ${{ inputs.duration }}
+  RT_DIRECTION: ${{ inputs.direction }}
+  RT_WINDOW: ${{ inputs.window }}
+  RT_QUIC_LIBRARY: ${{ inputs.quic_library }}
+  RT_RELAY_AMOUNT: ${{ inputs.relay_amount }}
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Check the inputs
+        run: harness/relay-test/node.sh check
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: relay-test-${{ inputs.quic_library }}
+      - name: Build smoltcp-experiments
+        run: harness/relay-test/build.sh "$RT_QUIC_LIBRARY" "$RUNNER_TEMP/bin"
+      - name: Keep the binary
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: relay-test-bin
+          path: ${{ runner.temp }}/bin
+          if-no-files-found: error
+          retention-days: 1
+          # A re-run of all jobs builds again.
+          overwrite: true
+
+  listener:
+    name: Listener node
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read # list and download the dialer's artifact during the run
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Directories
+        run: |
+          {
+            echo "RT_BIN=$RUNNER_TEMP/bin/smoltcp-experiments"
+            echo "RT_WORK=$RUNNER_TEMP/rt/work"
+            echo "RT_SHARE=$RUNNER_TEMP/rt/share"
+            echo "RT_PEER=$RUNNER_TEMP/rt/peer"
+            echo "RT_OUT=$RUNNER_TEMP/rt/out"
+          } >> "$GITHUB_ENV"
+      - id: binary
+        name: Get the binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: relay-test-bin
+          path: ${{ runner.temp }}/bin
+      - id: runner
+        name: Describe the runner
+        run: |
+          chmod +x "$RT_BIN"
+          harness/relay-test/node.sh runner listener
+      - id: peer
+        name: Wait for the dialer's node ID
+        timeout-minutes: 7
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: harness/relay-test/wait-artifact.sh "relay-test-dialer-id-$GITHUB_RUN_ATTEMPT" "$RT_PEER" 300
+      - id: start
+        name: Start the listener
+        timeout-minutes: 2
+        run: harness/relay-test/node.sh listen-start
+      - id: publish
+        name: Publish the listener's record
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: relay-test-listener-record-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rt/share/listener.record
+          if-no-files-found: error
+          retention-days: 1
+      - id: test
+        name: Wait for the test
+        timeout-minutes: 9
+        run: harness/relay-test/node.sh listen-wait
+      - name: Keep the step outcomes
+        if: ${{ always() }}
+        env:
+          STEPS: ${{ toJSON(steps) }}
+        run: |
+          mkdir -p "$RT_OUT"
+          jq 'with_entries(.value |= {outcome})' <<< "$STEPS" > "$RT_OUT/status.json"
+      - name: Keep the results and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: relay-test-results-listener-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rt/out
+          if-no-files-found: warn
+          retention-days: 14
+
+  dialer:
+    name: Dialer node
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
+      actions: read # list and download the listener's artifact during the run
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Directories
+        run: |
+          {
+            echo "RT_BIN=$RUNNER_TEMP/bin/smoltcp-experiments"
+            echo "RT_WORK=$RUNNER_TEMP/rt/work"
+            echo "RT_SHARE=$RUNNER_TEMP/rt/share"
+            echo "RT_PEER=$RUNNER_TEMP/rt/peer"
+            echo "RT_OUT=$RUNNER_TEMP/rt/out"
+          } >> "$GITHUB_ENV"
+      - id: binary
+        name: Get the binary
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: relay-test-bin
+          path: ${{ runner.temp }}/bin
+      - id: runner
+        name: Describe the runner
+        run: |
+          chmod +x "$RT_BIN"
+          harness/relay-test/node.sh runner dialer
+      - id: identity
+        name: Create the dialer's identity
+        run: harness/relay-test/node.sh dial-id
+      - id: publish
+        name: Publish the dialer's node ID
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: relay-test-dialer-id-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rt/share/dialer-id
+          if-no-files-found: error
+          retention-days: 1
+      - id: peer
+        name: Wait for the listener's record
+        timeout-minutes: 7
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: harness/relay-test/wait-artifact.sh "relay-test-listener-record-$GITHUB_RUN_ATTEMPT" "$RT_PEER" 300
+      - id: test
+        name: Run the test
+        timeout-minutes: 9
+        run: harness/relay-test/node.sh dial
+      - name: Keep the step outcomes
+        if: ${{ always() }}
+        env:
+          STEPS: ${{ toJSON(steps) }}
+        run: |
+          mkdir -p "$RT_OUT"
+          jq 'with_entries(.value |= {outcome})' <<< "$STEPS" > "$RT_OUT/status.json"
+      - name: Keep the results and logs
+        if: ${{ always() }}
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: relay-test-results-dialer-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/rt/out
+          if-no-files-found: warn
+          retention-days: 14
+
+  report:
+    name: Report
+    needs: [build, listener, dialer]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Get the nodes' results
+        # A node that ended early may have none.
+        continue-on-error: true
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: relay-test-results-*-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/results
+      - name: Summary
+        env:
+          BUILD_RESULT: ${{ needs.build.result }}
+          LISTENER_RESULT: ${{ needs.listener.result }}
+          DIALER_RESULT: ${{ needs.dialer.result }}
+        run: |
+          rc=0
+          python3 harness/relay-test/report.py \
+            "$RUNNER_TEMP/results/relay-test-results-listener-$GITHUB_RUN_ATTEMPT" \
+            "$RUNNER_TEMP/results/relay-test-results-dialer-$GITHUB_RUN_ATTEMPT" \
+            > "$RUNNER_TEMP/summary.md" || rc=$?
+          cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
+          cat "$RUNNER_TEMP/summary.md"
+          exit "$rc"
