@@ -3,13 +3,14 @@
 # (docs/ya-relay-comparison.md, sections 10 and 11). Started by hand only.
 #
 # The network: network namespaces joined by veth pairs through a router
-# namespace, shaped with tc (harness/relay-test/netns.sh): netem for half
-# the round trip and the loss on each node's link, tbf for the rate with a
-# queue of one bandwidth-delay product in the router; the ya-relay server
-# on an unshaped link of its own, for registration only. No relay carries
-# data. Every veth end's offloads are off, and a filter on each counts
-# packets longer than the MTU (it must count none). The kernel's socket
-# buffer limits are pinned (`socket_buffers`).
+# namespace, shaped with tc (harness/relay-test/netns.sh), all in the
+# router, on its link towards each node: netem for half the round trip and
+# the loss, tbf under it for the rate with a queue of one bandwidth-delay
+# product; the ya-relay server on a link of its own, for registration
+# only. No relay carries data. Every veth end's offloads are off, and
+# filters on each count packets longer than the MTU (those of the router,
+# where the shaping is, must count none). The kernel's socket buffer
+# limits are pinned (`socket_buffers`).
 #
 # The cells (harness/relay-test/relay_compare.py): `bulk`, one bulk upload
 # with requests beside it, ya-relay's transfer channel against one
@@ -31,7 +32,7 @@ on:
   workflow_dispatch:
     inputs:
       preset:
-        description: "smoke: one cell, 5 s runs, one run each; first: the cells of section 10; none: only `cells`"
+        description: "smoke: 100 Mbit/s and 36 ms, with and without loss, 5 s runs, one run each; first: the cells of section 10; none: only `cells`"
         type: choice
         options: [smoke, first, none]
         default: smoke

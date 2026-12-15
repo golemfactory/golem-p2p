@@ -5,8 +5,8 @@ ships, carries traffic; a tool that measures it the way
 `smoltcp-experiments` measures golem-p2p; the first figures of both on one
 machine over loopback; parallel TCP connections of yagna's VPN inside one
 direct connection, old and new (section 11); and a workflow that
-measures both on the same shaped network (section 10, built, not yet
-run). Every statement is marked *source* (read
+measures both on the same shaped network (section 10, built; only a
+smoke test has run). Every statement is marked *source* (read
 from the code at the revisions below, with file and line), *measured* (the
 runs of sections 9 and 11) or *inferred* (explained from the code, not
 tested by a run of its own).
@@ -553,7 +553,7 @@ limit; queueing delay at a bottleneck queue (where table B's relayed result
 suggests ya-relay's small window helps its latency); and NATs, where
 ya-relay relays and golem-p2p punches holes.
 
-## 10. Both libraries on one shaped network (built, not yet run)
+## 10. Both libraries on one shaped network (built; no figures yet)
 
 The simulator of golem-p2p (`docs/simulated-network.md`) replaces iroh's
 sockets and cannot carry ya-relay, which opens its own UDP socket. The
@@ -562,38 +562,49 @@ by veth pairs, shaped with tc. That needs root and the `sch_netem` and
 `sch_tbf` modules, which a GitHub-hosted runner has and the measuring
 machine of sections 9 and 11 has not. Built as
 `.github/workflows/relay-compare.yml`, `harness/relay-test/netns.sh` (the
-network) and `harness/relay-test/relay_compare.py` (the cells); no run has
-been made yet, so this section gives no figures. Direct paths only: no
-relay carries data.
+network) and `harness/relay-test/relay_compare.py` (the cells). One smoke
+run (5 s per run, one run each) has tested the workflow and found three
+faults, fixed since (below); it gives no figures of the libraries. Direct
+paths only: no relay carries data.
 
 **Network** (one runner, four namespaces, all addresses private to it):
 
     dialer (requestor)  10.81.1.2 --- veth ---+
-    listener (VM)       10.81.2.2 --- veth ---+-- router (forwarding only)
+    listener (VM)       10.81.2.2 --- veth ---+-- router (forwards, shapes)
     ya-relay server     10.81.3.2 --- veth ---+
 
-* A packet from one node to the other leaves its node through netem (half
-  the cell's round trip and the cell's loss; netem's limit of 100 000
-  packets is never reached) and the router through tbf (the cell's rate;
-  a queue of one bandwidth-delay product, at least two frames, and a burst
-  of one millisecond at the rate). So the bottleneck is in the router, in
-  front of the receiving node, as on a real line: its drops are not seen
-  by the sender's sockets.
-* The ya-relay server's link is not shaped; it serves registration and
-  the start of the direct session only. golem-p2p's nodes run without a
-  relay and connect with each other's signed record (`--require-direct`).
+* All shaping is in the router, on its link towards the receiving node:
+  netem (half the cell's round trip and the cell's loss; its limit of
+  100 000 packets is never reached) and tbf under it (the cell's rate; a
+  queue of one bandwidth-delay product, at least two frames, and a burst
+  of one millisecond at the rate). So a packet passes, in this order, the
+  delay, the loss, the queue and the rate of its direction; the
+  bottleneck is in front of the receiving node, as on a real line, and
+  its drops are not seen by the sender's sockets. The nodes' own links
+  have no qdisc.
+* The ya-relay server's link has no qdisc; it serves registration and the
+  start of the direct session only, and its packets to a node pass that
+  node's shaping in the router like every other packet to it. golem-p2p's
+  nodes run without a relay and connect with each other's signed record
+  (`--require-direct`).
 * Every veth end's offloads are off (every feature that is on and can be
-  switched off; `up` fails if GSO, TSO, GRO or UDP segmentation stays on),
-  and a filter on every veth end counts the packets longer than the MTU's
-  frame (1514 bytes): each run's report has the count, which must be 0
-  (if the runner's kernel lacks the filter, `cls_basic` and `em_meta`,
-  the runs go on and are marked as not proven).
-  The filters sit before the qdiscs, where a UDP segmentation batch
-  (GSO, which QUIC uses) would still be one large packet; with checksum
-  offload off the kernel refuses such a batch and QUIC sends its packets
-  one by one (inferred from the source of both; the count shows it). A
-  full packet of the old VPN is 1619 bytes of UDP payload, so it crosses
-  the network as two IP fragments, as on a real path with an MTU of 1500.
+  switched off; `up` fails if GSO, TSO, GRO or UDP segmentation stays
+  on). That does not stop a node's kernel from building segmentation
+  batches (GSO): kernel TCP always does (source: Linux, since 4.13), and
+  the runner's kernel takes QUIC's UDP batches with checksum offload off
+  (measured, below). A batch passes the qdisc of the node's own link
+  whole and is split into packets only after it, on the way into the
+  veth. Hence no qdisc at the nodes: the router receives every packet on
+  its own, and its qdiscs see it so.
+* Filters on every veth end count the packets longer than 1514 (a frame),
+  3000 and 10000 bytes, before the link's qdisc. Those on the router's
+  links must count none; each run's report has the count (if the runner's
+  kernel lacks the filters, `cls_basic` and `em_meta`, the runs go on and
+  are marked as not proven). Those on the nodes' links count the batches
+  each sender builds, which are allowed there. tc counts a batch as its
+  packets, with their bytes, about 1514 bytes each. A full packet of the
+  old VPN is 1619 bytes of UDP payload, so it crosses the network as two
+  IP fragments, as on a real path with an MTU of 1500.
 * The kernel's socket buffer limits (`net.core.rmem_max`, `wmem_max`,
   `rmem_default`, `wmem_default`) are pinned: `socket_buffers: stock`
   sets all four to 212 992 bytes (Linux's usual default), `8MiB` to
@@ -605,6 +616,31 @@ relay carries data.
   installs a copy of `nsenter` with the one capability it needs to enter a
   namespace, so that each node is a process of its own that can be
   stopped by its PID.
+
+**What the first smoke run found** (measured; a GitHub-hosted runner with
+an AMD EPYC 9V45, 4 cores and Linux 7.0). Its netem sat on each node's
+own link. There the filter for packets longer than 1514 bytes counted
+81 877 packets and 123 959 898 bytes (1513.98 bytes per packet) in the
+shaping check alone (ping and 20 s of iperf3), and by the end
+302 581 616 of the 411 073 029 bytes the dialer's node sent; on the
+router's links the same filter counted none. A packet longer than a
+frame that tc counts as several packets of at most a frame is a
+segmentation batch. The batches went on after the check, when only the
+two libraries ran, and ya-relay sends datagram by datagram
+(`udp_stream.rs:78-104`): so they were QUIC's (inferred). netem decides
+its delay and its loss once per packet it is given (source: Linux,
+`net/sched/sch_netem.c`): so it delayed kernel TCP's and QUIC's batches
+whole and ya-relay's packets one by one, and in a loss cell it would
+have dropped them so. The delay is the same for a batch as for its
+packets; the loss is not, which would have made the loss cells unequal
+between the libraries and the iperf3 yardstick in them wrong. tbf in
+the router saw single packets. Hence netem moved into the router. The
+same run lost every run's network counters (tc's JSON for a filter with
+a match on the packet length is not valid JSON; they are read from its
+text now, and a part that cannot be read no longer loses the others)
+and failed its round-trip check on the first ping, which waits for
+address resolution (now one ping before, not counted, and the median as
+the gate).
 
 **Cells.** A cell is a workload on a network (rate, round trip, loss):
 
@@ -636,8 +672,12 @@ on a real line if it breaks anywhere (inferred from the source, section
 11.1): each connection sends up to its 128 KiB send buffer at once, with
 nothing to pace it, and the bottleneck's queue is one bandwidth-delay
 product, about 88 KiB. Five connections put 640 KiB into that queue at
-once. Preset `smoke` runs one bulk cell and the VPN with 5 connections at
-100 Mbit/s and 36 ms, 5 s per run, one run each. Other cells, e.g. the
+once. At 100 Mbit/s and 36 ms the line and the queue hold about 880 KiB:
+five windows (640 KiB) fit, twenty (2.5 MiB) do not; the sweep there
+has 1, 2, 5, 10 and 20 connections, and every run keeps each
+connection's bytes per second. Preset `smoke` runs one bulk cell and the
+VPN with 5 connections at 100 Mbit/s and 36 ms and the bulk cell with
+0.1 % loss, 5 s per run, one run each. Other cells, e.g. the
 raised send buffers or four node pairs, go in the `cells` input:
 `bulk@100mbit/36ms/0%@4@transfer,transfer-tx,stream` or
 `vpn@100mbit/90ms/0%@1,5,20@old,old-tx`.
@@ -651,15 +691,23 @@ with the reason, and keeps them in the tables):
 
 1. it completed and its path was direct at the start and at the end (for
    ya-relay, the listener was also reachable unsolicited, `public`);
-2. before the runs, the round trip between the namespaces (ping) is the
-   cell's within 1 ms, and a kernel TCP transfer each way (iperf3, Cubic,
-   10 s) reaches at least 90 % of the cell's rate. Without loss this is a
-   gate (the job's cells are marked not valid otherwise); with loss it is
-   a yardstick, a row of the table beside the others;
-3. netem dropped no more packets than the cell's loss explains (within
-   four standard deviations of the binomial), and the filters were there
-   and counted no packet longer than the MTU; drops at the tbf queue are
-   part of the result and reported;
+2. before the runs, the round trip between the namespaces is the cell's
+   within 1 ms (the median of 20 pings after one that is not counted, as
+   it waits for address resolution; minimum, mean, maximum and that first
+   one are reported), and a kernel TCP transfer each way (iperf3, Cubic,
+   10 s) reaches at least 90 % of the cell's rate. Without loss the
+   transfer is a gate; with loss it is a yardstick, a row of the table
+   beside the others. A job whose check fails, or whose network fails
+   rule 3 during it, has all its runs marked;
+3. in each direction netem lost as many packets as the cell's loss
+   explains, within four standard deviations of the binomial either way
+   (counted as the packets the link was given, less those it passed on
+   and those tbf's queue dropped; netem's own drop count, which includes
+   tbf's, is reported beside it); the router's filters were there and
+   counted no packet longer than the MTU; and nothing was dropped outside
+   the shaping (the veths' transmit drops, and the kernel's input queues
+   of `/proc/net/softnet_stat`, which count the whole runner). Drops at the
+   tbf queue are part of the result and reported;
 4. no process's busiest thread used more than 0.9 of a core (otherwise it
    measures the runner, not the network);
 5. the runs of a row are within 20 % of their median in steady rate; if
@@ -667,11 +715,16 @@ with the reason, and keeps them in the tables):
 
 **Reported**: per bulk cell, the steady rate, request p50 and p99, CPU
 seconds per GiB at each end, the sockets' drops and the bottleneck's
-drops, beside kernel TCP. Per VPN cell, the figures of section 11 and the
-bottleneck's drops in each direction. Every run keeps its processes'
-standard error, its command lines and the namespaces' counters before and
-after it; every job keeps the addresses, routes, qdiscs and offloads as
-`up` left them and at the end, the shaping check and the runner's CPU
+drops, beside kernel TCP. Per VPN cell, the figures of section 11, and
+each connection's bytes per second (`per-second.csv`). Per row, the
+bottleneck's drops and netem's losses in each direction and the drops
+outside the shaping; and the packet sizes: the share of each sender's
+packets that left its stack in batches (over 1514, 3000 and 10000
+bytes), and the router's count, which must be 0. Every run keeps its
+processes' standard error, its command lines and the network's counters
+before and after it, as read and as tc printed them; every job keeps the
+addresses, routes, qdiscs and offloads as `up` left them and at the end,
+the shaping check with the counters around it, and the runner's CPU
 model, core count, kernel and socket buffer limits.
 
 **Workflow**: started by hand (`workflow_dispatch`) with `preset`
@@ -684,12 +737,15 @@ cache; one measuring job per network; a merge job puts every job's
 results into one table (the job summary and an artifact, with the raw
 `results.jsonl`).
 
-**Cost** (inferred, from the runs of section 11, which take 30 to 33 s
-each, plus about 10 s for start, stop and counters): `smoke` takes about 5
-runner minutes after a build of about 25 minutes (less with the cache);
-`first` about 355 runner minutes in 11 jobs, the longest (100 Mbit/s,
-36 ms) about 70 minutes, more where rule 5 adds runs. Standard
-GitHub-hosted runners are not billed for a public repository.
+**Cost** (estimated from the first smoke run: its build took 8.5 minutes
+without cargo's cache, its measuring job under 2 minutes, and each run
+0.6 to 4.9 s more than its 5 s, the most in the old stack's rows):
+`smoke` about 5 runner minutes in 2 jobs, plus the build; `first` about 290
+runner minutes in 11 jobs, at most about 380 if rule 5 adds a run to
+every row, plus the build. Its longest job (100 Mbit/s, 36 ms, 96 runs)
+takes about an hour; with the jobs in parallel, the merged table comes
+about 70 to 85 minutes after the start. Standard GitHub-hosted runners
+are not billed for a public repository.
 
 **Changed from the proposal of phase 1**: direct paths only (no NAT
 namespaces, no relayed cells and no iroh-relay; `ya-relay-measure nat`
@@ -698,8 +754,11 @@ instead of one at each node's uplink and downlink, the same for two
 links of equal rate; the queue is one bandwidth-delay product without the
 floor of 100 packets (the smallest cell has about 60); the VPN cells are
 new, the four node pairs and the raised send buffers are no longer in
-the default cells; and rule 5 makes one more run instead of rerunning the
-cell.
+the default cells; rule 5 makes one more run instead of rerunning the
+cell; and, after the first smoke run, all shaping is on the router's
+links, none on the nodes' (above). That run also corrected this
+section's earlier claim, inferred from the source, that with checksum
+offload off the kernel refuses QUIC's batches.
 
 **Not built: the kernel's TCP at the far end** (proposal). In the VPN
 cells the VM is smoltcp 0.14 with Cubic (section 11.2), not Linux. With
@@ -720,13 +779,18 @@ the VPN cells. What it would add: Linux's SACK, RACK and tail loss probes
 as the sender of downloads and Linux's receive buffer autotuning as the
 receiver of uploads, the case the VPN serves.
 
-**Tested so far**: the network script with shellcheck and a dry run of
-its commands, the workflow with actionlint and zizmor, the shaping
-check's parsing with real ping and iperf3 output, and the driver end to
-end on loopback (`RC_LOOPBACK=1`, the network script replaced by a stub,
-which runs every row and the merge without namespaces). The namespaces,
-tc, the counting filters and the entering helper have not run anywhere
-yet: the measuring machine cannot make namespaces.
+**Tested so far**: one smoke run of the workflow, which ran every part
+(the namespaces, the offloads, the counting filter, tbf, netem, the
+entering helper, iperf3, every row and the merge); the network script
+with shellcheck and a dry run of its commands; the workflow with
+actionlint and zizmor; and the driver end to end on loopback
+(`RC_LOOPBACK=1`, the network script replaced by a stand-in that prints
+the counters as tc and ip print them, the filters' text as the runner
+printed it). The
+changes after the smoke run (netem in the router with tbf under it, the
+three filters, the reading of the counters, the ping) have run only in
+that loopback test: the measuring machine cannot make namespaces, so the
+next smoke run is their test.
 
 **What it leaves out**: yagna itself above the libraries (GSB, the
 websocket of the VPN, the exe unit), relayed paths, NATs and real paths,

@@ -30,8 +30,10 @@ next.
 """
 
 import argparse
+import csv
 import json
 import os
+import re
 import statistics
 import subprocess
 import sys
@@ -53,11 +55,20 @@ if LOOPBACK:
     NETNS = Path(os.environ.get("RC_NETNS", NETNS))
 ADDR = {"dialer": "10.81.1.2", "listener": "10.81.2.2", "server": "10.81.3.2"}
 NS = {"dialer": "rc-d", "listener": "rc-l", "server": "rc-s"}
+# netns.sh's links: all shaping is on the router's links towards the two
+# nodes (netem, tbf under it); the nodes' links have no qdisc. The counting
+# filters' sizes: longer than a frame, than two, than 10000 bytes.
+ROUTER_LINKS = ("rc-r to-d", "rc-r to-l", "rc-r to-s")
+SHAPED = {"listener": "rc-r to-l", "dialer": "rc-r to-d"}
+NODE_LINKS = {"dialer": "rc-d eth0", "listener": "rc-l eth0"}
+FRAME = "1514"
+SIZES = (FRAME, "3000", "10000")
 
 PRESETS = {
     "smoke": {
         "duration": "5s", "runs": 1,
-        "cells": ["bulk@100mbit/36ms/0%", "vpn@100mbit/36ms/0%@5"],
+        "cells": ["bulk@100mbit/36ms/0%", "vpn@100mbit/36ms/0%@5",
+                  "bulk@100mbit/36ms/0.1%"],
     },
     "first": {
         "duration": "30s", "runs": 3,
@@ -127,9 +138,26 @@ def cells_of(a):
     return cells, a.duration or p["duration"], a.runs or p["runs"]
 
 
-def runs_of(cell, runs):
-    ways = 1 if cell["group"] == "bulk" else 2
-    return runs * ways * len(cell["conns"]) * len(cell["rows"])
+def keys_of(cell):
+    """A cell's rows: (group, row, direction, N) in the order they run."""
+    if cell["group"] == "bulk":
+        return [("bulk", r, "upload", n) for n in cell["conns"] for r in cell["rows"]]
+    return [("vpn", r, d, n) for d in ("upload", "download")
+            for n in cell["conns"] for r in cell["rows"]]
+
+
+def run_seconds(key, secs):
+    """A run's duration, what it took beyond it in the first smoke run (5 s
+    runs; the most in the old stack's rows and in downloads), and the two
+    readings of the counters (about 1.5 s)."""
+    group, row, d, _ = key
+    if group == "bulk":
+        extra = 1.5 if row.startswith("transfer") else 0.6
+    elif row.startswith("old"):
+        extra = 4.9
+    else:
+        extra = 3.3 if d == "download" else 0.6
+    return secs + extra + 1.5
 
 
 def plan(a):
@@ -142,16 +170,24 @@ def plan(a):
     secs = vc.seconds_of(duration)
     lines = [f"Preset `{a.preset}`: {len(cells)} cells, {len(nets)} jobs, "
              f"{duration} per run, {runs} runs per row and cell.", "",
-             "| job | cells | runs | minutes (estimate) |", "|---|---|---|---|"]
-    total = 0
+             "| job | cells | runs | minutes (estimate) | at most, with rule 5 |",
+             "|---|---|---|---|---|"]
+    total = most = 0
     for n, cs in nets.items():
-        k = sum(runs_of(c, runs) for c in cs)
-        # A run takes its duration and about 10 s of start, stop and
-        # counters; a job about 3 minutes of setup and shaping checks.
-        m = k * (secs + 10) / 60 + 3
+        keys = [k for c in cs for k in keys_of(c)]
+        k = len(keys) * runs
+        # A job: about 1.5 minutes of checkout, namespaces, shaping check
+        # and upload (the first smoke run's job took under 2 minutes, one of
+        # them its runs); validity rule 5 adds at most one run per row.
+        m = sum(run_seconds(x, secs) for x in keys) * runs / 60 + 1.5
+        extra = sum(run_seconds(x, secs) for x in keys) / 60
         total += m
-        lines.append(f"| {n} | {'; '.join(c['text'] for c in cs)} | {k} | {m:.0f} |")
-    lines += ["", f"About {total:.0f} runner minutes of measuring jobs."]
+        most += m + extra
+        lines.append(f"| {n} | {'; '.join(c['text'] for c in cs)} | {k} | {m:.0f} | {m + extra:.0f} |")
+    lines += ["", f"About {total:.0f} runner minutes of measuring jobs, at most "
+              f"{most:.0f} if every row needs rule 5's extra run; plus the build "
+              "(about 9 minutes without cargo's cache) and a minute each for "
+              "plan and merge."]
     print("\n".join(lines))
     if a.github_output:
         with open(a.github_output, "a") as f:
@@ -165,38 +201,142 @@ def netns(*args, check=True):
     return r
 
 
-def net_stats():
+def net_stats(raw=None):
+    """The network's counters (netns.sh stats), read; with RAW, the text as
+    netns.sh gave it is kept there too."""
     r = netns("stats", check=False)
+    if raw is not None:
+        raw.write_text(r.stdout + (f"@@ - - stderr\n{r.stderr}" if r.stderr.strip() else ""))
     try:
-        return json.loads(r.stdout)
-    except ValueError:
-        return {"error": r.stderr.strip()[-300:]}
+        return parse_stats(r.stdout)
+    except Exception as e:  # noqa: BLE001 - kept as the reading's result
+        return {"error": f"{type(e).__name__}: {e}; {r.stderr.strip()[-300:]}"}
+
+
+QDISC_FIELDS = ("kind", "handle", "parent", "bytes", "packets", "drops",
+                "overlimits", "requeues", "backlog", "qlen")
+UDP_FIELDS = ("InDatagrams", "OutDatagrams", "InErrors", "RcvbufErrors",
+              "SndbufErrors")
+
+
+def parse_stats(text):
+    """netns.sh stats, part by part: a part that cannot be read is kept as
+    an error of its link and leaves the other parts."""
+    out = {}
+    parts = re.split(r"^@@ (\S+) (\S+) (\S+)[ \t]*\n", text, flags=re.M)
+    for i in range(1, len(parts) - 3, 4):
+        ns, dev, part, body = parts[i:i + 4]
+        if part == "stderr":
+            continue
+        key = {"snmp": f"{ns} udp", "softnet": "softnet"}.get(part, f"{ns} {dev}")
+        e = out.setdefault(key, {})
+        try:
+            if part == "snmp":
+                lines = [x.split() for x in body.splitlines() if x.startswith("Udp:")]
+                e.update(dict(zip(lines[0][1:], map(int, lines[1][1:]))))
+            elif part == "softnet":
+                rows = [x.split() for x in body.splitlines() if x.strip()]
+                e["dropped"] = sum(int(r[1], 16) for r in rows)
+                e["time_squeeze"] = sum(int(r[2], 16) for r in rows)
+            elif part == "qdisc":
+                e["qdiscs"] = [{k: q.get(k) for k in QDISC_FIELDS} for q in json.loads(body)]
+            elif part == "qdisc-text":
+                e["qdiscs_text"] = qdiscs_from_text(body)
+            elif part == "filter":
+                e["filters"] = filters_from_text(body)
+            elif part == "link":
+                s64 = json.loads(body)[0]["stats64"]
+                e["link"] = {f"{d}_{x}": s64[d][x] for d in ("rx", "tx")
+                             for x in ("packets", "bytes", "dropped")}
+        except (ValueError, KeyError, IndexError, TypeError) as err:
+            e.setdefault("errors", {})[part] = f"{type(err).__name__}: {err}: {body.strip()[:300]}"
+    for e in out.values():
+        # tc's text where its JSON could not be read.
+        t = e.pop("qdiscs_text", None)
+        if e.get("qdiscs") is None and t is not None:
+            e["qdiscs"] = t
+    return out
+
+
+def qdiscs_from_text(body):
+    """`tc -s qdisc show`: each qdisc's kind, handle, parent and counters."""
+    out = []
+    for m in re.finditer(
+            r"^qdisc (\S+) (\S+) (?:root|parent (\S+))[^\n]*\n\s*Sent (\d+) bytes (\d+) pkt "
+            r"\(dropped (\d+), overlimits (\d+) requeues (\d+)\)", body, re.M):
+        out.append({"kind": m[1], "handle": m[2], "parent": m[3], "bytes": int(m[4]),
+                    "packets": int(m[5]), "drops": int(m[6]), "overlimits": int(m[7]),
+                    "requeues": int(m[8])})
+    if not out and body.strip():
+        raise ValueError("no qdisc")
+    return out
+
+
+def filters_from_text(body):
+    """`tc -s filter show`: per counting filter (its size), the packets and
+    bytes its action counted, and the packets that matched as the kernel
+    handed them over (`skbs`, where tc prints the filter's own counter).
+    tc counts a segmentation batch as its packets."""
+    out = {}
+    for b in re.split(r"^(?=filter )", body, flags=re.M):
+        size = re.search(r"pkt_len gt (\d+)", b)
+        if not size:
+            continue
+        sent = re.search(r"Sent (\d+) bytes (\d+) pkt", b)
+        hits = re.search(r"rule hit (\d+) success (\d+)", b)
+        out[size[1]] = {"bytes": int(sent[1]) if sent else None,
+                        "packets": int(sent[2]) if sent else None,
+                        "skbs": int(hits[2]) if hits else None}
+    if not out and body.strip():
+        raise ValueError("no counting filter")
+    return out
+
+
+def diff(a, b):
+    return None if a is None else a - (b or 0)
 
 
 def net_delta(before, after):
-    """What the network did during a run: drops and packets per qdisc,
-    packets longer than the MTU, the nodes' UDP errors."""
+    """What the network did between two readings, per link: the packets,
+    bytes and drops of netem, of tbf and of clsact (every packet the link
+    is given, before its qdisc); each counting filter's packets, bytes and
+    batches; the link's packets and drops. Per node its UDP counters; the
+    kernel's input queues' drops. None where a reading is missing."""
     out = {}
     for k, v in after.items():
         b = before.get(k) or {}
+        if not isinstance(v, dict):
+            continue
+        if k == "softnet":
+            out[k] = {x: diff(v.get(x), b.get(x)) for x in ("dropped", "time_squeeze")}
+            continue
         if k.endswith(" udp"):
-            out[k] = {x: v.get(x, 0) - b.get(x, 0) for x in
-                      ("InDatagrams", "OutDatagrams", "InErrors",
-                       "RcvbufErrors", "SndbufErrors")}
+            out[k] = {x: diff(v.get(x), b.get(x)) for x in UDP_FIELDS}
             continue
-        if not isinstance(v, dict) or "qdiscs" not in v:
-            continue
-        q = {}
-        for qd in v["qdiscs"]:
-            prev = next((p for p in b.get("qdiscs") or []
-                         if p.get("kind") == qd.get("kind")
-                         and p.get("handle") == qd.get("handle")), {})
-            if qd.get("kind") in ("netem", "tbf"):
-                q[qd["kind"]] = {x: (qd.get(x) or 0) - (prev.get(x) or 0)
-                                 for x in ("packets", "bytes", "drops")}
-        over = v.get("oversized")
-        out[k] = {"qdiscs": q,
-                  "oversized": None if over is None else over - (b.get("oversized") or 0)}
+        q = None
+        if v.get("qdiscs") is not None and b.get("qdiscs") is not None:
+            q = {}
+            for qd in v["qdiscs"]:
+                if qd.get("kind") in ("clsact", "netem", "tbf"):
+                    prev = next((p for p in b["qdiscs"]
+                                 if p.get("kind") == qd.get("kind")
+                                 and p.get("handle") == qd.get("handle")), {})
+                    q[qd["kind"]] = {x: diff(qd.get(x), prev.get(x))
+                                     for x in ("packets", "bytes", "drops")}
+        f = None
+        if v.get("filters") is not None and b.get("filters") is not None:
+            f = {size: {x: diff(c.get(x), (b["filters"].get(size) or {}).get(x))
+                        for x in ("packets", "bytes", "skbs")}
+                 for size, c in v["filters"].items()}
+        link = None
+        if v.get("link") and b.get("link"):
+            link = {x: diff(v["link"].get(x), b["link"].get(x)) for x in v["link"]}
+        out[k] = {"qdiscs": q, "filters": f,
+                  "oversized": ((f or {}).get(FRAME) or {}).get("packets"),
+                  "link": link}
+        errors = {**(b.get("errors") or {}), **(v.get("errors") or {})}
+        if errors:
+            out[k]["errors"] = errors
     return out
 
 
@@ -227,7 +367,12 @@ def run_job(a):
     out.mkdir(parents=True, exist_ok=True)
     rate, rtt, loss = mine[0]["rate"], mine[0]["rtt"], mine[0]["loss"]
     (out / "shape.json").write_text(netns("shape", rate, rtt, loss).stdout)
+    # The network's counters around the check: kernel TCP's batches at the
+    # nodes' links and what reached the router.
+    before = net_stats(out / "check-net-before.txt")
     chk = netns("check", rate, rtt, loss, check=False)
+    after = net_stats(out / "check-net-after.txt")
+    (out / "check-net.json").write_text(json.dumps(net_delta(before, after)) + "\n")
     (out / "check.json").write_text(chk.stdout or json.dumps(
         {"valid": False, "problems": [chk.stderr.strip()[-300:]]}))
     print(f"check: {chk.stdout.strip()}", file=sys.stderr, flush=True)
@@ -246,14 +391,7 @@ def run_job(a):
         "old_tx_buffer": a.old_tx_buffer, "old_udp_buffer": a.old_udp_buffer,
         "shipped_sets": vc.shipped_sets(),
         "proposed_sets": vc.proposed_sets(a.budget)}, indent=1) + "\n")
-    todo = []
-    for c in mine:
-        if c["group"] == "bulk":
-            todo += [("bulk", r, "upload", n) for n in c["conns"]
-                     for r in c["rows"]]
-        else:
-            todo += [("vpn", r, d, n) for d in ("upload", "download")
-                     for n in c["conns"] for r in c["rows"]]
+    todo = [k for c in mine for k in keys_of(c)]
     results = []
     with open(out / "results.jsonl", "a") as rf:
         for i in range(runs):
@@ -272,7 +410,7 @@ def one_run(a, key, i, net, rf):
     rate, rtt, loss = net
     work = a.out / "work" / f"{group}-{row}-{d}-{n}-{i}"
     work.mkdir(parents=True, exist_ok=True)
-    before = net_stats()
+    before = net_stats(work / "net-before.txt")
     t0 = time.time()
     try:
         if group == "bulk":
@@ -283,7 +421,7 @@ def one_run(a, key, i, net, rf):
             v = vc.run_new(a, row, d, n, work)
     except Exception as e:  # noqa: BLE001 - a failed run is a result
         v = {"complete": False, "error": f"driver: {e}"}
-    after = net_stats()
+    after = net_stats(work / "net-after.txt")
     (work / "net-before.json").write_text(json.dumps(before))
     (work / "net-after.json").write_text(json.dumps(after))
     v.update({"group": group, "row": row, "direction_wanted": d,
@@ -419,25 +557,7 @@ def validity(v, loss):
             why.append(f"path {p.get('start')} -> {p.get('end')}")
     if v.get("listener_public") is False:
         why.append("the ya-relay listener was not public")
-    nd = v.get("net_delta") or {}
-    counts = [x.get("oversized") for k, x in nd.items()
-              if isinstance(x, dict) and "qdiscs" in x]
-    if any(c is None for c in counts) or (not counts and not LOOPBACK):
-        why.append("packet sizes not proven (no counting filter)")
-    over = sum(c for c in counts if c)
-    if over:
-        why.append(f"{over} packets longer than the MTU")
-    netem = [((x or {}).get("qdiscs") or {}).get("netem", {})
-             for x in nd.values() if isinstance(x, dict)]
-    drops = sum(q.get("drops", 0) for q in netem)
-    sent = sum(q.get("packets", 0) for q in netem)
-    # netem drops the cell's loss at random, and nothing else (its limit is
-    # never reached): at most the expected count and four standard
-    # deviations of the binomial.
-    p_loss = float(loss.rstrip("%")) / 100
-    expect = p_loss * (sent + drops)
-    if drops > expect + 4 * (expect * (1 - p_loss)) ** 0.5 + 3:
-        why.append(f"netem dropped {drops}, expected about {expect:.0f}")
+    why += network_problems(v.get("net_delta") or {}, loss)
     for x in v.get("pairs") or [v]:
         for side, c in (x.get("cpu") or {}).items():
             if (c or {}).get("busiest_thread", 0) > 0.9:
@@ -445,30 +565,102 @@ def validity(v, loss):
     return why
 
 
+def losses(nd, to, loss):
+    """netem's random drops towards a node, from the packets' balance: what
+    the link was given (clsact's count) less what left it (netem's) and
+    what tbf's queue dropped; how many the cell's loss explains; and
+    netem's own drop count less tbf's (netem counts its child's drops as
+    its own), a cross-check."""
+    qd = (nd.get(SHAPED[to]) or {}).get("qdiscs") or {}
+    cl, ne, tb = qd.get("clsact") or {}, qd.get("netem") or {}, qd.get("tbf") or {}
+    if None in (cl.get("packets"), ne.get("packets"), tb.get("drops")):
+        return None, None, None
+    p = float(loss.rstrip("%")) / 100
+    lost = cl["packets"] - ne["packets"] - tb["drops"]
+    counted = None if ne.get("drops") is None else ne["drops"] - tb["drops"]
+    return lost, p * cl["packets"], counted
+
+
+def outside_drops(nd):
+    """Packets dropped neither by netem nor by tbf: by a veth when its peer
+    did not take them (its transmit drops) or by the kernel's input queues
+    (global); None if unread. (A link's receive drops also count packets
+    of no protocol the namespace handles; they are kept, not counted.)"""
+    known = [v["link"]["tx_dropped"] for v in nd.values()
+             if isinstance(v, dict) and (v.get("link") or {}).get("tx_dropped") is not None]
+    soft = (nd.get("softnet") or {}).get("dropped")
+    if soft is not None:
+        known.append(soft)
+    return sum(known) if known else None
+
+
+def network_problems(nd, loss):
+    """Validity rule 3: the router's filters there and at 0, netem's drops
+    what the loss explains, nothing dropped outside the shaping."""
+    why = []
+    if LOOPBACK and not nd:
+        return why
+    over = [(nd.get(k) or {}).get("oversized") for k in ROUTER_LINKS]
+    if any(o is None for o in over):
+        why.append("packet sizes at the router not proven (no counting filter, "
+                   "or its counters not read)")
+    elif sum(over):
+        why.append(f"{sum(over)} packets longer than the MTU reached the router's qdiscs")
+    p = float(loss.rstrip("%")) / 100
+    for to in SHAPED:
+        lost, expect, _ = losses(nd, to, loss)
+        if lost is None:
+            why.append(f"the shaping towards the {to}: counters not read")
+        # netem drops the cell's loss at random and nothing else (its limit
+        # is never reached): within four standard deviations of the
+        # binomial, either way.
+        elif abs(lost - expect) > 4 * (expect * (1 - p)) ** 0.5 + 3:
+            why.append(f"netem dropped {lost} towards the {to}, expected about {expect:.0f}")
+    other = outside_drops(nd)
+    if other is None:
+        why.append("drops outside the shaping not read")
+    elif other:
+        why.append(f"{other} packets dropped outside the shaping "
+                   "(a veth or the kernel's input queue)")
+    return why
+
+
+def read_json(path, default):
+    try:
+        return json.loads(path.read_text())
+    except (OSError, ValueError):
+        return default
+
+
 def merge(a):
     rows = []
-    checks = {}
-    envs = {}
+    checks, check_nets, envs = {}, {}, {}
     for f in sorted(a.input.rglob("results.jsonl")):
-        if f.parent.name == "merged":
+        # A job's own directory (not an earlier merge's).
+        if not (f.parent / "settings.json").exists():
             continue
         rows += [json.loads(x) for x in f.read_text().splitlines() if x.strip()]
-        c = f.parent / "check.json"
-        if c.exists():
-            try:
-                checks[f.parent.name] = json.loads(c.read_text())
-            except ValueError:
-                checks[f.parent.name] = {"valid": False, "problems": ["unreadable"]}
-        e = f.parent / "environment.json"
-        if e.exists():
-            envs[f.parent.name] = json.loads(e.read_text())
+        job = f.parent.name
+        if (f.parent / "check.json").exists():
+            checks[job] = read_json(f.parent / "check.json",
+                                    {"valid": False, "problems": ["unreadable"]})
+        check_nets[job] = read_json(f.parent / "check-net.json", {})
+        envs[job] = read_json(f.parent / "environment.json", {})
     a.out.mkdir(parents=True, exist_ok=True)
+    per_second(rows, a.out / "per-second.csv")
     keys = {}
     for v in rows:
         keys.setdefault((v["net"], tuple(v.get("key") or ())), []).append(v)
+    # The shaping check and the network during it (validity rules 2 and 3).
+    for job, ck in checks.items():
+        if check_nets.get(job):
+            ck["network"] = network_problems(check_nets[job], f"{ck.get('loss_pct', 0)}%")
     with open(a.out / "results.jsonl", "w") as f:
         for v in rows:
             v["invalid"] = validity(v, v.get("loss", "0%"))
+            ck = checks.get(v["net"])
+            if ck is not None and (not ck.get("valid") or ck.get("network")):
+                v["invalid"].append("the shaping check did not pass")
             v["spread_over_20pct"] = spread_too_wide(
                 keys[(v["net"], tuple(v.get("key") or ()))])
             f.write(json.dumps(v) + "\n")
@@ -478,20 +670,26 @@ def merge(a):
         float(n.split("-")[1][:-2])))
     for n in nets:
         mine = [v for v in rows if v["net"] == n]
-        job = next((k for k in checks if k.endswith(n)), None)
+        job = n
         ck = checks.get(job) or {}
         env = envs.get(job) or {}
         text += [f"## {n}", ""]
         text.append(f"Runner: {env.get('cpu_model', '?')}, {env.get('cores', '?')} cores, "
                     f"socket buffers {env.get('socket_buffers', '?')}.")
         up, down = ck.get("up") or {}, ck.get("down") or {}
+        pm = ck.get("ping_ms") or {}
         text.append(
             f"Shaping check ({'valid' if ck.get('valid') else 'NOT VALID'}): "
-            f"round trip {((ck.get('ping_ms') or {}).get('avg'))} ms; kernel TCP "
+            f"round trip median {pm.get('median')} ms (min {pm.get('min')}, mean "
+            f"{pm.get('avg')}, max {pm.get('max')}, of {pm.get('replies')} replies; "
+            f"the one before them, not counted: {pm.get('first')}); kernel TCP "
             f"(iperf3, Cubic, 10 s) up {fmt_mbit(up)}, down {fmt_mbit(down)} "
             f"({'a gate' if ck.get('gate') == 'rate' else 'a yardstick, loss cell'})."
-            + (f" Problems: {'; '.join(ck.get('problems') or [])}." if ck.get("problems") else ""))
+            + (f" Problems: {'; '.join(ck.get('problems') or [])}." if ck.get("problems") else "")
+            + (f" The network during the check: {'; '.join(ck['network'])}."
+               if ck.get("network") else ""))
         text.append("")
+        text += check_batches(check_nets.get(job) or {}, ck)
         bulk = [v for v in mine if v.get("group") == "bulk"]
         if bulk:
             text += bulk_table(bulk, ck)
@@ -499,7 +697,8 @@ def merge(a):
         if vpn:
             md = vc.summary_text(vpn)
             text += [md, ""]
-            text += vpn_net_table(vpn)
+        text += network_table(mine)
+        text += batch_table(mine)
         bad = [(v["row"], v["direction_wanted"], v["conns_wanted"], v["index"], v["invalid"])
                for v in mine if v.get("invalid")]
         if bad:
@@ -568,18 +767,120 @@ def tbf_drops(v, end=None):
                and (end is None or k.endswith(end)))
 
 
-def vpn_net_table(vs):
-    """The bottleneck's drops per run: towards the VM (upload) and towards
-    the requestor (download)."""
-    out = ["| direction | row | conns | bottleneck drops to the VM | to the requestor |",
-           "|---|---|---|---|---|"]
-    keys = sorted({(v["direction_wanted"], v["row"], v["conns_wanted"]) for v in vs},
-                  key=lambda k: (k[0], vc.ROW_ORDER.get(k[1], 9), k[2]))
-    for d, r, n in keys:
-        mine = [v for v in vs if (v["direction_wanted"], v["row"], v["conns_wanted"]) == (d, r, n)]
-        out.append(f"| {d} | {r} | {n} | {vc.fmt([tbf_drops(v, 'to-l') for v in mine])} | "
-                   f"{vc.fmt([tbf_drops(v, 'to-d') for v in mine])} |")
+def row_keys(vs):
+    """(group, row, direction, N) of the runs, in the tables' order."""
+    order = {r: i for i, r in enumerate(BULK_ROWS)}
+    return sorted({(v.get("group"), v["row"], v["direction_wanted"], v["conns_wanted"])
+                   for v in vs},
+                  key=lambda k: (k[0] != "bulk", k[2],
+                                 order.get(k[1], vc.ROW_ORDER.get(k[1], 9)), k[3]))
+
+
+def network_table(vs):
+    """Per row, the network's drops per run (median and range): tbf's queue
+    and netem's random losses towards the listener (the VM; upload's data)
+    and towards the dialer (the requestor), and drops outside the shaping,
+    which make a run not count."""
+    out = ["| group | row | direction | N | bottleneck drops to listener / dialer | "
+           "random losses to listener / dialer | expected | netem's count | "
+           "dropped outside the shaping |",
+           "|---|---|---|---|---|---|---|---|---|"]
+    for g, r, d, n in row_keys(vs):
+        mine = [v for v in vs if (v.get("group"), v["row"], v["direction_wanted"],
+                                  v["conns_wanted"]) == (g, r, d, n)]
+        nds = [v.get("net_delta") or {} for v in mine]
+        loss = mine[0].get("loss", "0%")
+
+        def col(to, i):
+            return vc.fmt([losses(x, to, loss)[i] for x in nds])
+
+        out.append(
+            f"| {g} | {r} | {d} | {n} | {vc.fmt([tbf_drops(v, 'to-l') for v in mine])} / "
+            f"{vc.fmt([tbf_drops(v, 'to-d') for v in mine])} | "
+            f"{col('listener', 0)} / {col('dialer', 0)} | "
+            f"{col('listener', 1)} / {col('dialer', 1)} | "
+            f"{col('listener', 2)} / {col('dialer', 2)} | "
+            f"{vc.fmt([outside_drops(x) for x in nds])} |")
     return out + [""]
+
+
+def batched(nd, side, size):
+    """At a node's link (no qdisc there): the share of the frames it sent
+    that left the node's stack in batches longer than SIZE bytes, %."""
+    x = nd.get(NODE_LINKS[side]) or {}
+    c = ((x.get("filters") or {}).get(size) or {}).get("packets")
+    sent = (x.get("link") or {}).get("tx_packets")
+    if c is None or not sent:
+        return None
+    return 100.0 * c / sent
+
+
+def batch_size(nd, side):
+    """The mean batch at a node's link: packets per batch longer than a
+    frame, where tc prints the filter's own count."""
+    c = ((nd.get(NODE_LINKS[side]) or {}).get("filters") or {}).get(FRAME) or {}
+    return c["packets"] / c["skbs"] if c.get("skbs") and c.get("packets") is not None else None
+
+
+def router_oversized(nd):
+    over = [(nd.get(k) or {}).get("oversized") for k in ROUTER_LINKS]
+    return None if any(o is None for o in over) else sum(over)
+
+
+def batches_cells(nd_list):
+    """The cells of one row of the batch tables."""
+    cells = []
+    for side in ("dialer", "listener"):
+        cells.append(" / ".join(vc.fmt([batched(x, side, s) for x in nd_list], 2)
+                                for s in SIZES))
+        cells.append(vc.fmt([batch_size(x, side) for x in nd_list], 2))
+    cells.append(vc.fmt([router_oversized(x) for x in nd_list]))
+    return cells
+
+
+BATCH_HEAD = (f"dialer's link: % of frames sent in batches over {' / '.join(SIZES)} "
+              "bytes | mean batch | listener's link: % | mean batch | "
+              f"router: packets over {FRAME} bytes |")
+
+
+def check_batches(nd, ck):
+    """Kernel TCP's batches during the shaping check (iperf3 upload from the
+    dialer, download from the listener)."""
+    if not nd:
+        return []
+    return ["Packet sizes during the check (segmentation batches leave a "
+            "node's stack whole and are split on the way into its link, "
+            "which has no qdisc; the router, where the shaping is, must see "
+            "none):", "",
+            "| traffic | " + BATCH_HEAD, "|---|---|---|---|---|---|",
+            "| ping and kernel TCP | " + " | ".join(batches_cells([nd])) + " |", ""]
+
+
+def batch_table(vs):
+    out = ["Packet sizes per row (as in the check):", "",
+           "| group | row | direction | N | " + BATCH_HEAD,
+           "|---|---|---|---|---|---|---|---|---|"]
+    for g, r, d, n in row_keys(vs):
+        nds = [v.get("net_delta") or {} for v in vs
+               if (v.get("group"), v["row"], v["direction_wanted"], v["conns_wanted"])
+               == (g, r, d, n)]
+        out.append(f"| {g} | {r} | {d} | {n} | " + " | ".join(batches_cells(nds)) + " |")
+    return out + [""]
+
+
+def per_second(vs, path):
+    """Every VPN connection's bytes per second at the receiving
+    application, one line per second (runs as results.jsonl has them)."""
+    with open(path, "w", newline="") as f:
+        w = csv.writer(f)
+        w.writerow(["net", "row", "direction", "conns", "run", "conn", "second", "bytes"])
+        for v in vs:
+            if v.get("group") != "vpn":
+                continue
+            for c in v.get("conns") or []:
+                for t, b in enumerate(c.get("per_second") or []):
+                    w.writerow([v["net"], v["row"], v["direction_wanted"], v["conns_wanted"],
+                                v["index"], c.get("index"), t, b])
 
 
 def environment(a):
