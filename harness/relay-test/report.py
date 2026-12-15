@@ -6,6 +6,7 @@ Usage: report.py RESULTS_DIR RUN_ATTEMPT > summary.md
 RESULTS_DIR holds the nodes' results artifacts, one directory each, named
 relay-test-results-ROLE-KEY-RUN_ATTEMPT (written by node.sh and netem.sh;
 any may be missing): runner.json, build.json, environment.json, netem.json,
+kernel.json (the kernel's counters over the node's runs and its sockets),
 status.json (the job's step outcomes), job.json (the job's status),
 errors.txt, and from the dialer result.jsonl (one JSON line per run). The
 pairs come from the environment (PAIRS, the build job's output of
@@ -32,23 +33,23 @@ STEPS = {
         ("binary", "get the binary"),
         ("runner", "describe the runner"),
         ("preflight", "describe the kernel and the network interface"),
-        ("delay", "set the delay"),
+        ("delay", "set the delay and the socket buffer limits"),
         ("peer", "wait for the dialer's node ID"),
         ("start", "start the listener"),
         ("publish", "publish the listener's record"),
         ("test", "wait for the runs"),
-        ("stats", "check the delay queue"),
+        ("stats", "check the delay queue and the kernel's counters"),
     ],
     "dialer": [
         ("binary", "get the binary"),
         ("runner", "describe the runner"),
         ("preflight", "describe the kernel and the network interface"),
-        ("delay", "set the delay"),
+        ("delay", "set the delay and the socket buffer limits"),
         ("identity", "create the dialer's identity"),
         ("publish", "publish the dialer's node ID"),
         ("peer", "wait for the listener's record"),
         ("test", "run the test"),
-        ("stats", "check the delay queue"),
+        ("stats", "check the delay queue and the kernel's counters"),
     ],
 }
 ROLES = ("listener", "dialer")
@@ -125,6 +126,30 @@ def count(n):
     return str(n)
 
 
+def cloud(env):
+    """The cloud a runner is in, from its kernel's flavour or its network
+    card's driver (preflight)."""
+    if not env:
+        return "-"
+    kernel, driver = str(env.get("kernel", "")), str(env.get("driver", ""))
+    if kernel.endswith("-azure") or driver == "hv_netvsc":
+        return "Azure"
+    if kernel.endswith("-aws") or driver == "ena":
+        return "AWS"
+    if kernel.endswith("-gcp") or driver == "gve":
+        return "GCP"
+    return "unknown"
+
+
+def kinds_text(kinds):
+    """Address kinds and their counts, e.g. "1 ipv4 public, 2 ipv4 private"."""
+    if kinds is None:
+        return "-"
+    if not kinds:
+        return "none"
+    return ", ".join(f"{n} {cell(k)}" for k, n in sorted(kinds.items()))
+
+
 def window_rate(window, rtt_ms):
     """MiB/s that a full window per idle round trip allows, or None. A run
     well below it was not limited by the window (queues under load lengthen
@@ -192,6 +217,9 @@ def run_column(r):
         "CPU, dialer": cpu_text(cpu.get("dialer")),
         "CPU, listener": cpu_text(cpu.get("listener")),
         "QUIC, sending end": f"{sender}: {quic_text(quic[sender])}",
+        "congestion window of the sending end, start → end": "-"
+        if not quic[sender]
+        else f"{size(quic[sender].get('cwnd_start'))} → {size(quic[sender].get('cwnd'))}",
         "QUIC, receiving end": f"{receiver}: {quic_text(quic[receiver])}",
         "TCP resent (segments, bytes)": "-"
         if tcp is None
@@ -218,6 +246,7 @@ class Pair:
         self.runs = load_lines(self.dirs["dialer"] / "result.jsonl")
         self.netem = {role: load_json(self.dirs[role] / "netem.json") for role in ROLES}
         self.environment = {role: load_json(self.dirs[role] / "environment.json") for role in ROLES}
+        self.kernel = {role: load_json(self.dirs[role] / "kernel.json") for role in ROLES}
         self.job = {
             role: (load_json(self.dirs[role] / "job.json") or {}).get("status", "no results")
             for role in ROLES
@@ -278,6 +307,52 @@ class Pair:
                 f"round trip {self.rtt_ms} ms, below the added {delay} ms: the delay was not in effect"
             )
         return out
+
+    def clouds(self):
+        return {role: cloud(self.environment[role]) for role in ROLES}
+
+    def losses(self, sender):
+        """Where the packets that `sender` sent were lost, from QUIC's count
+        and both runners' kernels; None without runs."""
+        if not self.runs:
+            return None
+        receiver = "listener" if sender == "dialer" else "dialer"
+        side = "quic" if sender == "dialer" else "quic_listener"
+        lost = sum((r.get(side) or {}).get("lost_packets") or 0 for r in self.runs)
+        sent = sum((r.get(side) or {}).get("sent_packets") or 0 for r in self.runs)
+
+        def counters(role):
+            return ((self.kernel[role] or {}).get("counters")) or {}
+
+        def total(role, group_prefix, names):
+            n = 0
+            for g, values in counters(role).items():
+                if g == group_prefix or g.startswith(group_prefix + ":"):
+                    n += sum(values.get(k) or 0 for k in names)
+            return n
+
+        known = bool(self.kernel[sender]) and bool(self.kernel[receiver])
+        snd = counters(sender)
+        sender_drops = {
+            "socket send buffer": total(sender, "udp", ["SndbufErrors"]) + total(sender, "udp6", ["SndbufErrors"]),
+            "qdisc": (snd.get("qdisc") or {}).get("drops") or 0,
+            "interface": total(sender, "if", ["tx_dropped", "tx_fifo_errors"]),
+        }
+        receiver_drops = {
+            "socket receive buffer": total(receiver, "udp", ["RcvbufErrors"])
+            + total(receiver, "udp6", ["RcvbufErrors"]),
+            "checksum": total(receiver, "udp", ["InCsumErrors"]) + total(receiver, "udp6", ["InCsumErrors"]),
+            "interface": total(receiver, "if", ["rx_dropped", "rx_missed_errors", "rx_fifo_errors"]),
+        }
+        seen = sum(sender_drops.values()) + sum(receiver_drops.values())
+        return {
+            "lost": lost,
+            "sent": sent,
+            "known": known,
+            "sender": sender_drops,
+            "receiver": receiver_drops,
+            "unseen": max(0, lost - seen),
+        }
 
     def udp_sent(self, role):
         """UDP bytes the node sent in its runs (QUIC's counters)."""
@@ -342,6 +417,18 @@ def tcp_resent(r):
     if not tcp:
         return "-"
     return f"{tcp.get('retransmits')}, {tcp.get('rto_events')}"
+
+
+def losses_short(p, sender="dialer"):
+    ls = p.losses(sender)
+    if not ls:
+        return "-"
+    if not ls["known"]:
+        return f"{count(ls['lost'])}: no kernel counters"
+    return (
+        f"{count(ls['lost'])}: receiver {count(sum(ls['receiver'].values()))}, "
+        f"sender {count(sum(ls['sender'].values()))}, not seen {count(ls['unseen'])}"
+    )
 
 
 def netem_drops(p):
@@ -421,6 +508,139 @@ def environment_rows(p):
 
     row("netem after the runs", stats)
     row("the node's UDP in its runs (QUIC)", lambda r: size(p.udp_sent(r)))
+    kern = {role: p.kernel[role] or {} for role in ROLES}
+    row("cloud", lambda r: p.clouds()[r])
+
+    def limits(r):
+        sb = net[r].get("socket_buffers") or {}
+        lim = kern[r].get("limits") or sb.get("after")
+        if not lim:
+            return "-"
+        how = cell(sb.get("setting", "-"))
+        return f"{size(lim.get('rmem_max'))} / {size(lim.get('wmem_max'))} ({how})"
+
+    row("socket buffer limits during the runs: rmem_max / wmem_max", limits)
+
+    def sockets(r):
+        socks = kern[r].get("sockets")
+        if socks is None:
+            return "-"
+        if not socks:
+            return "not seen"
+        return "; ".join(
+            f"{cell(x.get('family'))}: {size(x.get('rb'))} / {size(x.get('tb'))}, "
+            f"{x.get('drops')} dropped, at most {size(x.get('read_queue_max'))} waiting to be read"
+            for x in socks
+        )
+
+    row("the node's UDP sockets: receive / send buffer (ss: twice the smaller of the 7 MiB asked for and the limit), drops", sockets)
+
+    def udp(r):
+        c = (kern[r].get("counters") or {})
+        u, u6 = c.get("udp") or {}, c.get("udp6") or {}
+        if not u:
+            return "-"
+        return (
+            f"in {count((u.get('InDatagrams') or 0) + (u6.get('InDatagrams') or 0))}, "
+            f"out {count((u.get('OutDatagrams') or 0) + (u6.get('OutDatagrams') or 0))}; errors: "
+            f"receive buffer {(u.get('RcvbufErrors') or 0) + (u6.get('RcvbufErrors') or 0)}, "
+            f"send buffer {(u.get('SndbufErrors') or 0) + (u6.get('SndbufErrors') or 0)}, "
+            f"in {(u.get('InErrors') or 0) + (u6.get('InErrors') or 0)}, "
+            f"checksum {(u.get('InCsumErrors') or 0) + (u6.get('InCsumErrors') or 0)}"
+        )
+
+    row("kernel's UDP datagrams over the runs", udp)
+
+    def dropped(r):
+        c = kern[r].get("counters") or {}
+        if not c:
+            return "-"
+        parts = [f"qdisc {(c.get('qdisc') or {}).get('drops', '-')}"]
+        for g, v in sorted(c.items()):
+            if g.startswith("if:"):
+                parts.append(
+                    f"{cell(g[3:])}: rx {v.get('rx_dropped', 0)} dropped, {v.get('rx_missed_errors', 0)} missed; "
+                    f"tx {v.get('tx_dropped', 0)} dropped"
+                )
+        return "; ".join(parts)
+
+    row("qdisc and interface drops over the runs", dropped)
+
+    def card(r):
+        c = kern[r].get("counters") or {}
+        if not c:
+            return "-"
+        moved = [
+            f"{cell(g[5:])} {cell(k)} +{v}"
+            for g, vals in sorted(c.items())
+            if g.startswith("card:")
+            for k, v in sorted(vals.items())
+            if v
+        ]
+        if not moved:
+            return "none moved"
+        return ", ".join(moved[:12]) + (f" (and {len(moved) - 12} more)" if len(moved) > 12 else "")
+
+    row("network card's drop, discard, miss, error and limit counters that moved", card)
+    return rows
+
+
+def direct_text(path):
+    """Why a direct path came or not: the wait, and what each side
+    published (address kinds only)."""
+    ttd = path.get("time_to_direct_ms")
+    wait = path.get("direct_wait_ms")
+    head = f"after {ttd} ms" if ttd is not None else "none"
+    if wait is not None:
+        head += f" (the dialer waits up to {wait / 1000:g} s)"
+    kinds = path.get("addr_kinds") or {}
+    paths = path.get("paths")
+    parts = [
+        head,
+        f"listener published {kinds_text(kinds.get('listener'))}",
+        f"dialer published {kinds_text(kinds.get('dialer'))}",
+    ]
+    if paths is not None:
+        parts.append(
+            "paths of the connection at the first run: "
+            + (", ".join(cell(x.get("kind")) + (" (selected)" if x.get("selected") else "") for x in paths) or "none")
+        )
+    return "; ".join(parts)
+
+
+def loss_rows(p):
+    """Where the packets QUIC declared lost were lost, per direction."""
+    cols = {s: p.losses(s) for s in ("dialer", "listener")}
+    if not any(cols.values()):
+        return []
+
+    def fmt(ls, f):
+        return "-" if not ls else f(ls)
+
+    def drops(d):
+        return ", ".join(f"{k} {v}" for k, v in d.items())
+
+    rows = [
+        "| where packets were lost | dialer → listener | listener → dialer |",
+        "| --- | --- | --- |",
+    ]
+
+    def row(name, f):
+        rows.append(f"| {name} | " + " | ".join(fmt(cols[s], f) for s in ("dialer", "listener")) + " |")
+
+    row("QUIC: declared lost of sent, by the sending end", lambda ls: f"{ls['lost']} of {ls['sent']}")
+    row("dropped on the sender's runner", lambda ls: drops(ls["sender"]) if ls["known"] else "-")
+    row("dropped on the receiver's runner", lambda ls: drops(ls["receiver"]) if ls["known"] else "-")
+    row("not seen on either runner", lambda ls: str(ls["unseen"]) if ls["known"] else "-")
+    rows += [
+        "",
+        "Lost but not seen on either runner: lost between the two runners (in the "
+        "clouds' networks, or at limits of the virtual machines that the card counters "
+        "above may show), or declared lost by QUIC although it arrived late. The "
+        "kernel's counters cover each whole runner over all runs, QUIC's all runs of "
+        "the pair.",
+        "",
+    ]
     return rows
 
 
@@ -452,6 +672,7 @@ def pair_detail(p, env):
             + ("-" if w is None else f"{w:.0f} MiB/s") + " |",
             f"| setup | endpoint bound in {num(first.get('bind_ms'), ' ms')}, "
             f"connected {num(first.get('connect_ms'), ' ms')} later |",
+            f"| direct path | {direct_text(first)} |",
             "",
         ]
         cols = [run_column(r) for r in p.runs]
@@ -461,6 +682,14 @@ def pair_detail(p, env):
         for key in cols[0]:
             out.append(f"| {key} | " + " | ".join(c[key] for c in cols) + " |")
         out.append("")
+        if env.get("RT_CONNECTION", "shared") == "shared" and len(p.runs) > 1:
+            out += [
+                "All runs used one connection: each started with the congestion window "
+                "the run before it left (the start figures above), so a run's rate "
+                "depends on the one before it.",
+                "",
+            ]
+        out += loss_rows(p)
     out += ["| node | job | runner CPU | cores | image | outcome |", "| --- | --- | --- | --- | --- | --- |"]
     for role in ROLES:
         runner = load_json(p.dirs[role] / "runner.json") or {}
@@ -473,6 +702,26 @@ def pair_detail(p, env):
     return out
 
 
+def relay_headline(ps):
+    """How many pairs had no direct path, and the clouds they share."""
+    ran = [p for p in ps if p.runs]
+    relayed = [p for p in ran if p.relayed]
+    if not relayed:
+        return None
+    text = (
+        f"{len(relayed)} of {len(ps)} pairs had no direct path: their runs went through "
+        "the relay and are not throughput measurements"
+    )
+    common = set.intersection(*(set(p.clouds().values()) for p in relayed)) - {"-", "unknown"}
+    for c in sorted(common):
+        article = "an" if c[0] in "AEIOU" else "a"
+        text += f"; all of them with {article} {c}-hosted runner"
+        others = [p for p in ran if not p.relayed and c in p.clouds().values()]
+        if not others:
+            text += f", and no pair with {article} {c}-hosted runner had a direct path"
+    return text + "."
+
+
 def render(env, results, attempt):
     build_result = env.get("BUILD_RESULT", "unknown")
     try:
@@ -483,11 +732,12 @@ def render(env, results, attempt):
     passed = build_result == "success" and bool(ps) and all(p.passed for p in ps)
     bad = [p for p in ps if not p.passed]
     title = "passed" if passed else "FAILED"
-    if passed and any(p.relayed for p in ps):
-        title += "; some pairs on the relay path: not throughput measurements"
     if bad:
         title += f" ({len(bad)} of {len(ps)} pairs: " + ", ".join(cell(p.key) for p in bad) + ")"
     out = [f"## Relay test: {title}", ""]
+    relayed = relay_headline(ps)
+    if relayed:
+        out += [relayed, ""]
 
     build = {}
     for p in ps:
@@ -508,6 +758,9 @@ def render(env, results, attempt):
         f"TCP buffers {cell(env.get('RT_WINDOW', '-'))}, MTU 1500 |",
         f"| QUIC library | {lib} |",
         f"| delay profiles | `{cell(env.get('RT_DELAYS', '-'))}` |",
+        f"| connection | {cell(env.get('RT_CONNECTION', 'shared'))} |",
+        f"| socket buffer limits | {cell(env.get('RT_SOCKET_BUFFERS', 'default'))} "
+        "(the nodes ask for 7 MiB; the kernel grants up to rmem_max / wmem_max, doubled) |",
         "",
         "Delay: the round trip a profile adds between the two nodes. Each node's runner "
         "delays the UDP it sends by half of it (tc netem), so the two directions together "
@@ -524,11 +777,11 @@ def render(env, results, attempt):
         return "\n".join(out), passed
 
     out += [
-        "| pair | added RTT | RTT (base) | path | raw: steady / avg MiB/s "
+        "| pair | clouds, listener / dialer | added RTT | RTT (base) | path | raw: steady / avg MiB/s "
         "| TCP: steady / avg MiB/s | window per RTT, MiB/s | busiest thread, dialer / listener: raw; TCP "
-        "| QUIC lost of sent, congestion events: raw; TCP | TCP resent, timeouts "
-        "| netem drops, dialer / listener | result |",
-        "| --- " * 12 + "|",
+        "| QUIC lost of sent, congestion events: raw; TCP | dialer → listener losses: where "
+        "| TCP resent, timeouts | netem drops, dialer / listener | result |",
+        "| --- " * 14 + "|",
     ]
     for p in ps:
         raw, tcp = p.run("raw"), p.run("stream")
@@ -538,11 +791,14 @@ def render(env, results, attempt):
             rtt = f"{p.rtt_ms} ms ({p.rtt_ms - delay:.1f})"
         first = (p.runs[0].get("path") or {}) if p.runs else {}
         w = window_rate(env.get("RT_WINDOW"), p.rtt_ms)
+        clouds = p.clouds()
         out.append(
-            f"| {cell(p.key)} | {delay} ms{' (netem)' if p.pair.get('netem') and not delay else ''} "
+            f"| {cell(p.key)} | {clouds['listener']} / {clouds['dialer']} "
+            f"| {delay} ms{' (netem)' if p.pair.get('netem') and not delay else ''} "
             f"| {rtt} | {first.get('start', '-')} | {rates(raw)} | {rates(tcp)} "
             f"| {'-' if w is None else f'{w:.0f}'} | {busiest(raw)}; {busiest(tcp)} "
-            f"| {loss(raw)}; {loss(tcp)} | {tcp_resent(tcp)} | {netem_drops(p)} | {p.result()} |"
+            f"| {loss(raw)}; {loss(tcp)} | {losses_short(p)} | {tcp_resent(tcp)} | {netem_drops(p)} "
+            f"| {p.result()} |"
         )
     out += [
         "",
@@ -551,7 +807,9 @@ def render(env, results, attempt):
         "a rate near it was limited by the window. CPU: cores used by the node's busiest "
         "thread (each node runs one worker thread): near 1.0, that node's CPU was the "
         "limit, not the network; time the kernel spends in the qdisc is not counted. "
-        "QUIC: the sending end's counters.",
+        "QUIC: the sending end's counters. Losses: packets the dialer sent that QUIC "
+        "declared lost, against the drops the receiving and the sending runner's kernels "
+        "counted; the rest was not seen on either runner (each pair's details).",
         "",
     ]
     for p in ps:

@@ -12,7 +12,7 @@
 //! run at a time.
 
 use std::{
-    net::SocketAddr,
+    net::{IpAddr, SocketAddr},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
     time::{Duration, Instant},
@@ -24,7 +24,7 @@ use golem_p2p::{
     Connection, Endpoint, Event, HttpDirectory, Identities, InMemorySigner, MemoryDiscovery,
     MultiDiscovery, NodeId, PathKind, RecvStream, SendStream, TransportMode, TransportTuning,
     VerifiedRecord,
-    iroh::{RelayConfig, tls::CaTlsConfig},
+    iroh::{RelayConfig, TransportAddr, tls::CaTlsConfig},
 };
 use rustls_pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, Serialize};
@@ -667,9 +667,11 @@ fn quic_snapshot(conn: &Connection) -> Value {
     })
 }
 
-/// Counter differences between two QUIC snapshots (the end's other fields).
+/// Counter differences between two QUIC snapshots (the end's other fields),
+/// and the congestion window at the start.
 fn quic_delta(before: &Value, after: &Value) -> Value {
     let mut v = after.clone();
+    v["cwnd_start"] = before["cwnd"].clone();
     for k in [
         "congestion_events",
         "sent_packets",
@@ -682,6 +684,66 @@ fn quic_delta(before: &Value, after: &Value) -> Value {
         }
     }
     v
+}
+
+/// The kind of an address, for reports that must not show addresses.
+fn addr_kind(addr: &SocketAddr) -> &'static str {
+    match addr.ip() {
+        IpAddr::V4(ip) => {
+            let [a, b, ..] = ip.octets();
+            if ip.is_loopback() {
+                "ipv4 loopback"
+            } else if ip.is_private() {
+                "ipv4 private"
+            } else if a == 100 && b & 0xc0 == 64 {
+                // The shared address space of carrier-grade NAT (RFC 6598).
+                "ipv4 shared"
+            } else if ip.is_link_local() {
+                "ipv4 link-local"
+            } else {
+                "ipv4 public"
+            }
+        }
+        IpAddr::V6(ip) => {
+            if ip.is_loopback() {
+                "ipv6 loopback"
+            } else if ip.is_unicast_link_local() {
+                "ipv6 link-local"
+            } else if ip.is_unique_local() {
+                "ipv6 unique local"
+            } else {
+                "ipv6 global"
+            }
+        }
+    }
+}
+
+/// How many addresses of each kind.
+fn addr_kinds<'a>(addrs: impl IntoIterator<Item = &'a SocketAddr>) -> Value {
+    let mut kinds = serde_json::Map::new();
+    for a in addrs {
+        let n = kinds.entry(addr_kind(a)).or_insert(json!(0));
+        *n = json!(n.as_u64().unwrap_or(0) + 1);
+    }
+    Value::Object(kinds)
+}
+
+/// The kinds of the paths the connection has, and which one is selected.
+fn path_kinds(conn: &Connection) -> Value {
+    let ic = conn.iroh_connection();
+    let paths = ic.paths();
+    let v: Vec<Value> = paths
+        .iter()
+        .map(|p| {
+            let kind = match p.remote_addr() {
+                TransportAddr::Relay(_) => "relay",
+                TransportAddr::Ip(a) => addr_kind(a),
+                _ => "custom",
+            };
+            json!({"kind": kind, "selected": p.is_selected()})
+        })
+        .collect();
+    Value::Array(v)
 }
 
 /// Connects to the listener and runs `specs` one after another, printing a
@@ -789,6 +851,15 @@ pub async fn dial(args: &DialArgs, specs: Vec<(RunSpec, Option<String>)>) -> any
                         "bind_ms": bound.as_millis(),
                         "connect_ms": (connected - bound).as_millis(),
                         "rtt_ms": quic0["rtt_ms"],
+                        // Why a direct path came or not: how long the dialer
+                        // waited for one, the address kinds each side
+                        // published, and the paths of the connection.
+                        "direct_wait_ms": args.direct_timeout.as_millis(),
+                        "addr_kinds": {
+                            "dialer": addr_kinds(&ep.local_record().record().direct_addrs),
+                            "listener": record.as_ref().map(|r| addr_kinds(&r.record().direct_addrs)),
+                        },
+                        "paths": path_kinds(&conn),
                     }),
                 ),
                 ("quic", quic_delta(&quic0, &quic1)),
@@ -856,6 +927,51 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn quic_delta_keeps_the_window_at_the_start() {
+        let before = json!({"cwnd": 100, "sent_packets": 10, "rtt_ms": 1.0});
+        let after = json!({"cwnd": 300, "sent_packets": 25, "rtt_ms": 2.0});
+        let d = quic_delta(&before, &after);
+        assert_eq!(d["cwnd_start"], json!(100));
+        assert_eq!(d["cwnd"], json!(300));
+        assert_eq!(d["sent_packets"], json!(15));
+        assert_eq!(d["rtt_ms"], json!(2.0));
+    }
+
+    #[test]
+    fn addresses_are_reported_by_kind() {
+        use std::net::{Ipv4Addr, Ipv6Addr};
+        let v4 = |a, b, c, d| SocketAddr::from((Ipv4Addr::new(a, b, c, d), 1));
+        let v6 = |s: [u16; 8]| SocketAddr::from((Ipv6Addr::from(s), 1));
+        let addrs = [
+            v4(10, 1, 2, 3),
+            v4(192, 168, 1, 1),
+            v4(100, 64, 0, 1),
+            v4(100, 128, 0, 1),
+            v4(127, 0, 0, 1),
+            v4(169, 254, 1, 1),
+            v6([0xfe80, 0, 0, 0, 0, 0, 0, 1]),
+            v6([0xfd00, 0, 0, 0, 0, 0, 0, 1]),
+            v6([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1]),
+            v6([0, 0, 0, 0, 0, 0, 0, 1]),
+        ];
+        assert_eq!(
+            addr_kinds(&addrs),
+            json!({
+                "ipv4 private": 2,
+                "ipv4 shared": 1,
+                "ipv4 public": 1,
+                "ipv4 loopback": 1,
+                "ipv4 link-local": 1,
+                "ipv6 link-local": 1,
+                "ipv6 unique local": 1,
+                "ipv6 global": 1,
+                "ipv6 loopback": 1,
+            })
+        );
+        assert_eq!(addr_kinds(&[]), json!({}));
     }
 
     /// Loopback only, no relay.
@@ -965,6 +1081,52 @@ mod tests {
         let served = tokio::time::timeout(Duration::from_secs(30), listener)
             .await
             .expect("the listener ends after its run");
+        assert!(served.unwrap().unwrap());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn listener_counts_runs_over_several_connections() {
+        let dir = test_dir("fresh");
+        let key = dir.join("dialer.key");
+        let record = dir.join("listener.record");
+        let expected = keygen(&key).unwrap();
+        let listener = {
+            let record = record.clone();
+            tokio::spawn(async move {
+                let limit = Some(Duration::from_secs(60));
+                listen(&loopback(), limit, Some(record), Some(2), Some(expected)).await
+            })
+        };
+        for _ in 0..200 {
+            let rec = std::fs::read_to_string(&record).unwrap_or_default();
+            if hex::decode(rec.trim()).is_ok_and(|b| VerifiedRecord::verify(&b).is_ok()) {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let peer = format!("@{}", record.display());
+        // One dialer process per run: each has a connection of its own.
+        for carrier in ["raw", "stream"] {
+            let (args, specs) = dial_command(&[
+                "--bind",
+                "127.0.0.1:0",
+                "--peer-record",
+                &peer,
+                "--duration",
+                "1s",
+                "--amount",
+                "1MiB",
+                "--key",
+                key.to_str().unwrap(),
+                "--carrier",
+                carrier,
+            ]);
+            assert!(dial(&args, specs).await.unwrap());
+        }
+        let served = tokio::time::timeout(Duration::from_secs(30), listener)
+            .await
+            .expect("the listener ends after its runs");
         assert!(served.unwrap().unwrap());
         std::fs::remove_dir_all(&dir).unwrap();
     }

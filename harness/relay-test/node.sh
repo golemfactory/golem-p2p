@@ -34,6 +34,12 @@
 #   RT_QUIC_LIBRARY  patched or shipped (harness/relay-test/build.sh)
 #   RT_RELAY_AMOUNT  most data a run sends if it starts on the relay:
 #                    1MiB to 256MiB
+#   RT_CONNECTION    shared (all runs on one connection: a run starts with
+#                    the congestion window the previous one left) or fresh
+#                    (one dialer process, so one connection, per carrier)
+#   RT_SOCKET_BUFFERS
+#                    default, or 8MiB: the limits of the kernel's socket
+#                    buffers (set by netem.sh; checked here)
 #   RT_WORK          private files (the dialer's key, raw output); not uploaded
 #   RT_SHARE         what the other node gets (uploaded as an artifact)
 #   RT_PEER          what the other node sent (downloaded)
@@ -46,7 +52,8 @@
 #             them (SIGTERM 30 s later, SIGKILL 10 s after that);
 #             listen-wait gives up LISTEN_S + 60 s after the start
 #   dialer    connection attempts for CONNECT_WINDOW_S; one attempt with all
-#             its runs takes at most DIAL_S (SIGTERM, SIGKILL 10 s later)
+#             its runs takes at most DIAL_S (SIGTERM, SIGKILL 10 s later);
+#             with fresh connections, so for each carrier
 # Up to four runs of 30 s, with the wait for a direct path (20 s), fit into
 # both.
 set -euo pipefail
@@ -88,6 +95,8 @@ check() {
   if [ "$RT_QUIC_LIBRARY" = shipped ] && ((WINDOW_MIB > 2)); then
     fail "the shipped QUIC library closes connections with stream windows above about 2 MiB (docs/simulated-network.md, section 5): use window 2MiB or the patched library"
   fi
+  [[ ${RT_CONNECTION:=shared} =~ ^(shared|fresh)$ ]] || fail "connection must be shared or fresh"
+  [[ ${RT_SOCKET_BUFFERS:=default} =~ ^(default|8MiB)$ ]] || fail "socket buffers must be default or 8MiB"
 }
 
 # The node's network and QUIC settings, the same on both ends.
@@ -209,11 +218,13 @@ listen_wait() {
   esac
 }
 
-dial() {
-  local record=$RT_PEER/listener.record deadline attempt=0 rc out last
-  [ -s "$record" ] || fail "dialer: no listener record"
+# One dialer process: connects (retrying for CONNECT_WINDOW_S) and runs
+# CARRIERS; its result lines are added to $RT_OUT/result.jsonl. Returns the
+# process's exit code once it has made runs.
+dial_one() { # CARRIERS LOG_PREFIX
+  local record=$RT_PEER/listener.record deadline attempt=0 rc out last log
   local args=(dial "${NODE_ARGS[@]}" --key "$RT_WORK/dialer.key" --peer-record "@$record"
-    --carrier "$CARRIERS" --conns 1 --mtu 1500 --buffer "${WINDOW_MIB}MiB" --cc none
+    --carrier "$1" --conns 1 --mtu 1500 --buffer "${WINDOW_MIB}MiB" --cc none
     --direction "$RT_DIRECTION" --duration "$RT_DURATION"
     --relay-amount "$RT_RELAY_AMOUNT" --label relay-test)
   if [ "$RT_PATH" = relay ]; then
@@ -223,19 +234,20 @@ dial() {
   deadline=$((SECONDS + CONNECT_WINDOW_S))
   while :; do
     attempt=$((attempt + 1))
-    out=$RT_WORK/dial-$attempt.out
+    out=$RT_WORK/dial-$2$attempt.out
+    log=$RT_OUT/dialer-$2$attempt.log
     rc=0
-    timeout -k 10 "$DIAL_S" "$RT_BIN" "${args[@]}" > "$out" 2> "$RT_OUT/dialer-$attempt.log" || rc=$?
+    timeout -k 10 "$DIAL_S" "$RT_BIN" "${args[@]}" > "$out" 2> "$log" || rc=$?
     # A run line means the connection was made and the listener served
     # runs: the outcome is final.
     if grep -q '"event":"run"' "$out"; then
       break
     fi
     if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then
-      fail "dialer: attempt $attempt did not end within $DIAL_S s"
+      fail "dialer: attempt $attempt ($1) did not end within $DIAL_S s"
     fi
-    last=$(grep -m 1 '^Error:' "$RT_OUT/dialer-$attempt.log" || tail -n 1 "$RT_OUT/dialer-$attempt.log")
-    echo "attempt $attempt: exit code $rc: $last"
+    last=$(grep -m 1 '^Error:' "$log" || tail -n 1 "$log")
+    echo "attempt $attempt ($1): exit code $rc: $last"
     if [ "$SECONDS" -ge "$deadline" ]; then
       fail "dialer: no connection to the listener within $CONNECT_WINDOW_S s ($attempt attempts): $last"
     fi
@@ -246,8 +258,28 @@ dial() {
   jq -c 'def kind: if type == "string" then sub(":.*"; "") else . end;
     (if .quic then .quic.remote |= kind else . end)
     | (if .quic_listener then .quic_listener.remote |= kind else . end)' \
-    "$out" > "$RT_OUT/result.jsonl"
-  cat "$RT_OUT/dialer-$attempt.log"
+    "$out" >> "$RT_OUT/result.jsonl"
+  cat "$log"
+  return "$rc"
+}
+
+dial() {
+  local rc=0 r c
+  local -a carriers
+  [ -s "$RT_PEER/listener.record" ] || fail "dialer: no listener record"
+  : > "$RT_OUT/result.jsonl"
+  if [ "${RT_CONNECTION:-shared}" = fresh ]; then
+    IFS=, read -ra carriers <<< "$CARRIERS"
+    for c in "${carriers[@]}"; do
+      # The first failure counts; the other carriers still run.
+      dial_one "$c" "$c-" || {
+        r=$?
+        ((rc)) || rc=$r
+      }
+    done
+  else
+    dial_one "$CARRIERS" "" || rc=$?
+  fi
   case $rc in
     0) echo "dialer: all runs completed" ;;
     3) fail "dialer: a run did not complete: $(jq -r 'select(.complete != true) | "\(.carrier) \(.direction): \(.error // "incomplete")"' "$RT_OUT/result.jsonl" | paste -sd ';')" ;;

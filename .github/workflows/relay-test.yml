@@ -16,6 +16,14 @@ name: Relay test
 # `0ms` leaves the runners' qdiscs untouched; `0ms/netem` installs the qdisc
 # without delay, to show what it costs.
 #
+# Where packets are lost: each node job keeps its kernel's UDP counters, the
+# interface's and the network card's drop counters and the root qdisc's drops
+# from before its node starts to after it ends, and samples the node's UDP
+# sockets (buffer sizes, drops); the report sets them against QUIC's losses.
+# `socket_buffers` raises the kernel's limits for the sockets' buffers;
+# `connection: fresh` gives each carrier a connection of its own instead of
+# starting it with the congestion window the previous run left.
+#
 # How the two node jobs of a pair meet: they run at the same time and exchange
 # public data through artifacts of this run, named with the pair's key
 # (harness/relay-test/wait-artifact.sh):
@@ -75,6 +83,16 @@ on:
         description: "Delay profiles, one pair of runners each, at most 8: round trip added between the nodes (0ms to 400ms); 0ms: qdisc untouched; 0ms/netem: qdisc without delay"
         type: string
         default: 0ms,0ms/netem,10ms,25ms,50ms,100ms
+      connection:
+        description: "shared: all runs on one connection (each starts with the congestion window the previous left); fresh: one connection per carrier"
+        type: choice
+        options: [shared, fresh]
+        default: shared
+      socket_buffers:
+        description: "Kernel limits of the socket buffers (net.core.rmem_max, wmem_max) on every runner; default: as they are; 8MiB: enough for the 7 MiB the nodes ask for"
+        type: choice
+        options: [default, 8MiB]
+        default: default
 
 permissions:
   contents: read
@@ -98,6 +116,8 @@ env:
   RT_QUIC_LIBRARY: ${{ inputs.quic_library }}
   RT_RELAY_AMOUNT: ${{ inputs.relay_amount }}
   RT_DELAYS: ${{ inputs.delays }}
+  RT_CONNECTION: ${{ inputs.connection }}
+  RT_SOCKET_BUFFERS: ${{ inputs.socket_buffers }}
 
 jobs:
   build:
@@ -178,7 +198,7 @@ jobs:
         name: Describe the kernel and the network interface
         run: harness/relay-test/netem.sh preflight
       - id: delay
-        name: Set the delay
+        name: Set the delay and the socket buffer limits
         timeout-minutes: 7
         run: harness/relay-test/netem.sh set
       - id: peer
@@ -190,7 +210,9 @@ jobs:
       - id: start
         name: Start the listener
         timeout-minutes: 2
-        run: harness/relay-test/node.sh listen-start
+        run: |
+          harness/relay-test/netem.sh watch-start
+          harness/relay-test/node.sh listen-start
       - id: publish
         name: Publish the listener's record
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
@@ -204,7 +226,7 @@ jobs:
         timeout-minutes: 9
         run: harness/relay-test/node.sh listen-wait
       - id: stats
-        name: Check the delay queue
+        name: Check the delay queue and the kernel's counters
         if: ${{ always() }}
         timeout-minutes: 2
         run: harness/relay-test/netem.sh stats
@@ -274,7 +296,7 @@ jobs:
         name: Describe the kernel and the network interface
         run: harness/relay-test/netem.sh preflight
       - id: delay
-        name: Set the delay
+        name: Set the delay and the socket buffer limits
         timeout-minutes: 7
         run: harness/relay-test/netem.sh set
       - id: identity
@@ -297,9 +319,11 @@ jobs:
       - id: test
         name: Run the test
         timeout-minutes: 9
-        run: harness/relay-test/node.sh dial
+        run: |
+          harness/relay-test/netem.sh watch-start
+          harness/relay-test/node.sh dial
       - id: stats
-        name: Check the delay queue
+        name: Check the delay queue and the kernel's counters
         if: ${{ always() }}
         timeout-minutes: 2
         run: harness/relay-test/netem.sh stats
