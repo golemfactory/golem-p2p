@@ -1,9 +1,13 @@
 # TCP over QUIC: goal and proposal
 
-Status: proposal, 2026-12-15, fourth version. New since the second: TCP in
+Status: proposal, 2026-12-15, fifth version. New since the second: TCP in
 datagrams measured with loss recovery that works (section 3.4), the Linux
 kernel's TCP on both carriers (section 3.5), and section 6 rewritten around
-both. Nothing here changes yagna or the exe unit. It says what we want to
+both. New in the fifth: 1 to 20 TCP connections on one pair of nodes and how
+they share one buffer (section 3.6), and a first measurement between two
+real machines, which found a defect in the QUIC library that the simulator
+could not show (section 3.7). Nothing here changes yagna or the exe
+unit. It says what we want to
 achieve with TCP carried over golem-p2p, what the measurements showed, what
 we still have to learn, and how the network simulator is used to learn it.
 
@@ -34,9 +38,21 @@ we still have to learn, and how the network simulator is used to learn it.
   connection, datagrams are as fast as the stream. Kernel to kernel, as
   between two VMs, datagrams are about 20 % behind at 90 and 150 ms in
   12 s runs (section 3.5).
-* Open before a choice of carrier is final: several TCP connections on one
-  pair of nodes in datagrams, a receiving node that cannot keep up, and a
-  real network.
+* Up to 20 TCP connections on one pair carry together what one carries,
+  the link, on either carrier. What they need is one budget per pair of
+  the path's size, shared among them, not a buffer of that size each. The
+  shared budget controls what is in flight and how long data waits; it
+  does not save memory, because smoltcp keeps every used buffer in full
+  (section 3.6).
+* Between two real machines TCP in a QUIC stream reached only a third to
+  a half of the plain stream's rate on paths of 55 ms and more. The cause
+  is in the QUIC library: a connection that receives bulk data does not
+  get its own packets out, and TCP's acknowledgements wait. With a small
+  patch TCP reaches the plain stream's rate, 228 to 376 MiB/s
+  (section 3.7; issues #1 and #2).
+* Open before a choice of carrier is final: a receiving node that cannot
+  keep up, an order of sending in datagrams that is fair to all
+  connections of a pair, and the datagram carrier on a real network.
 
 ## 1. Goal
 
@@ -592,7 +608,162 @@ With BBR in QUIC on a clean 90 ms path, the datagram carrier nearly
 stalled in two runs of three: the direction that carries TCP's ACKs is
 held back by its own BBR.
 
+### 3.6 Several TCP connections on one pair
+
+One pair of nodes, one QUIC connection, 1 to 20 TCP connections inside it,
+on the stream carrier (a QUIC stream per TCP connection) and on the
+datagram carrier of section 3.4. These measurements ran on GitHub's
+runners, which follow a simulated link of 500 Mbit/s but not one of
+1 Gbit/s: the main rate is 500 Mbit/s, the slow one 100 Mbit/s, with
+round trips of 36 and 90 ms, three runs per cell. A calibration table
+gave the same rates on the runners as on the local machine, every group
+of runs is enclosed by reference runs, and runs in which the runner and
+not the simulated path was the limit are marked and left out (19 of
+612). Details and all tables are in `docs/multi-connection.md`.
+
+Four ways of giving the connections their buffers were compared. *P* is
+the path's size, the link's rate times the round trip plus the link's
+queue: 7.5 MiB at 500 Mbit/s and 90 ms. *Own*: every connection has
+buffers of P. *Split*: a budget of P per pair, divided by the number of
+connections. *Shared*: every connection could use P, but all connections
+of the pair together may have only P in flight, divided among those that
+are active; this is the direction "one buffer shared across multiple
+connections". 20 connections that start together, 90 ms, stream /
+datagrams:
+
+| | 1 connection, own | 20, own | 20, split | 20, shared |
+|---|---|---|---|---|
+| MiB/s, steady, all together | 55.4 / 54.6 | 55.4 / 54.6 | 55.4 / 54.6 | 55.4 / 54.6 |
+| Fairness (Jain's index) at 500 Mbit/s | | 1.00 / 0.99 | 1.00 / 0.99 | 1.00 / 0.99 |
+| The same at 100 Mbit/s | | 1.00 / 0.90 | 1.00 / 0.98 | 1.00 / 0.97 |
+| TCP timeouts per run | 0 / 0 | 0 / 20 | 0 / 0 | 0 / 0 |
+| MiB sent twice | 0 / 7.9 | 0 / 23.9 | 0 / 0.78 | 0 / 0.76 |
+| TCP's round trip, median, ms | 137 / 115 | 2372 / 119 | 137 / 115 | 137 / 115 |
+| One busy connection beside 19 idle ones, MiB/s | | 55.4 / 54.6 | 4.16 / 4.15 | 55.4 / 54.6 |
+| Socket buffers resident in memory, MiB | 15 | 300 | 16.6 | 300 |
+
+* **The connections together carry the link's rate**, from 1 to 20, on
+  both carriers, at both rates and round trips. The CPU per byte does not
+  grow with their number.
+* **The size needed is one path per pair, whatever the number of
+  connections.** Half a path gives 75 % of the rate at 90 ms for 1 and for
+  20 connections alike. Twice the path adds nothing.
+* **A path-sized buffer for each connection is wrong as soon as there are
+  several.** In datagrams every connection then times out once at the
+  start, because together they send 20 paths into one (20 timeouts and
+  24 MiB sent twice per run). On the stream nothing is lost, but the data
+  waits in QUIC's buffers and TCP's round trip grows to 2.4 s. One budget
+  per pair removes both. Connections that join one after another do not
+  time out either, and a newcomer has its share within 1.0 to 1.3 s.
+* **A fixed split is no answer.** It starves a connection that is busy
+  alone: 4.2 MiB/s of 55 beside 19 idle ones.
+* **Sharing the budget does not save memory.** A buffer that was never
+  used costs nothing (19 idle connections: 0.3 MiB). A buffer that has
+  carried more than its size is resident in full for as long as the socket
+  lives, because smoltcp's buffers are rings that pass through all their
+  pages. 20 busy connections under a shared budget of 7.5 MiB keep 300 MiB
+  resident, as own buffers do. Only smaller buffers per connection save
+  memory, and they limit a connection that is busy alone.
+* **Datagrams do not share evenly on a slow link.** At 500 Mbit/s the
+  index is 0.99 to 1.00. At 100 Mbit/s with 20 connections it is 0.89 to
+  0.90: the first 9 connections get twice what the other 11 get, the same
+  in every run. smoltcp serves its sockets in a fixed order until the
+  carrier refuses a packet (read from source; that this causes the split
+  is inferred). The stream shares evenly in every cell.
+* **A request beside bulk transfers** is answered in 103 to 115 ms at the
+  median on a 90 ms path, beside 1, 4 or 19 bulk connections and on both
+  carriers: it waits for the link's queue, not for the other connections.
+  The rule that divides the budget counts such a small connection as a
+  full share and takes a quarter of the rate from a bulk connection beside
+  it (41 instead of 55 MiB/s); it has to count by demand.
+* **A reader that is slow or has stopped** does not slow the other
+  connections (53.3 to 55.4 MiB/s). With own buffers the sending node
+  holds a path for each connection, with a shared budget one path.
+* **Both directions at once** carry the link both ways (101 to 107 MiB/s
+  in total). One datagram run of three lost 7 s to three timeouts in a
+  row; five local runs did not repeat it, and the cause is not found.
+* **With a kernel at one end**: one kernel sender at 90 ms is held to 30
+  to 35 MiB/s by its 4 MiB send buffer, 4 or 20 reach the link. 20 kernel
+  senders overflow the device queue of 10 000 packets: about 24 000
+  packets dropped per run on the stream at 90 ms, 650 to 1 600 in
+  datagrams. In datagrams 20 kernel senders also share less evenly (0.82
+  to 0.93). In one local run per carrier a shared budget on the smoltcp
+  end, which then also limits the window it offers, removed these drops.
+  That needs a small change to smoltcp (a limit on the window a socket
+  advertises; a patch of that kind was used for the measurement).
+
+### 3.7 Two real machines
+
+A workflow (`.github/workflows/relay-test.yml`) starts pairs of GitHub's
+runners, connects each pair through the public relay, waits for the direct
+path and measures an upload of 15 s: a plain QUIC stream, then TCP
+(smoltcp 0.14) in a QUIC stream, with 32 MiB windows and the QUIC library
+of the large-window measurements (noq 1.6.0, patched). Each pair gets its
+own added delay from the kernel (netem), half on each runner. One run per
+pair, and the runners of a pair differ from run to run, so these are first
+figures, not a table of medians.
+
+**The plain stream** carries 285 to 402 MiB/s at round trips of 37 to
+95 ms, 2.4 to 3.4 Gbit/s, with the sending thread at 0.83 to 0.97 of a
+core: the CPU is the limit, not the path.
+
+**UDP socket buffers.** The QUIC stack asks the kernel for 7 MiB per
+socket, and the runners allow 1 MiB (`net.core.rmem_max`). With that
+limit one pair lost 1 487 of its 1 636 lost packets in the receiver's
+socket buffer and fell to 21 MiB/s. With the limit raised to 8 MiB the
+loss was 6 and 7 packets of about 3 and 4 million in two of three pairs.
+One pair still lost 34 000 there in a later run. A node that is to carry
+more than some hundred Mbit/s needs the kernel's limits raised.
+
+**TCP in the stream was held to a third to a half**, and not by the path
+or the CPU:
+
+| Build | Round trip | Plain stream, MiB/s | TCP in the stream | Sending thread, TCP run |
+|---|---|---|---|---|
+| as measured so far | 55 ms | 317 | 111 | 0.26 |
+| as measured so far | 56 ms | 342 | 146 | 0.36 |
+| as measured so far | 95 ms | 285 | 100 | 0.23 |
+| with the patch below | 63 ms | 355 | 376 | 0.93 |
+| with the patch below | 68 ms | 224 | 252 | 0.93 |
+| with the patch below | 101 ms | 234 | 228 | 0.88 |
+
+The cause is in the libraries. The task that runs a QUIC connection
+handles every packet that has arrived before it sends anything. The
+runtime (tokio) allows a task 128 operations per turn; under bulk receive
+they are spent on arrived packets, and the socket then answers "not
+ready" to the task's own packets although it has room. iroh drops such a
+packet and reports it as sent; the QUIC library later counts it as lost
+and cuts its congestion window to the minimum. The receiving end
+therefore sends one packet per about 220 received (at 55 and 79 ms)
+instead of one per 12 to 24, TCP's acknowledgements arrive late, and TCP
+sees a round trip of two to five times the path's.
+
+A patch that makes the task handle at most 64 arrived packets per turn
+and then send (`smoltcp-experiments/patches/noq-1.6.0-driver-budget.diff`)
+removes it: TCP then carries what the plain stream carries, and the CPU
+is the limit again. The code is the same in the version golem-p2p ships
+(noq 1.4.0) and in the newest release (1.7.0).
+
+The simulator did not show this because its socket never answers "not
+ready". Made to answer as tokio's does, it reproduces the collapse (276
+to 57 MiB/s at 90 ms and 4 Gbit/s) and the patch restores it (276). The
+mechanism is measured on loopback and in the simulator; that the runners
+go through the same one is inferred from their counters, and the effect
+of the patch on them is measured. The simulator's socket should get this
+behaviour as an option, so that the earlier stream tables can be checked
+against it (section 4).
+
+Pairs with a runner hosted at a second cloud provider never got a direct
+path (7 pairs in three runs); they are not throughput measurements.
+
 ## 4. What we do not know yet
+
+* How much of the stream carrier's earlier results on the simulator change
+  when its socket refuses packets as a real one does (section 3.7). The
+  rates at 1 Gbit/s and below were reached with few packets waiting per
+  turn and are probably unaffected; that is not measured. The same
+  question for the datagram carrier and for the kernel's TCP on a real
+  path: neither has run between two machines yet.
 
 * Whether kernel to kernel in datagrams closes its gap to the stream in a
   transfer longer than 12 s (section 3.5), and how requests next to a
@@ -601,11 +772,19 @@ held back by its own BBR.
   long that queue is. The simulator has a TUN device there; the product
   has the VM runtime's network path. Its length decided the rate of a
   kernel sender in every table (section 3.5).
-* Datagrams with more than one TCP connection on a pair of nodes: how they
-  share, and how long a small request waits next to a bulk transfer. With
-  reordered datagrams, which a change from the relay to a direct path can
-  cause; the experimental loss recovery does not tolerate reordering. Over
-  connections that last longer than 60 s or stay idle in between.
+* Datagrams with reordering, which a change from the relay to a direct
+  path can cause; the experimental loss recovery does not tolerate it.
+  Connections that last longer than 60 s or stay idle in between.
+* How to make the datagram carrier fair to the connections of a pair on a
+  slow link (section 3.6): a different order of serving the sockets in
+  smoltcp, or a queue per connection in the carrier. Neither is built.
+* How memory can follow the shared budget. Options, none measured: smaller
+  rings per connection under the budget, rings that grow and shrink with
+  use, one pool for all connections, returning the pages of idle
+  connections. All but the first need changes to smoltcp
+  (`docs/multi-connection.md`, section 7.2).
+* Several pairs with several connections each; more than 20 connections;
+  several connections at rates above 500 Mbit/s.
 * Whether smoltcp's authors would take SACK-based loss recovery, or whether
   we would carry it in the fork.
 * Whether the QUIC library's limit on large stream windows (section 3.1) can
@@ -614,8 +793,8 @@ held back by its own BBR.
   TCP sends its whole window at once and resends what the path drops (65
   MiB at 90 ms with a 32 MiB buffer). The kernel avoids this by leaving
   slow start when the round trip begins to grow; neither smoltcp nor the
-  QUIC library does. A TCP buffer of the path's size is the remedy
-  measured so far.
+  QUIC library does. A budget of the path's size per pair of nodes is the
+  remedy measured so far (one connection: section 3.4; several: 3.6).
 * What a receiver that cannot keep up needs on the datagram carrier: a way
   for its state to reach the sender, or congestion control in TCP that
   costs less than smoltcp's does today (section 3.4).
@@ -651,7 +830,8 @@ that is off by default (`docs/simulated-network.md`).
 The steps, each ending in a table of results. Steps 1 to 4 are done for
 plain streams (section 3.1), steps 5 and 6 for smoltcp 0.14.0 (section
 3.2), step 7 for the old smoltcp (section 3.3), step 8 for the kernel
-(section 3.5) and step 9 for datagrams (section 3.4):
+(section 3.5), step 9 for datagrams (section 3.4) and step 10 for several
+connections (section 3.6):
 
 1. golem-p2p streams alone on simulated paths of 36, 90 and 150 ms at
    1 Gbit/s, 10 Gbit/s and unlimited rate, with default and with large QUIC
@@ -679,6 +859,17 @@ plain streams (section 3.1), steps 5 and 6 for smoltcp 0.14.0 (section
 9. TCP in datagrams with loss recovery that works: one connection over
    round trips of 5 to 250 ms, TCP buffer sizes, packet size policies, the
    buffers TCP waits on, link rates, transfers of 60 s, random loss.
+10. Several TCP connections on one pair, 1 to 20, on both carriers: buffer
+    arrangements and their size, memory, requests beside bulk transfers, a
+    slow reader, both directions, a kernel at one end. These run as a
+    workflow on GitHub's runners (`.github/workflows/measure.yml`), many
+    cells in parallel, at link rates the runners follow (up to
+    500 Mbit/s), with reference runs that show how fast each runner was.
+11. Two real machines (section 3.7): pairs of GitHub's runners connected
+    through the public relay, each pair with its own added delay
+    (`.github/workflows/relay-test.yml`). One run at a time; the report
+    says where packets were lost (QUIC's counters against the kernel's on
+    both runners) and how much the receiving end sent itself.
 
 ## 6. Proposal
 
@@ -705,7 +896,10 @@ choice of carrier. Items 5 to 9 follow from it.
    place has to wait in its turn, or hold the kernel's bursts: in the
    simulator a device queue of 500 or 1000 packets cost a kernel sender
    88 to 94 % of its rate at 90 ms on either carrier, and one of 10 000
-   packets dropped nothing in datagrams (section 3.5).
+   packets dropped nothing in datagrams (section 3.5). That was one
+   connection. 20 kernel senders overflow 10 000 packets as well, heavily
+   on the stream; what holds them is a limit on the window our end offers
+   to all of them together (item 2 and section 3.6).
 
 2. **Size windows by role.** The exe unit gets large windows by default,
    because it has one or a few connections. The requestor gets them
@@ -727,14 +921,34 @@ choice of carrier. Items 5 to 9 follow from it.
    receive window, so a requestor that wants fast downloads has to raise
    its own setting.
 
-   QUIC windows are ceilings and cost nothing while unused. The buffers of
-   the user-space TCP stack are different: smoltcp allocates them in full
-   per TCP connection (four connections with 16 MiB buffers: about 300
-   MiB). A preset therefore has to state its memory per TCP connection,
-   and should be about the path's size: bandwidth times round trip, plus
-   the queue of the slowest link, which is 9 MiB at 36 ms and 16 MiB at
-   90 ms on 1 Gbit/s. Less limits the rate. More adds delay on a stream,
-   and in datagrams it adds resent data at the start.
+   The size to aim for is the path's: bandwidth times round trip, plus the
+   queue of the slowest link, which is 9 MiB at 36 ms and 16 MiB at 90 ms
+   on 1 Gbit/s. Less limits the rate. More adds delay on a stream, and in
+   datagrams it adds resent data at the start.
+
+   **One budget per pair of nodes, shared by its TCP connections.** The
+   path's size is needed once per pair, not once per connection: 1 to 20
+   connections reach the link's rate with one path between them. Each
+   connection may use the whole budget when it is alone, and the active
+   ones divide it. A path-sized buffer for each connection instead costs
+   every datagram connection a timeout at the start and multiplies TCP's
+   delay on a stream; a fixed split starves a connection that is busy
+   alone (section 3.6). The send side of this needs no change to smoltcp.
+   The receive side, which is what limits kernel senders in the VM, needs
+   a limit on the window a socket offers. The rule that divides the budget
+   has to count connections by their demand, so that a connection with a
+   few requests does not take half from a bulk transfer.
+
+   **Memory is set per connection, not by the budget.** QUIC windows are
+   ceilings and cost nothing while unused, and a TCP buffer that was never
+   used costs nothing either. But smoltcp keeps every buffer that has been
+   used in full while the connection lives: 20 busy connections with
+   buffers of 7.5 MiB keep 300 MiB resident, with or without a shared
+   budget. A preset therefore has to state its memory per TCP connection
+   that carries bulk data, and a requestor that needs low memory gets it
+   from smaller buffers per connection, at the price of the rate of a
+   connection that is busy alone. Making memory follow the budget needs
+   changes in smoltcp (section 4).
 
 3. **Keep the windows consistent.** The TCP send buffer, the TCP receive
    buffer and, on a stream, the QUIC stream window and the QUIC send
@@ -766,7 +980,8 @@ choice of carrier. Items 5 to 9 follow from it.
    | Random loss, 0.1 % at 90 ms, QUIC's Cubic | 1.07 MiB/s | 0.82 MiB/s |
    | The path's packet size falls | a quarter of the rate afterwards | no effect at 1161 bytes |
    | CPU per GiB at 90 ms | 16.6 s | 20.4 s |
-   | Several TCP connections, several nodes | measured, shared fairly | not measured |
+   | 1 to 20 TCP connections on one pair, budget per pair | the link's rate, shared evenly | the link's rate; shared evenly at 500 Mbit/s, 2:1 between connections at 100 Mbit/s |
+   | The same with a buffer of the path's size for each connection | TCP's round trip grows to 2.4 s with 20 | every connection times out once at the start |
    | A kernel on one end (requestor to VM) | as fast as smoltcp on both ends | the same rate as the stream |
    | A kernel on both ends (VM to VM), 90 ms, steady | 101 MiB/s | 81 MiB/s |
 
@@ -796,7 +1011,11 @@ choice of carrier. Items 5 to 9 follow from it.
    * a receiver that cannot keep up no longer collapses the transfer.
      Measured: a kernel sender follows such a receiver; a smoltcp sender
      without congestion control does not (sections 3.4, 3.5 and 4);
-   * several TCP connections on one pair are measured.
+   * several TCP connections on one pair are measured. Done for 1 to 20
+     connections (section 3.6): datagrams carry the link's rate with a
+     budget per pair. Two things remain from it: an order of sending that
+     is fair to all connections of a pair on a slow link, and the limit on
+     the offered window for kernel senders.
 
    If the QUIC library's limit on stream windows is fixed first, the
    stream reaches the same rates with less work on our side, and the
@@ -872,14 +1091,28 @@ choice of carrier. Items 5 to 9 follow from it.
    datagrams dropped then without a count; the detection of a shrunken
    path that fires on congestion loss; no slow-start exit on delay in its
    Cubic. To smoltcp: the fast retransmit lost when the device is busy,
-   and SACK-based loss recovery. Nothing has been sent yet.
+   and SACK-based loss recovery. And from the two real machines
+   (section 3.7): the connection task that does not send while packets
+   keep arriving, and iroh's drop of a packet its socket is not ready for.
+   Nothing has been sent yet. The defects are tracked as issues #1 to #7
+   of this repository (label `upstream`); the improvements that are not
+   defects (loss recovery in smoltcp, slow-start exit on delay, finer
+   window updates) are not.
+
+10. **Do not ship a stream carrier for bulk data on the QUIC library as it
+    is.** Until issue #1 is fixed in a release or carried as a patch, a
+    node that receives a fast transfer delays everything it sends itself
+    on that connection, TCP's acknowledgements included. This holds for
+    golem-p2p's streams today, not only for the proposed carrier, and it
+    grows with the round trip and the rate. And raise the kernel's UDP
+    socket buffer limits on nodes meant for fast paths (section 3.7).
 
 **Order of work**, as far as it does not depend on the choice of carrier:
 
 1. Waiting instead of dropping on the VPN's path, and the send budget and
-   windows by role (items 1 to 3). Gain measured in the replica, with
-   today's TCP stack and QUIC library: download from 7.5 to 28 MiB/s at
-   36 ms.
+   windows by role (items 1 to 3), the budget per pair of nodes and shared
+   by its connections. Gain measured in the replica, with today's TCP
+   stack and QUIC library: download from 7.5 to 28 MiB/s at 36 ms.
 2. smoltcp 0.14 in the relay stack library (item 5).
 3. Then either the QUIC library's window limit, which opens the stream
    carrier to the link's rate, or loss recovery in smoltcp and the
