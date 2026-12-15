@@ -1,16 +1,24 @@
 name: Relay test
 
-# Two golem-p2p nodes on two GitHub-hosted runners find each other through a
-# public relay, connect (directly after hole punching if that works) and
-# measure the throughput between the two machines with large windows, on one
-# connection, in this order: one raw golem-p2p stream (the reference: what the
-# path and QUIC carry), then one TCP connection (smoltcp 0.14) on one QUIC
-# stream; uploads, optionally downloads too. The nodes are
-# smoltcp-experiments `listen` and `dial` (its README) with throwaway
-# identities: no registry, no directory, no secrets.
+# Pairs of golem-p2p nodes, each node on a GitHub-hosted runner of its own,
+# find each other through a public relay, connect (directly after hole
+# punching if that works) and measure the throughput between the two machines
+# with large windows, on one connection, in this order: one raw golem-p2p
+# stream (the reference: what the path and QUIC carry), then one TCP
+# connection (smoltcp 0.14) on one QUIC stream; uploads, optionally downloads
+# too. The nodes are smoltcp-experiments `listen` and `dial` (its README) with
+# throwaway identities: no registry, no directory, no secrets.
 #
-# How the two node jobs meet: they run at the same time and exchange public
-# data through artifacts of this run (harness/relay-test/wait-artifact.sh):
+# Each pair runs with one delay profile of the `delays` input, all pairs at
+# the same time (harness/relay-test/netem.sh): the profile's delay is the
+# round trip added between the two nodes, half of it on the UDP each node's
+# runner sends (tc netem), on top of the base round trip of the two runners.
+# `0ms` leaves the runners' qdiscs untouched; `0ms/netem` installs the qdisc
+# without delay, to show what it costs.
+#
+# How the two node jobs of a pair meet: they run at the same time and exchange
+# public data through artifacts of this run, named with the pair's key
+# (harness/relay-test/wait-artifact.sh):
 #   1. the dialer creates its identity on its runner (the key never leaves
 #      it) and publishes its node ID;
 #   2. the listener waits for that ID, starts with `--runs N --accept-from
@@ -20,11 +28,12 @@ name: Relay test
 # exits. Every wait has a deadline (harness/relay-test/node.sh); each side
 # waits at most 300 s for the other's artifact.
 #
-# Relay load: two runs (four with downloads) of at most `duration` each (30 s
-# at most). A run that starts on the relay sends at most `relay_amount`
-# (16 MiB by default, 256 MiB at most): it measures the shared relay, not the
-# machines, and the report says so. A run that starts direct and loses that
-# path goes on through the relay until its duration ends.
+# Relay load, per pair: two runs (four with downloads) of at most `duration`
+# each (30 s at most). A run that starts on the relay sends at most
+# `relay_amount` (16 MiB by default, 256 MiB at most): it measures the shared
+# relay, not the machines, and the report says so. A run that starts direct
+# and loses that path goes on through the relay until its duration ends.
+# With the default six profiles: at most 12 runs of 16 MiB on the relay.
 #
 # Start (manual only, one run at a time):
 #   gh workflow run relay-test.yml --ref main -f path=auto
@@ -62,6 +71,10 @@ on:
         description: Most data a run sends if it starts on the relay, 1MiB to 256MiB
         type: string
         default: 16MiB
+      delays:
+        description: "Delay profiles, one pair of runners each, at most 8: round trip added between the nodes (0ms to 400ms); 0ms: qdisc untouched; 0ms/netem: qdisc without delay"
+        type: string
+        default: 0ms,0ms/netem,10ms,25ms,50ms,100ms
 
 permissions:
   contents: read
@@ -84,18 +97,24 @@ env:
   RT_WINDOW: ${{ inputs.window }}
   RT_QUIC_LIBRARY: ${{ inputs.quic_library }}
   RT_RELAY_AMOUNT: ${{ inputs.relay_amount }}
+  RT_DELAYS: ${{ inputs.delays }}
 
 jobs:
   build:
     name: Build
     runs-on: ubuntu-latest
     timeout-minutes: 30
+    outputs:
+      pairs: ${{ steps.pairs.outputs.pairs }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - name: Check the inputs
         run: harness/relay-test/node.sh check
+      - id: pairs
+        name: The pairs of the delay profiles
+        run: harness/relay-test/netem.sh matrix "$RT_DELAYS" "$GITHUB_OUTPUT"
       - name: Install Rust
         run: |
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
@@ -116,10 +135,18 @@ jobs:
           overwrite: true
 
   listener:
-    name: Listener node
+    name: Listener ${{ matrix.pair.profile }}
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    strategy:
+      # Every pair runs to its end, whatever the others do.
+      fail-fast: false
+      matrix:
+        pair: ${{ fromJSON(needs.build.outputs.pairs) }}
+    env:
+      RT_PAIR: ${{ matrix.pair.key }}
+      RT_PROFILE: ${{ matrix.pair.profile }}
     permissions:
       contents: read
       actions: read # list and download the dialer's artifact during the run
@@ -147,12 +174,19 @@ jobs:
         run: |
           chmod +x "$RT_BIN"
           harness/relay-test/node.sh runner listener
+      - id: preflight
+        name: Describe the kernel and the network interface
+        run: harness/relay-test/netem.sh preflight
+      - id: delay
+        name: Set the delay
+        timeout-minutes: 7
+        run: harness/relay-test/netem.sh set
       - id: peer
         name: Wait for the dialer's node ID
         timeout-minutes: 7
         env:
           GH_TOKEN: ${{ github.token }}
-        run: harness/relay-test/wait-artifact.sh "relay-test-dialer-id-$GITHUB_RUN_ATTEMPT" "$RT_PEER" 300
+        run: harness/relay-test/wait-artifact.sh "relay-test-dialer-id-$RT_PAIR-$GITHUB_RUN_ATTEMPT" "$RT_PEER" 300
       - id: start
         name: Start the listener
         timeout-minutes: 2
@@ -161,7 +195,7 @@ jobs:
         name: Publish the listener's record
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: relay-test-listener-record-${{ github.run_attempt }}
+          name: relay-test-listener-record-${{ matrix.pair.key }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rt/share/listener.record
           if-no-files-found: error
           retention-days: 1
@@ -169,27 +203,46 @@ jobs:
         name: Wait for the test
         timeout-minutes: 9
         run: harness/relay-test/node.sh listen-wait
+      - id: stats
+        name: Check the delay queue
+        if: ${{ always() }}
+        timeout-minutes: 2
+        run: harness/relay-test/netem.sh stats
+      - name: Remove the delay
+        if: ${{ always() }}
+        timeout-minutes: 2
+        run: harness/relay-test/netem.sh clear
       - name: Keep the step outcomes
         if: ${{ always() }}
         env:
           STEPS: ${{ toJSON(steps) }}
+          JOB_STATUS: ${{ job.status }}
         run: |
           mkdir -p "$RT_OUT"
           jq 'with_entries(.value |= {outcome})' <<< "$STEPS" > "$RT_OUT/status.json"
+          jq -n --arg status "$JOB_STATUS" '{status: $status}' > "$RT_OUT/job.json"
       - name: Keep the results and logs
         if: ${{ always() }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: relay-test-results-listener-${{ github.run_attempt }}
+          name: relay-test-results-listener-${{ matrix.pair.key }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rt/out
           if-no-files-found: warn
           retention-days: 14
 
   dialer:
-    name: Dialer node
+    name: Dialer ${{ matrix.pair.profile }}
     needs: build
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 30
+    strategy:
+      # Every pair runs to its end, whatever the others do.
+      fail-fast: false
+      matrix:
+        pair: ${{ fromJSON(needs.build.outputs.pairs) }}
+    env:
+      RT_PAIR: ${{ matrix.pair.key }}
+      RT_PROFILE: ${{ matrix.pair.profile }}
     permissions:
       contents: read
       actions: read # list and download the listener's artifact during the run
@@ -217,6 +270,13 @@ jobs:
         run: |
           chmod +x "$RT_BIN"
           harness/relay-test/node.sh runner dialer
+      - id: preflight
+        name: Describe the kernel and the network interface
+        run: harness/relay-test/netem.sh preflight
+      - id: delay
+        name: Set the delay
+        timeout-minutes: 7
+        run: harness/relay-test/netem.sh set
       - id: identity
         name: Create the dialer's identity
         run: harness/relay-test/node.sh dial-id
@@ -224,7 +284,7 @@ jobs:
         name: Publish the dialer's node ID
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: relay-test-dialer-id-${{ github.run_attempt }}
+          name: relay-test-dialer-id-${{ matrix.pair.key }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rt/share/dialer-id
           if-no-files-found: error
           retention-days: 1
@@ -233,23 +293,34 @@ jobs:
         timeout-minutes: 7
         env:
           GH_TOKEN: ${{ github.token }}
-        run: harness/relay-test/wait-artifact.sh "relay-test-listener-record-$GITHUB_RUN_ATTEMPT" "$RT_PEER" 300
+        run: harness/relay-test/wait-artifact.sh "relay-test-listener-record-$RT_PAIR-$GITHUB_RUN_ATTEMPT" "$RT_PEER" 300
       - id: test
         name: Run the test
         timeout-minutes: 9
         run: harness/relay-test/node.sh dial
+      - id: stats
+        name: Check the delay queue
+        if: ${{ always() }}
+        timeout-minutes: 2
+        run: harness/relay-test/netem.sh stats
+      - name: Remove the delay
+        if: ${{ always() }}
+        timeout-minutes: 2
+        run: harness/relay-test/netem.sh clear
       - name: Keep the step outcomes
         if: ${{ always() }}
         env:
           STEPS: ${{ toJSON(steps) }}
+          JOB_STATUS: ${{ job.status }}
         run: |
           mkdir -p "$RT_OUT"
           jq 'with_entries(.value |= {outcome})' <<< "$STEPS" > "$RT_OUT/status.json"
+          jq -n --arg status "$JOB_STATUS" '{status: $status}' > "$RT_OUT/job.json"
       - name: Keep the results and logs
         if: ${{ always() }}
         uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          name: relay-test-results-dialer-${{ github.run_attempt }}
+          name: relay-test-results-dialer-${{ matrix.pair.key }}-${{ github.run_attempt }}
           path: ${{ runner.temp }}/rt/out
           if-no-files-found: warn
           retention-days: 14
@@ -274,13 +345,10 @@ jobs:
       - name: Summary
         env:
           BUILD_RESULT: ${{ needs.build.result }}
-          LISTENER_RESULT: ${{ needs.listener.result }}
-          DIALER_RESULT: ${{ needs.dialer.result }}
+          PAIRS: ${{ needs.build.outputs.pairs }}
         run: |
           rc=0
-          python3 harness/relay-test/report.py \
-            "$RUNNER_TEMP/results/relay-test-results-listener-$GITHUB_RUN_ATTEMPT" \
-            "$RUNNER_TEMP/results/relay-test-results-dialer-$GITHUB_RUN_ATTEMPT" \
+          python3 harness/relay-test/report.py "$RUNNER_TEMP/results" "$GITHUB_RUN_ATTEMPT" \
             > "$RUNNER_TEMP/summary.md" || rc=$?
           cat "$RUNNER_TEMP/summary.md" >> "$GITHUB_STEP_SUMMARY"
           cat "$RUNNER_TEMP/summary.md"
