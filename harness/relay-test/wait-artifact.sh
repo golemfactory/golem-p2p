@@ -54,7 +54,15 @@ zip=$(mktemp)
 trap 'rm -f "$zip"' EXIT
 # The API answers with a redirect to the storage; curl does not send the
 # Authorization header to another host.
-get -L -o "$zip" "$api/artifacts/$id/zip" ||
-  fail "artifact $name could not be downloaded"
+# An artifact can be listed a moment before its content can be fetched (the
+# download then answers 404): try again for up to a minute.
+tries=0
+until get -L -o "$zip" "$api/artifacts/$id/zip"; do
+  tries=$((tries + 1))
+  if [ "$tries" -ge 12 ]; then
+    fail "artifact $name could not be downloaded"
+  fi
+  sleep 5
+done
 mkdir -p "$dir"
 unzip -o -q "$zip" -d "$dir" || fail "artifact $name could not be unpacked"
