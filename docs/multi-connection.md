@@ -126,8 +126,8 @@ connection, section 5.1; split was not measured with requests.)
   for a reader that never reads, in both arrangements.
 * **Both directions at once carry the link both ways** (measured): 101 to
   107 MiB/s in total at the median, Jain's index 1.00. With one datagram
-  connection each way, 2 of 13 runs at 36 ms collapsed in the middle of
-  the run, to 63.7 and 76.5 MiB/s in total, when one direction lost 3 to
+  connection each way, 2 of 13 runs at 36 ms were slower, 63.7 and
+  76.5 MiB/s in total: in the middle of the run one direction lost 3 to
   7 s to successive timeouts; the cause is not found. At 90 ms every one of
   13 runs lost one direction for 1.1 s to a timeout at the start
   (section 5.3).
@@ -675,7 +675,7 @@ the datagram connections one timeout each at the start and the stream a
 round trip that grows with N.
 
 One run of three in the datagram cell with one connection each way at
-36 ms collapsed: 10 s into the run both directions stalled; one recovered
+36 ms was slow: 10 s into the run both directions stalled; one recovered
 after about 2 s, the other after about 7 s and three timeouts in a row of
 1, 2 and 4 s, with 24 MiB resent; its total was 63.7 MiB/s. Five local
 runs of the cell did not repeat it (106 MiB/s, 0 or 1 timeout each). The
@@ -687,8 +687,8 @@ cell therefore ran ten more times per round trip on the runners
 | 36 ms | 106 (76.5–107) | none in 4 runs, one in 5, three in 1 | the single ones at 1.9 to 2.1 s, b to a, 1.0 s each | 8.3 (0–26.6) |
 | 90 ms | 102 (99.0–106) | one in every run | 2.9 to 3.3 s, a to b in 9 runs, 1.1 s each | 23.8 (18.1–27.0) |
 
-Measured: the collapse repeated once, at 36 ms (76.5 MiB/s). Over both
-matrices 2 of 13 runs at 36 ms collapsed, none of 13 at 90 ms and none of
+Measured: the slowdown repeated once, at 36 ms (76.5 MiB/s). Over both
+matrices 2 of 13 runs at 36 ms had it, none of 13 at 90 ms and none of
 5 local runs; the other runs at 36 ms carried 104.7 to 107.8 MiB/s in
 total. At 90 ms a timeout at the start is the rule: every one of the 13
 runs lost one direction for 1.1 s at 2.9 to 3.3 s, and carried 99.0 to
@@ -1051,7 +1051,7 @@ Caveats:
   90 ms in their first three seconds; the share rule has to count
   receiving connections from the handshake (6.3, inferred).
 * Three runs per cell of 20 to 40 s. With one datagram connection each
-  way, 2 of 13 runs at 36 ms collapsed for a few seconds in the middle of
+  way, 2 of 13 runs at 36 ms stalled for a few seconds in the middle of
   the run for a cause not found, and at 90 ms every run lost one
   direction for 1.1 s at the start (5.3).
 * Not measured: several pairs with several connections each, rates above
@@ -1094,7 +1094,7 @@ Runs after the tables (section 2.5):
 * **M3B, datagrams with one connection each way** (workflow run
   49550501209), ten runs per round trip, to tell how rare the outlier of
   5.3 is; 20 runs in four shards, all with a result, none limited. The
-  collapse repeated in 1 of the 10 runs at 36 ms (76.5 MiB/s); 5.3 has
+  slowdown repeated in 1 of the 10 runs at 36 ms (76.5 MiB/s); 5.3 has
   the figures. Started with:
 
       gh workflow run measure.yml -f tables=M3B -f filter='^M3B-chosen-n1x2-' \
@@ -1109,7 +1109,7 @@ Runs after the tables (section 2.5):
   Sizes scale with the rate, so the comparisons carry over to other rates
   where the machine keeps up; the absolute figures do not.
 * Three runs per cell, 20 to 40 s each; thirteen for the datagram cell
-  with one connection each way, where 2 of 13 runs at 36 ms collapsed
+  with one connection each way, where 2 of 13 runs at 36 ms were slow
   (5.3), so rarer events in other cells may have been missed. The
   starting burst weighs more in the rate from the start than it would in
   longer transfers.
@@ -1136,7 +1136,7 @@ Runs after the tables (section 2.5):
 * The kernel at both ends with several connections.
 * Several slow or stalled readers at once under a shared budget.
 * Both directions at once under a budget per pair (M3B ran with own
-  buffers), and what sets off the collapse of 5.3: the records hold no
+  buffers), and what sets off the stall of 5.3: the records hold no
   per-second drops and no QUIC state over time.
 * Rings that grow, pools, returning idle rings, a fair order of sending in
   datagrams, a share rule by demand (section 7), and a receive share that

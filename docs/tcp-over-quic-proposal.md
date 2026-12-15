@@ -682,11 +682,11 @@ datagrams:
 * **Both directions at once** carry the link both ways (99 to 107 MiB/s
   in total). In datagrams, with a buffer of one path for each direction,
   every run at 90 ms loses one direction for about a second to a timeout
-  at the start, and 2 of 13 runs at 36 ms collapsed for some seconds in
-  the middle of the transfer, with timeouts in a row (76.5 MiB/s in the
-  slower one). Both were runs that had started without a loss; the cause
-  is not found. Both directions under one budget per pair are not
-  measured.
+  at the start, and 2 of 13 runs at 36 ms were slower, 63.7 and
+  76.5 MiB/s instead of about 106: a stall of some seconds in the middle
+  of the transfer, with timeouts in a row. Both were runs that had
+  started without a loss; the cause is not found. Both directions under
+  one budget per pair are not measured.
 * **With a kernel at one end**: one kernel sender at 90 ms is held to 30
   to 35 MiB/s by its 4 MiB send buffer, 4 or 20 reach the link. 20 kernel
   senders overflow the device queue of 10 000 packets: about 24 000
