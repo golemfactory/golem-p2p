@@ -388,6 +388,7 @@ mod tests {
                 queue,
             },
             requests: None,
+            router: None,
         }
     }
 

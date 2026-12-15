@@ -16,6 +16,23 @@ mod counters;
 mod nat;
 mod node;
 mod report;
+// The TCP counters of smoltcp-experiments, from the same source file, so
+// that both tools classify retransmissions with the same rules.
+#[allow(dead_code)]
+#[path = "../../smoltcp-experiments/src/sniffer.rs"]
+mod sniffer;
+mod vpn;
+
+/// The stack whose rules `sniffer` applies (smoltcp-experiments'
+/// `TcpStack`: smoltcp 0.14, smoltcp 0.8.1, Linux).
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum TcpStack {
+    #[default]
+    V014,
+    V081,
+    Kernel,
+}
 
 #[derive(Parser)]
 #[command(about = "Measures ya-relay as smoltcp-experiments measures golem-p2p")]
@@ -73,7 +90,7 @@ enum Cmd {
 
 /// Resolves on SIGINT or SIGTERM.
 pub async fn shutdown_signal() {
-    use tokio::signal::unix::{signal, SignalKind};
+    use tokio::signal::unix::{SignalKind, signal};
     let Ok(mut term) = signal(SignalKind::terminate()) else {
         return std::future::pending().await;
     };

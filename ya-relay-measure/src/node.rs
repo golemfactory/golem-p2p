@@ -15,10 +15,10 @@ use std::net::SocketAddr;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use anyhow::{anyhow, bail, Context as _};
+use anyhow::{Context as _, anyhow, bail};
 use bytes::{Bytes, BytesMut};
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 use tokio::sync::{mpsc, oneshot};
 use url::Url;
 use ya_relay_client::channels::{ForwardReceiver, ForwardSender};
@@ -28,6 +28,7 @@ use ya_relay_client::{Client, ClientBuilder, FailFast};
 
 use crate::counters;
 use crate::report::{self, ConnSide, Cpu, CpuMeter, Memory};
+use crate::vpn;
 
 /// Kinds of message, the first byte of each.
 const K_CONTROL: u8 = 1;
@@ -81,6 +82,12 @@ pub struct NodeArgs {
     /// CPU per packet: a deviation from yagna.
     #[arg(long)]
     pub counters: bool,
+    /// Receive and send buffer of the client's UDP socket, set after it is
+    /// bound (yagna and the library leave the system's default, usually
+    /// 208 KiB; the system's `net.core.rmem_max` and `wmem_max` cap it). A
+    /// deviation from yagna.
+    #[arg(long, value_parser = parse_bytes)]
+    pub udp_buffer: Option<u64>,
 }
 
 /// The dialer's settings.
@@ -103,6 +110,10 @@ pub enum Channel {
     Transfer,
     /// One UDP datagram per message (yagna: VPN packets, `/udp/net/...`).
     Unreliable,
+    /// TCP connections of yagna's VPN (`--connections`) from the dialer (a
+    /// requestor) to the listener (a provider's VM), their packets on the
+    /// unreliable channel as yagna sends them (`vpn.rs`).
+    Vpn,
     /// No bulk data (requests only).
     None,
 }
@@ -136,6 +147,14 @@ pub struct RunArgs {
     /// Bytes of one unreliable message.
     #[arg(long, default_value = "1300", value_parser = parse_bytes)]
     pub datagram: u64,
+    /// VPN runs: TCP connections at once (1 to 64).
+    #[arg(long, default_value_t = 1)]
+    pub connections: usize,
+    /// VPN runs: the most a TCP connection of the requestor (the dialer)
+    /// keeps in its send buffer (as shipped: 128 KiB, `ya-relay-stack`
+    /// `socket.rs`, `default_tcp_tx`; yagna main has no setting for it).
+    #[arg(long, value_parser = parse_bytes)]
+    pub vpn_tx_buffer: Option<u64>,
     /// Measure request latency: the dialer sends a request on the reliable
     /// channel and the listener answers it, one request at a time, a new
     /// one every `--request-interval` (at once if the answer came later).
@@ -171,6 +190,14 @@ pub struct RunSpec {
     pub chunk: usize,
     pub datagram: usize,
     pub requests: Option<Requests>,
+    #[serde(default = "one")]
+    pub connections: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vpn_tx_buffer: Option<usize>,
+}
+
+fn one() -> usize {
+    1
 }
 
 impl RunArgs {
@@ -186,6 +213,8 @@ impl RunArgs {
             amount: self.amount,
             chunk: self.chunk as usize,
             datagram: self.datagram as usize,
+            connections: self.connections,
+            vpn_tx_buffer: self.vpn_tx_buffer.map(|b| b as usize),
             requests: self.requests.then_some(Requests {
                 size: self.request_size,
                 response_size: self.response_size,
@@ -206,20 +235,36 @@ impl RunSpec {
         if !(9..=(16 << 20)).contains(&self.chunk) || !(9..=60_000).contains(&self.datagram) {
             return Err("chunk must be 9 B to 16 MiB, datagram 9 to 60000 B".into());
         }
-        if let Some(r) = &self.requests {
-            if !(9..=(1 << 20)).contains(&r.size) || !(9..=(1 << 20)).contains(&r.response_size) {
-                return Err("request and response sizes must be 9 B to 1 MiB".into());
-            }
+        if let Some(r) = &self.requests
+            && (!(9..=(1 << 20)).contains(&r.size) || !(9..=(1 << 20)).contains(&r.response_size))
+        {
+            return Err("request and response sizes must be 9 B to 1 MiB".into());
+        }
+        if !(1..=64).contains(&self.connections) || (self.connections > 1 && !self.vpn()) {
+            return Err("connections must be 1 to 64, more than 1 on the VPN only".into());
+        }
+        if self.vpn() && self.requests.is_some() {
+            return Err("no requests beside a VPN run".into());
+        }
+        if let Some(b) = self.vpn_tx_buffer
+            && (!self.vpn() || !((16 << 10)..=(256 << 20)).contains(&b))
+        {
+            return Err("vpn-tx-buffer: VPN runs only, 16 KiB to 256 MiB".into());
         }
         Ok(())
+    }
+
+    fn vpn(&self) -> bool {
+        self.channel == Channel::Vpn
     }
 
     fn duration(&self) -> Duration {
         Duration::from_secs_f64(self.duration_s)
     }
 
+    /// Bulk data on one channel of the library (not the VPN's).
     fn bulk(&self) -> bool {
-        self.channel != Channel::None
+        !matches!(self.channel, Channel::None | Channel::Vpn)
     }
 }
 
@@ -247,6 +292,12 @@ pub struct SideResult {
     pub socket_drops: Option<u64>,
     /// Request latencies (dialer).
     pub requests: Option<Value>,
+    /// VPN runs: this end's stack and path counters.
+    #[serde(default)]
+    pub vpn: Option<Value>,
+    /// This end's UDP socket buffers.
+    #[serde(default)]
+    pub udp_buffers: Option<Value>,
     pub error: Option<String>,
 }
 
@@ -272,6 +323,8 @@ struct State {
     requests: RefCell<Option<mpsc::UnboundedSender<(NodeId, u64)>>>,
     /// Dialer: answers, with the time each arrived.
     responses: RefCell<Option<mpsc::UnboundedSender<(u64, Instant)>>>,
+    /// VPN runs: the net service's way in for the VPN's packets.
+    vpn: RefCell<Option<vpn::NetIn>>,
 }
 
 impl State {
@@ -362,7 +415,10 @@ async fn dispatch(mut rx: ForwardReceiver, state: Rc<State>) {
     while let Some(fwd) = rx.recv().await {
         let data = fwd.payload.as_ref();
         if fwd.transport == TransportType::Unreliable {
-            state.on_datagram(data);
+            match &*state.vpn.borrow() {
+                Some(v) => v.on_payload(fwd.payload),
+                None => state.on_datagram(data),
+            }
             continue;
         }
         let f = frames.entry((fwd.node_id, fwd.transport)).or_default();
@@ -398,6 +454,8 @@ struct Node {
     /// The virtual TCP settings, for the report.
     stack: Value,
     bind_addr: SocketAddr,
+    /// The UDP socket's buffers, as the kernel reports them.
+    udp_buffers: Value,
 }
 
 /// The client builder as yagna sets it up (`core/net/src/hybrid/service.rs`,
@@ -452,9 +510,16 @@ async fn start(args: &NodeArgs) -> anyhow::Result<(Node, Duration)> {
         rx: RefCell::new(None),
         requests: RefCell::new(None),
         responses: RefCell::new(None),
+        vpn: RefCell::new(None),
     });
     tokio::task::spawn_local(dispatch(receiver, state.clone()));
     let bind_addr = client.bind_addr().await?;
+    let set = args.udp_buffer.map(|b| b as usize);
+    let udp_buffers = match counters::udp_buffers(bind_addr, set) {
+        Ok((rcv, snd)) => json!({"set": set, "rcvbuf": rcv, "sndbuf": snd}),
+        Err(e) if set.is_some() => return Err(e.context("setting the UDP buffers")),
+        Err(e) => json!({"error": format!("{e:#}")}),
+    };
     Ok((
         Node {
             client,
@@ -462,6 +527,7 @@ async fn start(args: &NodeArgs) -> anyhow::Result<(Node, Duration)> {
             control,
             stack,
             bind_addr,
+            udp_buffers,
         },
         bound,
     ))
@@ -503,7 +569,7 @@ async fn channel_sender(
         Channel::Reliable => client.forward_reliable(to).await?.framed(),
         Channel::Transfer => client.forward_transfer(to).await?.framed(),
         Channel::Unreliable => client.forward_unreliable(to).await?,
-        Channel::None => bail!("no channel"),
+        Channel::None | Channel::Vpn => bail!("no channel"),
     };
     s.connect()
         .await
@@ -558,7 +624,7 @@ async fn receive_done(
     end: oneshot::Receiver<()>,
 ) -> Option<String> {
     match spec.channel {
-        Channel::None => None,
+        Channel::None | Channel::Vpn => None,
         Channel::Unreliable => {
             tokio::time::sleep_until((clock + spec.duration() + UNRELIABLE_TAIL).into()).await;
             None
@@ -733,11 +799,17 @@ async fn serve_run(
         *node.state.requests.borrow_mut() = Some(tx);
         tokio::task::spawn_local(answer_loop(control.clone(), rx, r.response_size));
     }
+    // The VM stand-in listens before the dialer may connect.
+    let vm = match spec.vpn() {
+        true => Some(vpn::Vm::new(spec.connections)?),
+        false => None,
+    };
     eprintln!(
-        "run {:016x}: {:?} {:?} requests={}",
+        "run {:016x}: {:?} {:?} connections={} requests={}",
         spec.run,
         spec.channel,
         spec.direction,
+        spec.connections,
         spec.requests.is_some()
     );
     send_msg(&mut control, &Msg::Ok).await?;
@@ -759,7 +831,12 @@ async fn serve_run(
             false => None,
         }
     };
-    let (sent, recv_error) = tokio::join!(send, recv);
+    let vpn_side = async {
+        let vm = vm?;
+        let out = vm.run(&node.client, from, &node.state.vpn, vpn_run(&spec, clock));
+        Some(out.await)
+    };
+    let (sent, recv_error, vpn_out) = tokio::join!(send, recv, vpn_side);
     // The dialer's result comes when its part is done (with requests, when
     // the last one was answered).
     let peer = loop {
@@ -770,7 +847,7 @@ async fn serve_run(
                 break SideResult {
                     error: Some(format!("{e:#}")),
                     ..SideResult::default()
-                }
+                };
             }
         }
     };
@@ -778,10 +855,12 @@ async fn serve_run(
     *node.state.requests.borrow_mut() = None;
     let rx = node.state.rx.borrow_mut().take();
     let mut local = side_result(sent, rx, receives, recv_error);
+    vpn_result(&mut local, vpn_out);
     local.cpu = cpu;
     local.memory = report::memory();
     local.counters = counters::delta(&counters0, &counters::snapshot());
     local.socket_drops = socket_drops_delta(drops0, node.bind_addr);
+    local.udp_buffers = Some(node.udp_buffers.clone());
     send_msg(&mut control, &Msg::Result(local.clone())).await?;
     eprintln!(
         "run {:016x}: done, complete here {} and there {}",
@@ -790,6 +869,26 @@ async fn serve_run(
         peer.complete()
     );
     Ok(local.complete() && peer.complete())
+}
+
+fn vpn_run(spec: &RunSpec, clock: Instant) -> vpn::Run {
+    vpn::Run {
+        connections: spec.connections,
+        upload: spec.direction == Direction::Upload,
+        duration: spec.duration(),
+        chunk: spec.chunk,
+        tx_buffer: spec.vpn_tx_buffer,
+        clock,
+    }
+}
+
+/// A VPN run's result at this end.
+fn vpn_result(local: &mut SideResult, out: Option<vpn::SideOut>) {
+    if let Some(v) = out {
+        local.conns = v.conns;
+        local.vpn = Some(v.stats);
+        local.error = v.error;
+    }
 }
 
 fn socket_drops_delta(before: Option<u64>, addr: SocketAddr) -> Option<u64> {
@@ -808,19 +907,17 @@ fn side_result(
         r.conns.push(c);
         r.messages = Some(n);
     }
-    if receives {
-        if let Some(mut rx) = rx {
-            if rx.conn.error.is_none() {
-                rx.conn.error = recv_error;
-            }
-            // Unreliable messages have no end marker: what came is the
-            // result.
-            if rx.end.is_some() && rx.conn.error.is_none() {
-                rx.conn.done = true;
-            }
-            r.conns.push(rx.conn);
-            r.messages = Some(rx.messages);
+    if receives && let Some(mut rx) = rx {
+        if rx.conn.error.is_none() {
+            rx.conn.error = recv_error;
         }
+        // Unreliable messages have no end marker: what came is the
+        // result.
+        if rx.end.is_some() && rx.conn.error.is_none() {
+            rx.conn.done = true;
+        }
+        r.conns.push(rx.conn);
+        r.messages = Some(rx.messages);
     }
     r
 }
@@ -893,15 +990,24 @@ pub async fn dial(args: &DialArgs, run: &RunArgs) -> anyhow::Result<bool> {
             None => None,
         }
     };
-    let (sent, recv_error, requests) = tokio::join!(send, recv, requests);
+    let vpn_side = async {
+        if !spec.vpn() {
+            return None;
+        }
+        let out = vpn::requestor(&node.client, to, &node.state.vpn, vpn_run(&spec, clock));
+        Some(out.await)
+    };
+    let (sent, recv_error, requests, vpn_out) = tokio::join!(send, recv, requests, vpn_side);
     let cpu = cpu.read();
     *node.state.responses.borrow_mut() = None;
     let rx = node.state.rx.borrow_mut().take();
     let mut local = side_result(sent, rx, receives, recv_error);
+    vpn_result(&mut local, vpn_out);
     local.cpu = cpu;
     local.memory = report::memory();
     local.counters = counters::delta(&counters0, &counters::snapshot());
     local.socket_drops = socket_drops_delta(drops0, node.bind_addr);
+    local.udp_buffers = Some(node.udp_buffers.clone());
     local.requests = requests;
     send_msg(&mut control, &Msg::Result(local.clone())).await?;
     let peer = loop {
@@ -912,7 +1018,7 @@ pub async fn dial(args: &DialArgs, run: &RunArgs) -> anyhow::Result<bool> {
                 break SideResult {
                     error: Some(format!("no result from the listener: {e:#}")),
                     ..SideResult::default()
-                }
+                };
             }
         }
     };
@@ -949,6 +1055,7 @@ fn report(
     };
     let total = report::total(&receiver.conns);
     let conns: Vec<Value> = match spec.bulk() {
+        _ if spec.vpn() => vpn_conns(spec, dialer, listener),
         false => Vec::new(),
         true => {
             let r = receiver.conns.first();
@@ -979,9 +1086,16 @@ fn report(
         })
     });
     let tcp = matches!(spec.channel, Channel::Reliable | Channel::Transfer).then(|| stack.clone());
-    let complete = dialer.complete()
-        && listener.complete()
-        && (!spec.bulk() || conns.first().is_some_and(|c| c["done"] == json!(true)));
+    // A VPN run is complete when both ends did their part; a connection
+    // that failed or stalled is part of the result.
+    let complete = match spec.vpn() {
+        true => dialer.error.is_none() && listener.error.is_none() && listener.vpn.is_some(),
+        false => {
+            dialer.complete()
+                && listener.complete()
+                && (!spec.bulk() || conns.first().is_some_and(|c| c["done"] == json!(true)))
+        }
+    };
     json!({
         "event": "run",
         "time": report::unix_time(),
@@ -990,7 +1104,8 @@ fn report(
         "run": format!("{:016x}", spec.run),
         "carrier": spec.channel,
         "direction": spec.direction,
-        "connections": usize::from(spec.bulk()),
+        "connections": if spec.vpn() { spec.connections } else { usize::from(spec.bulk()) },
+        "vpn_tx_buffer": spec.vpn_tx_buffer,
         "duration_s": spec.duration_s,
         "amount": spec.amount,
         "chunk": spec.chunk,
@@ -1005,10 +1120,55 @@ fn report(
         "memory": {"dialer": dialer.memory, "listener": listener.memory},
         "counters": {"dialer": dialer.counters, "listener": listener.counters},
         "socket_drops": {"dialer": dialer.socket_drops, "listener": listener.socket_drops},
+        "udp_buffers": {"dialer": dialer.udp_buffers, "listener": listener.udp_buffers},
+        "vpn": spec.vpn().then(|| json!({"requestor": dialer.vpn, "vm": listener.vpn})),
         "path": path,
         "complete": complete,
         "error": dialer.error.clone().or_else(|| listener.error.clone()),
     })
+}
+
+/// The connections of a VPN run, by the requestor's list (the dialer's,
+/// in the order it connected them), with the VM's side found by port: the
+/// receiver's bytes, times and bytes per second, the sender's bytes, and
+/// both ends' TCP counters.
+fn vpn_conns(spec: &RunSpec, dialer: &SideResult, listener: &SideResult) -> Vec<Value> {
+    let upload = spec.direction == Direction::Upload;
+    dialer
+        .conns
+        .iter()
+        .map(|r| {
+            let vm = r
+                .port
+                .and_then(|p| listener.conns.iter().find(|c| c.port == Some(p)));
+            let (snd, rcv) = match upload {
+                true => (Some(r), vm),
+                false => (vm, Some(r)),
+            };
+            let rb = rcv.map_or(0, |c| c.bytes);
+            let in_run: u64 = rcv.map_or(0, |c| {
+                let whole = spec.duration_s.floor() as usize;
+                c.per_second.iter().take(whole).sum()
+            });
+            let (mib_s, _) = report::rate(in_run, spec.duration_s.floor());
+            json!({
+                "index": r.index,
+                "port": r.port,
+                "established_s": r.established_s,
+                "bytes": rb,
+                "mib_s": mib_s,
+                "first_s": rcv.and_then(|c| c.first_s),
+                "last_s": rcv.and_then(|c| c.last_s),
+                "stall_max_ms": rcv.and_then(|c| c.stall_max_ms),
+                "per_second": rcv.map(|c| c.per_second.clone()).unwrap_or_default(),
+                "sent_bytes": snd.map(|c| c.bytes),
+                "tcp": snd.and_then(|c| c.tcp.clone()),
+                "tcp_receiver": rcv.and_then(|c| c.tcp.clone()),
+                "done": r.error.is_none() && vm.is_some(),
+                "error": r.error.clone(),
+            })
+        })
+        .collect()
 }
 
 fn parse_node_id(s: &str) -> Result<NodeId, String> {
@@ -1069,6 +1229,7 @@ mod tests {
             rx: RefCell::new(None),
             requests: RefCell::new(None),
             responses: RefCell::new(None),
+            vpn: RefCell::new(None),
         };
         let end = receive(&state, Instant::now());
         state.received(60, false);

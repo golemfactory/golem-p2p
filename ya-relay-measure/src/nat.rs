@@ -75,10 +75,10 @@ pub fn run(listen: SocketAddr, server: SocketAddr, buffer: usize) -> anyhow::Res
                     Err(e) if e.kind() == std::io::ErrorKind::ConnectionRefused => continue,
                     Err(e) => return Err(e),
                 };
-                if let Some(node) = node.get() {
-                    if inside.send_to(&buf[..n], node).is_ok() {
-                        down.fetch_add(1, Ordering::Relaxed);
-                    }
+                if let Some(node) = node.get()
+                    && inside.send_to(&buf[..n], node).is_ok()
+                {
+                    down.fetch_add(1, Ordering::Relaxed);
                 }
             }
         },

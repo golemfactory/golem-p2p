@@ -755,20 +755,36 @@ async fn accept_stream(
     node: &Arc<NodeShared>,
     inc: golem_p2p::IncomingStream,
 ) -> anyhow::Result<()> {
-    let peer = node
-        .peer_of(&inc.from())
-        .ok_or_else(|| anyhow::anyhow!("stream from an unknown node"))?;
+    let from = inc.from();
     let conn = inc.connection().clone();
-    let (mut send, mut recv) = inc.into_streams();
-    let mut head = [0u8; 5];
-    recv.read_exact(&mut head).await?;
+    let (send, mut recv) = inc.into_streams();
+    let mut tag = [0u8; 1];
+    recv.read_exact(&mut tag).await?;
+    accept_tagged(node, from, &conn, tag[0], send, recv).await
+}
+
+/// A peer's carrier stream whose first byte, `tag`, was read already (the
+/// `listen` command reads it to tell the streams of a run apart).
+pub async fn accept_tagged(
+    node: &Arc<NodeShared>,
+    from: NodeId,
+    conn: &Connection,
+    tag: u8,
+    mut send: SendStream,
+    mut recv: RecvStream,
+) -> anyhow::Result<()> {
+    let peer = node
+        .peer_of(&from)
+        .ok_or_else(|| anyhow::anyhow!("stream from an unknown node"))?;
     anyhow::ensure!(
-        head[0] == TAG_CARRIER || head[0] == TAG_OVERSIZED,
+        tag == TAG_CARRIER || tag == TAG_OVERSIZED,
         "not a carrier stream"
     );
-    let lane = u32::from_be_bytes(head[1..].try_into().expect("4 bytes"));
+    let mut head = [0u8; 4];
+    recv.read_exact(&mut head).await?;
+    let lane = u32::from_be_bytes(head);
     let link = node.ensure_link(peer, lane, false);
-    if head[0] == TAG_OVERSIZED {
+    if tag == TAG_OVERSIZED {
         // One way: the packets that did not fit into a datagram.
         let _ = send.finish();
         let (n, l) = (node.clone(), link.clone());
@@ -778,7 +794,7 @@ async fn accept_stream(
     link.counters
         .streams_accepted
         .fetch_add(1, Ordering::Relaxed);
-    link.set_connection(&conn);
+    link.set_connection(conn);
     let (n, l) = (node.clone(), link.clone());
     node.spawn(async move { stream_reader(&n, &l, recv, false).await });
     link.offer_send(send, peer);

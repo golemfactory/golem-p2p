@@ -16,7 +16,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use metrics::{Counter, Gauge, Histogram, Key, KeyName, Recorder, SharedString, Unit};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// Counters by name, summed over their labels.
 #[derive(Default)]
@@ -81,6 +81,55 @@ pub fn delta(
     Value::Object(v)
 }
 
+/// The receive and send buffer sizes of this process's UDP socket bound to
+/// `addr`, as the kernel reports them (twice what was asked for), after
+/// setting both to `set` if given. The socket is the client's own: found by
+/// its inode (`/proc/net/udp`) among this process's descriptors.
+pub fn udp_buffers(addr: SocketAddr, set: Option<usize>) -> anyhow::Result<(usize, usize)> {
+    use std::os::fd::BorrowedFd;
+    let SocketAddr::V4(a) = addr else {
+        anyhow::bail!("IPv4 only");
+    };
+    let table = std::fs::read_to_string("/proc/net/udp")?;
+    let want = format!(
+        "{:08X}:{:04X}",
+        u32::from_le_bytes(a.ip().octets()),
+        a.port()
+    );
+    let inode = table
+        .lines()
+        .skip(1)
+        .find_map(|l| {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            (f.get(1) == Some(&want.as_str())).then(|| f.get(9).map(|s| s.to_string()))?
+        })
+        .ok_or_else(|| anyhow::anyhow!("no UDP socket bound to {addr}"))?;
+    let link = format!("socket:[{inode}]");
+    for e in std::fs::read_dir("/proc/self/fd")?.flatten() {
+        if std::fs::read_link(e.path())
+            .ok()
+            .and_then(|p| p.to_str().map(String::from))
+            != Some(link.clone())
+        {
+            continue;
+        }
+        let Some(fd) = e.file_name().to_str().and_then(|s| s.parse::<i32>().ok()) else {
+            continue;
+        };
+        // SAFETY: the descriptor is the client's UDP socket, open for as long
+        // as the client runs (all of this process's life); it is only
+        // borrowed for the calls below.
+        let fd = unsafe { BorrowedFd::borrow_raw(fd) };
+        let s = socket2::SockRef::from(&fd);
+        if let Some(size) = set {
+            s.set_recv_buffer_size(size)?;
+            s.set_send_buffer_size(size)?;
+        }
+        return Ok((s.recv_buffer_size()?, s.send_buffer_size()?));
+    }
+    anyhow::bail!("the socket bound to {addr} is not this process's")
+}
+
 /// Datagrams the kernel dropped on the UDP socket bound to `addr` (IPv4;
 /// the last column of `/proc/net/udp`), e.g. because its receive buffer
 /// was full.
@@ -112,5 +161,16 @@ mod tests {
     fn drops_of_a_bound_socket_are_found() {
         let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
         assert_eq!(socket_drops(s.local_addr().unwrap()), Some(0));
+    }
+
+    #[test]
+    fn buffers_of_a_bound_socket_are_set() {
+        let s = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let addr = s.local_addr().unwrap();
+        let (r0, _) = udp_buffers(addr, None).unwrap();
+        assert!(r0 > 0);
+        // Within any `rmem_max` (the kernel doubles what it is asked for).
+        let (r, w) = udp_buffers(addr, Some(64 << 10)).unwrap();
+        assert_eq!((r, w), (128 << 10, 128 << 10));
     }
 }

@@ -22,6 +22,10 @@ transfers between them (section [`sim`](#sim-a-scenario-on-a-simulated-network))
 * `pipe` (the `local` command): as `stream`, but both stacks run in one
   process and the packets cross an in-memory pipe, optionally with a one-way
   delay. No golem-p2p.
+* `router` (`listen` and `dial`): the stacks and carriers of `sim` (its
+  stream, stream-drop and datagram carriers, smoltcp 0.14 or 0.8.1 per end,
+  a poll tick, buffer budgets) on the golem-p2p connection of the two
+  processes, set with `sim`'s scenario keys (`--set`; see below).
 
 ## How the stacks are driven
 
@@ -132,6 +136,35 @@ answer came later. With `--conns 0` there is no workload, only the
 requests. `ya-relay-measure` makes the same measurement for yagna's old
 network library (`docs/ya-relay-comparison.md`).
 
+`--carrier router` runs the TCP connections of the scenario of a pair
+with `sim`'s stacks and carriers (`src/routed.rs`): node 0 is the dialer,
+node 1 the listener, and one bulk transfer of `--conns` connections whose
+client is the dialer, for `--duration`, in `--direction`. `--set KEY=VALUE`
+(repeatable) takes the `[tcp]`, `[carrier]`, `[run]` and `node.N.tcp` keys
+of a scenario (section [Scenario format](#scenario-format)); the other TCP
+options (`--mtu`, `--buffer`, ...) do not apply to it, and the QUIC
+settings and threads are the processes' own. The VPN as yagna's
+`golem-p2p` branch ships it, against a VM that runs smoltcp 0.14 with
+Cubic:
+
+    $B dial --bind 127.0.0.1:0 --peer-record @listener.record \
+        --carrier router --conns 5 --direction download --duration 30s \
+        --set carrier.kind=stream-drop --set tcp.stack=0.8.1 --set tcp.cc=none \
+        --set tcp.mtu=1386 --set tcp.nagle=false --set tcp.ack-delay=40ms \
+        --set tcp.poll-tick=250ms --set tcp.buffers=shared-send \
+        --set tcp.budget=512KiB --set tcp.rx-buffer=4MiB \
+        --set node.1.tcp.stack=0.14 --set node.1.tcp.cc=cubic \
+        --set node.1.tcp.buffers=own --set node.1.tcp.poll-tick=off
+
+Each end starts its stack on its own clock, the listener before it
+accepts the run, the dialer when it is accepted, and both stop once both
+are done (or `run.grace`, 10 s, after the transfer's end). The report has,
+per connection, when it was established, the receiver's first and last
+byte, its longest gap without data (`stall_max_ms`) and the bytes it read
+in each second (`per_second`), and `router`: each end's settings, loop,
+lanes (with the packets a stream-drop queue dropped) and carriers.
+`ya-relay-measure/vpn_compare.py` runs it beside yagna's old VPN stack.
+
 `--quic-stream-window`, `--quic-conn-window` and `--quic-send-window` set
 the endpoint's QUIC windows (golem-p2p's `TransportTuning`; the receiving
 end's receive windows and the sending end's send window limit a transfer,
@@ -168,6 +201,9 @@ The main fields:
 * `memory` (`dial` only): each end's peak and current resident memory at
   the end of the run (`peak_kib`, `rss_kib`; a process's peak covers its
   whole life);
+* `socket_drops` (`dial` only): datagrams the kernel dropped on each end's
+  UDP sockets during the run (Linux, `/proc/net/udp`);
+* `router` (the router carrier): the `--set` settings and each end's node;
 * `requests` (with `--requests`): requests sent and answered, errors, and
   the answer times (min, p50, p90, p99, max, mean, milliseconds);
 * `complete` and `error`.
@@ -434,6 +470,7 @@ cc = "none"           # "none", "reno", "cubic" (0.14 and kernel)
 nagle = true
 ack-delay = "10ms"    # or "off"
 # poll-tick = "250ms" # poll on packets and this tick, not smoltcp's timers
+                      # ("off", the default: smoltcp's timers)
 checksums = true
 # sack-recovery = true  # the patched build only (patches/); kernel nodes ignore it
 # min-rto = "200ms"     # the patched build only: smoltcp's minimum RTO (ditto)
@@ -441,7 +478,8 @@ buffers = "own"       # smoltcp nodes: how the sockets to one peer share memory:
                       # "own" (each its buffer), "split" (budget / connections
                       # of the pair), "shared-send" (each socket keeps at most
                       # max(budget-floor, budget / n) unacknowledged, n the
-                      # connections with data to send), "shared" (also the
+                      # connections with data to send; receive buffers of
+                      # the budget, or of rx-buffer if set), "shared" (also the
                       # receive window: unread data plus the window within
                       # the share of the receiving connections; smoltcp with
                       # the receive-limit patch, patches/)
@@ -487,6 +525,8 @@ quic = { stream-window = "16MiB" }   # over [quic] for this node
 tcp-buffer = "8MiB"                  # over [tcp] for this node's sockets
 tcp-stack = "0.8.1"                  # over tcp.stack for this node
 tcp-cc = "none"                      # over tcp.cc for this node
+tcp = { poll-tick = "off" }          # any [tcp] key over [tcp] for this node
+                                     # (before tcp-buffer, tcp-stack, tcp-cc)
 
 [[transfer]]
 name = "upload"       # default "client->server"

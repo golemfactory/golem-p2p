@@ -6,7 +6,7 @@
 use std::time::Instant;
 
 use serde::{Deserialize, Serialize};
-use serde_json::{json, Value};
+use serde_json::{Value, json};
 
 /// One flow of bulk data as one end saw it.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -25,6 +25,20 @@ pub struct ConnSide {
     /// most: (seconds as in `first_s`, bytes). For the steady rate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub progress: Vec<(f64, u64)>,
+    /// VPN runs: the requestor's port of the connection (both ends know
+    /// it), when the connection was established, the receiver's longest
+    /// time without data between two arrivals (ms), its bytes per second
+    /// of the run, and the TCP counters of this end (`sniffer.rs`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub established_s: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_max_ms: Option<f64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_second: Vec<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp: Option<Value>,
 }
 
 /// Least time between two `progress` samples, seconds.
@@ -143,11 +157,7 @@ impl CpuMeter {
             .fold(
                 (0.0, None),
                 |acc, (s, n)| {
-                    if s > acc.0 {
-                        (s, Some(n))
-                    } else {
-                        acc
-                    }
+                    if s > acc.0 { (s, Some(n)) } else { acc }
                 },
             );
         Some(Cpu {

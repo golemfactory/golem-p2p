@@ -19,6 +19,11 @@ pub enum Carrier {
     /// smoltcp's IP packets, each with a length prefix, on an in-memory pipe
     /// in one process (the `local` command).
     Pipe,
+    /// The stacks and carriers of `sim` (`router.rs`, `carrier.rs`) on the
+    /// golem-p2p connection, set with `sim`'s scenario keys (`--set`): the
+    /// stream, stream-drop and datagram carriers, smoltcp 0.14 or 0.8.1 per
+    /// end, buffer budgets, a poll tick (`routed.rs`).
+    Router,
 }
 
 /// Which way the data goes.
@@ -115,6 +120,20 @@ pub struct RunSpec {
     /// Request latency beside the workload (`listen` and `dial` only).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requests: Option<Requests>,
+    /// The `router` carrier's settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router: Option<RouterSpec>,
+}
+
+/// The `router` carrier's settings (`listen` and `dial`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct RouterSpec {
+    /// Scenario settings as `sim` takes them (`--set KEY=VALUE`); node 0 is
+    /// the dialer, node 1 the listener.
+    pub sets: Vec<String>,
+    /// The IP MTU of both ends, the dialer's choice (with datagrams: the
+    /// largest datagram, as `sim` takes it).
+    pub mtu: Option<usize>,
 }
 
 /// Limits a listener accepts, so that a peer cannot ask for unbounded work.
@@ -146,6 +165,12 @@ impl RunSpec {
             return Err(format!(
                 "duration must be above 0 and at most {MAX_DURATION_S} s"
             ));
+        }
+        if (self.carrier == Carrier::Router) != self.router.is_some() {
+            return Err("the router carrier, and it only, needs its settings".into());
+        }
+        if self.router.is_some() && self.requests.is_some() {
+            return Err("no requests beside the router carrier".into());
         }
         if self.amount.is_some_and(|a| a == 0 || a > MAX_AMOUNT) {
             return Err(format!("amount must be 1 to {MAX_AMOUNT} bytes"));
@@ -304,6 +329,7 @@ mod tests {
             verify: true,
             tcp: t,
             requests: None,
+            router: None,
         };
         assert_eq!((0..3).map(|i| spec.amount_of(i)).sum::<u64>(), 10);
         assert!(spec.check().is_ok());

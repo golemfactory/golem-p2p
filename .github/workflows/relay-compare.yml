@@ -1,0 +1,225 @@
+# Both network libraries, ya-relay (the one yagna ships) and golem-p2p, on
+# one shaped network on a GitHub-hosted runner, direct paths only
+# (docs/ya-relay-comparison.md, sections 10 and 11). Started by hand only.
+#
+# The network: network namespaces joined by veth pairs through a router
+# namespace, shaped with tc (harness/relay-test/netns.sh): netem for half
+# the round trip and the loss on each node's link, tbf for the rate with a
+# queue of one bandwidth-delay product in the router; the ya-relay server
+# on an unshaped link of its own, for registration only. No relay carries
+# data. Every veth end's offloads are off, and a filter on each counts
+# packets longer than the MTU (it must count none). The kernel's socket
+# buffer limits are pinned (`socket_buffers`).
+#
+# The cells (harness/relay-test/relay_compare.py): `bulk`, one bulk upload
+# with requests beside it, ya-relay's transfer channel against one
+# golem-p2p stream; `vpn`, TCP connections inside one direct connection as
+# yagna's VPN makes them: the old stack (ya-relay-measure --channel vpn),
+# the VPN as yagna's golem-p2p branch ships it and as proposed
+# (smoltcp-experiments --carrier router), upload and download, 1 to 20
+# connections. Cells on one network run in one job, one run at a time,
+# after a check of the shaping: the round trip (ping) and kernel TCP
+# (iperf3, Cubic), a gate without loss and a yardstick with it.
+#
+#   gh workflow run relay-compare.yml -f preset=smoke
+#   gh workflow run relay-compare.yml -f preset=first
+#   gh workflow run relay-compare.yml -f preset=none \
+#     -f cells="vpn@100mbit/90ms/0%@1,5,20@old,old-tx"
+name: Relay compare
+
+on:
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: "smoke: one cell, 5 s runs, one run each; first: the cells of section 10; none: only `cells`"
+        type: choice
+        options: [smoke, first, none]
+        default: smoke
+      cells:
+        description: "More cells, separated by spaces: GROUP@RATE/RTT/LOSS[@CONNS][@ROWS], e.g. vpn@100mbit/90ms/0%@5@old,old-tx"
+        type: string
+        default: ""
+      socket_buffers:
+        description: "net.core.rmem_max, wmem_max, rmem_default, wmem_default: stock (212992) or 8MiB"
+        type: choice
+        options: [stock, 8MiB]
+        default: stock
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: relay-compare-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # golem-p2p's toolchain, pinned as in the other workflows; ya-relay-measure
+  # builds with the one its rust-toolchain.toml pins.
+  RUST_TOOLCHAIN: "1.96.0"
+  RC_PRESET: ${{ inputs.preset }}
+  RC_CELLS: ${{ inputs.cells }}
+  RC_SOCKET_BUFFERS: ${{ inputs.socket_buffers }}
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      nets: ${{ steps.plan.outputs.nets }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cells and jobs
+        id: plan
+        run: >-
+          python3 harness/relay-test/relay_compare.py plan --preset "$RC_PRESET"
+          --cells "$RC_CELLS" --github-output "$GITHUB_OUTPUT" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+          # The toolchain ya-relay-measure/rust-toolchain.toml pins (rustup
+          # uses it in that directory).
+          pinned=$(sed -n 's/^channel = "\(.*\)"$/\1/p' ya-relay-measure/rust-toolchain.toml)
+          rustup toolchain install "$pinned" --profile minimal
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: relay-compare
+          workspaces: |
+            . -> target
+            ya-relay-measure -> target
+      - name: Build ya-relay-measure
+        run: |
+          cd ya-relay-measure
+          cargo build --release --locked
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp target/release/ya-relay-measure "$RUNNER_TEMP/bin/"
+      - name: Build smoltcp-experiments as the lock file pins it (the shipped row)
+        run: |
+          cargo build --release --locked -p smoltcp-experiments
+          cp target/release/smoltcp-experiments "$RUNNER_TEMP/bin/shipped"
+      - name: Build smoltcp-experiments with the patches (the proposed row)
+        env:
+          BUILD_DIR: ${{ github.workspace }}/target/measurement
+        run: |
+          smoltcp-experiments/build-measurement.sh "$RUNNER_TEMP/measurement"
+          cp "$RUNNER_TEMP/measurement/smol" "$RUNNER_TEMP/bin/proposed"
+          cp "$RUNNER_TEMP/measurement/BUILD-INFO" "$RUNNER_TEMP/bin/"
+      - name: Versions
+        run: |
+          {
+            echo "ya-relay-measure: $(cd ya-relay-measure && rustc --version)"
+            echo "golem-p2p: $(rustc --version)"
+            sha256sum "$RUNNER_TEMP"/bin/ya-relay-measure "$RUNNER_TEMP"/bin/shipped \
+              "$RUNNER_TEMP"/bin/proposed | sed "s|$RUNNER_TEMP/bin/||"
+          } | tee -a "$RUNNER_TEMP/bin/BUILD-INFO"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: relay-compare-bin
+          path: ${{ runner.temp }}/bin
+          if-no-files-found: error
+          retention-days: 7
+
+  measure:
+    name: Cell ${{ matrix.net }}
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        net: ${{ fromJSON(needs.plan.outputs.nets) }}
+    env:
+      RC_NET: ${{ matrix.net }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: relay-compare-bin
+          path: ${{ runner.temp }}/bin
+      - name: Tools
+        run: |
+          chmod +x "$RUNNER_TEMP"/bin/ya-relay-measure "$RUNNER_TEMP"/bin/shipped "$RUNNER_TEMP"/bin/proposed
+          echo "OUT=$RUNNER_TEMP/out/$RC_NET" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/out/$RC_NET"
+          if ! command -v iperf3 > /dev/null || ! command -v ethtool > /dev/null; then
+            sudo -n apt-get update -qq
+            sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iperf3 ethtool > /dev/null
+          fi
+          cat "$RUNNER_TEMP/bin/BUILD-INFO"
+      - name: Namespaces
+        run: |
+          harness/relay-test/netns.sh up 2>&1 | tee "$OUT/netns-up.txt"
+          harness/relay-test/netns.sh show 2>&1 | tee "$OUT/netns-show-up.txt"
+      - name: Runner (CPU, cores, socket buffer limits)
+        run: python3 harness/relay-test/relay_compare.py environment --out "$OUT" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Measure
+        run: >-
+          python3 harness/relay-test/relay_compare.py run --preset "$RC_PRESET"
+          --cells "$RC_CELLS" --net "$RC_NET" --out "$OUT"
+          --ya-relay-measure "$RUNNER_TEMP/bin/ya-relay-measure"
+          --shipped "$RUNNER_TEMP/bin/shipped" --proposed "$RUNNER_TEMP/bin/proposed"
+      - name: Cell summary
+        if: ${{ always() }}
+        run: |
+          python3 harness/relay-test/relay_compare.py merge --in "$OUT" \
+            --out "$RUNNER_TEMP/cell-summary" > /dev/null || true
+          head -c 200000 "$RUNNER_TEMP/cell-summary/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Remove the namespaces
+        if: ${{ always() }}
+        run: |
+          harness/relay-test/netns.sh show > "$OUT/netns-show-end.txt" 2>&1 || true
+          harness/relay-test/netns.sh down
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: ${{ always() }}
+        with:
+          name: relay-compare-cell-${{ matrix.net }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: warn
+          retention-days: 30
+
+  merge:
+    name: Merge
+    needs: [plan, measure]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: relay-compare-cell-*
+          path: ${{ runner.temp }}/cells
+      - name: One table
+        run: |
+          python3 harness/relay-test/relay_compare.py merge --in "$RUNNER_TEMP/cells" \
+            --out "$RUNNER_TEMP/merged" > /dev/null
+          # The step summary takes at most 1 MiB.
+          head -c 1000000 "$RUNNER_TEMP/merged/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: relay-compare-merged
+          path: ${{ runner.temp }}/merged
+          if-no-files-found: error
+          retention-days: 30

@@ -168,7 +168,8 @@ pub struct Tcp {
     pub ack_delay: String,
     /// Poll the stack only when packets arrive, the workload moves data or
     /// this period elapses (`"250ms"`, as yagna's VPN does), instead of when
-    /// smoltcp's timers ask for it.
+    /// smoltcp's timers ask for it. `"off"`: smoltcp's timers (the default;
+    /// for a node to undo the setting of all, `node.N.tcp.poll-tick`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub poll_tick: Option<String>,
     pub checksums: bool,
@@ -220,7 +221,9 @@ pub enum Buffers {
     /// in its send buffer, `n` being the pair's connections that have data
     /// to send or unacknowledged (the rule of the VPN's send budget
     /// design). Receive buffers are not limited: works with smoltcp as it
-    /// is.
+    /// is. With `rx-buffer` set, the receive buffers have that size instead
+    /// (the VPN as yagna's golem-p2p branch ships it: 4 MiB to receive, a
+    /// send budget of 512 KiB).
     SharedSend,
     /// As `shared-send`, and the receive side shared too: each socket's
     /// unread data plus its advertised window stay within
@@ -341,7 +344,7 @@ impl Tcp {
     }
 
     pub fn poll_tick(&self) -> anyhow::Result<Option<Duration>> {
-        let Some(t) = &self.poll_tick else {
+        let Some(t) = self.poll_tick.as_deref().filter(|t| *t != "off") else {
             return Ok(None);
         };
         let d = parse_duration(t)?;
@@ -425,7 +428,8 @@ impl Tcp {
                 let b = (budget / n.max(1)).max(self.budget_floor as usize);
                 (b, b)
             }
-            Buffers::SharedSend | Buffers::Shared => (budget, budget),
+            Buffers::SharedSend => (self.rx_buffer.map_or(budget, |b| b as usize), budget),
+            Buffers::Shared => (budget, budget),
         }
     }
 }
@@ -798,6 +802,11 @@ pub struct Node {
     /// smoltcp's congestion control on this node, over `tcp.cc`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp_cc: Option<crate::spec::Cc>,
+    /// Any `[tcp]` setting of this node over the one of all, e.g.
+    /// `--set node.1.tcp.poll-tick=off` (applied before `tcp-buffer`,
+    /// `tcp-stack` and `tcp-cc`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp: Option<toml::Table>,
 }
 
 /// What a transfer does.
@@ -1197,8 +1206,8 @@ impl Scenario {
             n.quic.tuning()?;
         }
         for i in 0..self.nodes.len() {
-            self.tcp_of(i)
-                .check()
+            self.try_tcp_of(i)
+                .and_then(|t| t.check())
                 .with_context(|| format!("node {}", self.nodes[i].name))?;
         }
         ensure!(!self.transfers.is_empty(), "no [[transfer]]");
@@ -1250,6 +1259,7 @@ impl Scenario {
                     tcp_buffer: None,
                     tcp_stack: None,
                     tcp_cc: None,
+                    tcp: None,
                 });
             }
             self.complete()?;
@@ -1287,9 +1297,20 @@ impl Scenario {
         self.quic.merged(&self.nodes[i].quic).tuning()
     }
 
-    /// The TCP settings of the sockets of node `i`.
+    /// The TCP settings of the sockets of node `i` (checked when the
+    /// scenario was read).
     pub fn tcp_of(&self, i: usize) -> Tcp {
+        self.try_tcp_of(i)
+            .expect("the node's TCP settings were checked")
+    }
+
+    fn try_tcp_of(&self, i: usize) -> anyhow::Result<Tcp> {
         let mut t = self.tcp.clone();
+        if let Some(over) = &self.nodes[i].tcp {
+            let mut all = toml::Table::try_from(&t).context("the TCP settings")?;
+            all.extend(over.clone());
+            t = Tcp::deserialize(all).context("node.N.tcp")?;
+        }
         if let Some(b) = self.nodes[i].tcp_buffer {
             t.buffer = b;
             t.rx_buffer = None;
@@ -1301,7 +1322,7 @@ impl Scenario {
         if let Some(cc) = self.nodes[i].tcp_cc {
             t.cc = cc;
         }
-        t
+        Ok(t)
     }
 
     /// When the last transfer ends, from the start of the run.
@@ -1481,6 +1502,31 @@ mod tests {
         assert_eq!(sc.tcp_of(0).cc, crate::spec::Cc::None);
         assert_eq!(sc.tcp_of(1).cc, crate::spec::Cc::Reno);
         assert_eq!(sc.tcp_of(1).stack, TcpStack::V014);
+        // Any TCP setting per node: a VM next to the VPN's requestor.
+        let sc = parse(
+            &nodes,
+            &[
+                "tcp.stack=0.8.1".into(),
+                "tcp.cc=none".into(),
+                "tcp.poll-tick=250ms".into(),
+                "node.1.tcp.stack=0.14".into(),
+                "node.1.tcp.cc=cubic".into(),
+                "node.1.tcp.poll-tick=off".into(),
+                "node.1.tcp.ack-delay=40ms".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            sc.tcp_of(0).poll_tick().unwrap(),
+            Some(Duration::from_millis(250))
+        );
+        assert_eq!(sc.tcp_of(0).stack, TcpStack::V081);
+        let vm = sc.tcp_of(1);
+        assert_eq!((vm.stack, vm.cc), (TcpStack::V014, crate::spec::Cc::Cubic));
+        assert_eq!(vm.poll_tick().unwrap(), None);
+        assert_eq!(vm.ack_delay().unwrap(), Some(Duration::from_millis(40)));
+        let e = parse(&nodes, &["node.1.tcp.bogus=1".into()]).unwrap_err();
+        assert!(format!("{e:#}").contains("node b"), "{e:#}");
         // The kernel's stack needs the `kernel` feature.
         let r = parse(&nodes, &["node.1.tcp-stack=kernel".into()]);
         if crate::kernel::AVAILABLE {
@@ -1517,6 +1563,17 @@ mod tests {
         assert!(sc.tcp.buffers.shares_send());
         assert_eq!(sc.tcp.budget_floor, 16 << 10);
         assert_eq!(sc.tcp.socket_buffers(20), (8 << 20, 8 << 20));
+        // With its own receive buffer (the VPN of yagna's golem-p2p branch).
+        let sc = parse(
+            PAIR,
+            &sets(&[
+                "tcp.buffers=\"shared-send\"",
+                "tcp.budget=512KiB",
+                "tcp.rx-buffer=4MiB",
+            ]),
+        )
+        .unwrap();
+        assert_eq!(sc.tcp.socket_buffers(5), (4 << 20, 512 << 10));
         // The share rule.
         assert_eq!(crate::router::share(32 << 20, 20, 4096), (32 << 20) / 20);
         assert_eq!(crate::router::share(64 << 10, 20, 4096), 4096);

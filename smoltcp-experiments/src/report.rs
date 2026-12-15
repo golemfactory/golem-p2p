@@ -30,6 +30,19 @@ pub struct ConnSide {
     /// most: (seconds as in `first_s`, bytes). For the steady rate.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub progress: Vec<(f64, u64)>,
+    /// The router carrier: when the connection was established (seconds
+    /// as in `first_s`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub established_s: Option<f64>,
+    /// The router carrier's receiver: the longest time without new data
+    /// between its first and last byte, ms.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stall_max_ms: Option<f64>,
+    /// The router carrier's receiver: the bytes its application read in
+    /// each second of the run (the last entry: the part of a second before
+    /// the stack stopped).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub per_second: Vec<u64>,
 }
 
 /// Least time between two `progress` samples, seconds.
@@ -126,6 +139,14 @@ pub struct SideResult {
     /// Request latencies (the dialer, with `--requests`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub requests: Option<Value>,
+    /// The router carrier: this end's node (`routed.rs`): its settings,
+    /// loop, lanes and carriers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub router: Option<Value>,
+    /// Datagrams the kernel dropped on this end's UDP sockets during the
+    /// run (Linux: `/proc/net/udp`; `listen` and `dial`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub socket_drops: Option<u64>,
     pub error: Option<String>,
 }
 
@@ -133,6 +154,31 @@ impl SideResult {
     pub fn complete(&self) -> bool {
         self.error.is_none() && self.conns.iter().all(|c| c.done && c.error.is_none())
     }
+}
+
+/// Datagrams the kernel dropped on the UDP sockets bound to any of `ports`
+/// (Linux: the last column of `/proc/net/udp` and `/proc/net/udp6`, in this
+/// network namespace), e.g. because a receive buffer was full.
+pub fn udp_drops(ports: &[u16]) -> Option<u64> {
+    let mut found = None;
+    for table in ["/proc/net/udp", "/proc/net/udp6"] {
+        let Ok(text) = std::fs::read_to_string(table) else {
+            continue;
+        };
+        for l in text.lines().skip(1) {
+            let f: Vec<&str> = l.split_whitespace().collect();
+            let port = f
+                .get(1)
+                .and_then(|a| a.rsplit_once(':'))
+                .and_then(|(_, p)| u16::from_str_radix(p, 16).ok());
+            if port.is_some_and(|p| ports.contains(&p))
+                && let Some(d) = f.last().and_then(|d| d.parse::<u64>().ok())
+            {
+                *found.get_or_insert(0) += d;
+            }
+        }
+    }
+    found
 }
 
 /// Peak and current resident memory of this process, KiB (Linux:
@@ -288,6 +334,24 @@ pub fn report(
         };
         let (mib_s, gbit_s) = rate(rb, seconds);
         let sender_s = s.and_then(|c| Some(c.last_s? - c.first_s?));
+        let mut extra = serde_json::Map::new();
+        if spec.carrier == crate::spec::Carrier::Router {
+            let client = match spec.direction {
+                Direction::Upload => s,
+                Direction::Download => r,
+            };
+            extra.insert(
+                "established_s".into(),
+                json!(client.and_then(|c| c.established_s)),
+            );
+            extra.insert("first_s".into(), json!(r.and_then(|c| c.first_s)));
+            extra.insert("last_s".into(), json!(r.and_then(|c| c.last_s)));
+            extra.insert("stall_max_ms".into(), json!(r.and_then(|c| c.stall_max_ms)));
+            extra.insert(
+                "per_second".into(),
+                json!(r.map(|c| c.per_second.clone()).unwrap_or_default()),
+            );
+        }
         conns.push(json!({
             "index": i,
             "bytes": rb,
@@ -301,6 +365,9 @@ pub fn report(
             "sender_tcp": s.and_then(|c| c.tcp.clone()),
             "receiver_tcp": r.and_then(|c| c.tcp.clone()),
         }));
+        if let Some(o) = conns.last_mut().and_then(Value::as_object_mut) {
+            o.extend(extra);
+        }
     }
     let seconds = if last > first { last - first } else { 0.0 };
     let (mib_s, gbit_s) = rate(bytes, seconds);
@@ -309,7 +376,10 @@ pub fn report(
         _ => (Value::Null, Value::Null),
     };
     let t = &spec.tcp;
-    let smoltcp = spec.carrier != crate::spec::Carrier::Raw;
+    let smoltcp = !matches!(
+        spec.carrier,
+        crate::spec::Carrier::Raw | crate::spec::Carrier::Router
+    );
     let mut v = json!({
         "event": "run",
         "time": unix_time(),
@@ -355,6 +425,13 @@ pub fn report(
         "memory": (dialer.memory.is_some() || listener.memory.is_some())
             .then(|| json!({"dialer": dialer.memory, "listener": listener.memory})),
         "requests": dialer.requests,
+        "router": spec.router.as_ref().map(|r| json!({
+            "sets": r.sets,
+            "dialer": dialer.router,
+            "listener": listener.router,
+        })),
+        "socket_drops": (dialer.socket_drops.is_some() || listener.socket_drops.is_some())
+            .then(|| json!({"dialer": dialer.socket_drops, "listener": listener.socket_drops})),
         "complete": dialer.complete() && listener.complete(),
         "error": dialer.error.clone().or_else(|| listener.error.clone()),
     });

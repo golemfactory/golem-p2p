@@ -1,0 +1,420 @@
+#!/usr/bin/env bash
+# The shaped network of .github/workflows/relay-compare.yml: both network
+# libraries on real UDP sockets in network namespaces joined by veth pairs
+# through a router namespace, shaped with tc (docs/ya-relay-comparison.md,
+# section 10). Needs root (run through sudo -n), iproute2, ethtool,
+# iperf3 and the kernel modules sch_netem, sch_tbf, cls_basic and em_meta.
+#
+# Usage: harness/relay-test/netns.sh COMMAND [ARGS]
+#   up            the namespaces, links, addresses and routes; every veth
+#                 end's offloads off; the socket buffer limits
+#                 ($RC_SOCKET_BUFFERS); a filter on every veth end that
+#                 counts packets longer than the MTU
+#   shape RATE RTT LOSS
+#                 shape the path between the two nodes for a cell, e.g.
+#                 `shape 100mbit 36ms 0.1%`
+#   check RATE RTT LOSS
+#                 the round trip (ping) and a kernel TCP transfer (iperf3,
+#                 Cubic, 10 s each way) on the shaped path; JSON on stdout;
+#                 exit 3 if the shaping is not what it says (round trip
+#                 off by more than 1 ms, or, without loss, kernel TCP below
+#                 90 % of the rate either way)
+#   stats         the qdiscs' and filters' counters, the links' and the
+#                 nodes' UDP counters: JSON on stdout
+#   show          the same as text, with the addresses, routes, qdiscs and
+#                 offloads (for the logs)
+#   down          remove the namespaces and the helper
+#
+# The measuring processes run as the calling user, not as root: `up`
+# installs a copy of nsenter that may enter network namespaces
+# ($RC_NSENTER, with the capability CAP_SYS_ADMIN and nothing else); a
+# process started through it (`$RC_NSENTER --net=/run/netns/rc-d -- CMD`)
+# joins the namespace and runs CMD with the user's own rights, as its own
+# process, so that the caller can stop it by its PID.
+#
+# The network (all addresses private to the runner):
+#
+#   rc-d (dialer, the requestor)  10.81.1.2 --+
+#   rc-l (listener, the VM)       10.81.2.2 --+-- rc-r (router)
+#   rc-s (ya-relay server)        10.81.3.2 --+
+#
+# A packet from one node to the other leaves its node through netem (half
+# the round trip, the cell's loss; its limit large enough that it never
+# drops by itself) and its router through tbf (the cell's rate, a queue of
+# one bandwidth-delay product, which drops when full): the bottleneck is
+# in the router, as on a real line, not in the sender's own interface,
+# whose sockets would see the drops. The server's link has no qdisc; the
+# nodes reach it through their own netem (half a round trip) and its
+# replies through their router's tbf.
+#
+# Offloads: every feature that is on and can be switched off is switched
+# off on every veth end, so that each packet passes the qdiscs as what it is
+# on the wire; `up` fails if any of gso, tso, gro or tx-udp-segmentation
+# stays on. The counting filters (clsact, egress, `meta(pkt_len gt 1514)`)
+# then prove it per run: `stats` reports their hits, which must stay 0.
+#
+# Socket buffers: RC_SOCKET_BUFFERS=stock pins net.core.rmem_max,
+# wmem_max, rmem_default and wmem_default to 212992 (Linux's usual
+# default); 8MiB sets all four to 8 MiB. ya-relay leaves its socket at the
+# default; golem-p2p asks for more and gets up to the maximum (Linux
+# doubles both for its bookkeeping). Set in the root namespace and, where
+# the kernel keeps them per namespace, in each node's; read back where a
+# node's sockets find them.
+#
+# Settings (environment): RC_SOCKET_BUFFERS (up), RC_NSENTER (default
+# /usr/local/sbin/rc-nsenter), RC_DRY_RUN=1 prints the commands of up,
+# shape and down instead of running them.
+set -euo pipefail
+
+NODES=(d l s)
+ALL=(rc-d rc-l rc-s rc-r)
+MTU=1500
+# The largest frame on a veth: the MTU and the Ethernet header.
+FRAME=$((MTU + 14))
+# netem's queue limit in packets: never reached (a node's windows are at
+# most 20 connections of 4 MiB, about 60 000 full packets).
+NETEM_LIMIT=100000
+IPERF_PORT=5201
+NSENTER=${RC_NSENTER:-/usr/local/sbin/rc-nsenter}
+
+fail() {
+  echo "netns.sh: $*" >&2
+  exit 1
+}
+
+run() {
+  if [ "${RC_DRY_RUN:-0}" = 1 ]; then
+    echo "$*"
+  else
+    "$@"
+  fi
+}
+
+# as_root CMD...: CMD as root (sudo -n unless already root).
+as_root() {
+  if [ "$(id -u)" = 0 ]; then
+    run "$@"
+  else
+    run sudo -n "$@"
+  fi
+}
+
+in_ns() { # NS CMD...
+  local ns=$1
+  shift
+  as_root ip netns exec "$ns" "$@"
+}
+
+addr_of() { # NODE: the node's address
+  case $1 in
+    d) echo 10.81.1.2 ;;
+    l) echo 10.81.2.2 ;;
+    s) echo 10.81.3.2 ;;
+    *) fail "no node $1" ;;
+  esac
+}
+
+subnet_of() { # NODE: the third octet
+  case $1 in
+    d) echo 1 ;;
+    l) echo 2 ;;
+    s) echo 3 ;;
+  esac
+}
+
+# The two ends of every veth pair: NS DEV.
+ends() {
+  local n
+  for n in "${NODES[@]}"; do
+    echo "rc-$n eth0"
+    echo "rc-r to-$n"
+  done
+}
+
+parse_rate() { # 100mbit -> bits per second
+  local r=$1
+  [[ $r =~ ^([0-9]+)(kbit|mbit|gbit)$ ]] || fail "rate: NUMBER and kbit, mbit or gbit, not $r"
+  local n=${BASH_REMATCH[1]}
+  case ${BASH_REMATCH[2]} in
+    kbit) echo $((n * 1000)) ;;
+    mbit) echo $((n * 1000000)) ;;
+    gbit) echo $((n * 1000000000)) ;;
+  esac
+}
+
+parse_rtt() { # 36ms -> microseconds
+  [[ $1 =~ ^([0-9]+)ms$ ]] || fail "round trip: whole milliseconds, e.g. 36ms, not $1"
+  local ms=${BASH_REMATCH[1]}
+  [ "$ms" -le 1000 ] || fail "round trip at most 1000ms"
+  echo $((ms * 1000))
+}
+
+parse_loss() { # 0.1% -> 0.1
+  [[ $1 =~ ^([0-9]+(\.[0-9]+)?)%$ ]] || fail "loss: a percentage, e.g. 0% or 0.1%, not $1"
+  echo "${BASH_REMATCH[1]}"
+}
+
+# The bottleneck's queue: one bandwidth-delay product in bytes, at least two
+# frames; tbf's burst: a millisecond at the rate, at least two frames.
+bdp_bytes() { # BPS RTT_US
+  local q=$(($1 * $2 / 8 / 1000000))
+  [ "$q" -ge $((2 * FRAME)) ] || q=$((2 * FRAME))
+  echo "$q"
+}
+
+burst_bytes() { # BPS
+  local b=$(($1 / 8 / 1000))
+  [ "$b" -ge $((2 * FRAME)) ] || b=$((2 * FRAME))
+  echo "$b"
+}
+
+buffers_value() {
+  case ${RC_SOCKET_BUFFERS:-stock} in
+    stock) echo 212992 ;;
+    8MiB) echo 8388608 ;;
+    *) fail "RC_SOCKET_BUFFERS: stock or 8MiB, not $RC_SOCKET_BUFFERS" ;;
+  esac
+}
+
+need_tools() {
+  local t
+  for t in ip tc ethtool iperf3 ping ss python3 nsenter setcap; do
+    command -v "$t" > /dev/null || fail "no $t on this runner"
+  done
+}
+
+offloads_off() { # NS DEV
+  local ns=$1 dev=$2 f
+  # Features that are on and not fixed.
+  local on
+  on=$(in_ns "$ns" ethtool -k "$dev" | awk -F': ' '/: on$/ { sub(/^[ \t]+/, "", $1); print $1 }')
+  for f in $on; do
+    in_ns "$ns" ethtool -K "$dev" "$f" off 2> /dev/null || true
+  done
+  [ "${RC_DRY_RUN:-0}" = 1 ] && return
+  local left
+  left=$(in_ns "$ns" ethtool -k "$dev" | awk -F': ' '/: on$/ { sub(/^[ \t]+/, "", $1); print $1 }' \
+    | grep -E '^(generic-segmentation-offload|tcp-segmentation-offload|generic-receive-offload|tx-udp-segmentation|rx-gro-list|rx-udp-gro-forwarding)$' || true)
+  [ -z "$left" ] || fail "$ns $dev: still on after switching off: $left"
+}
+
+up() {
+  need_tools
+  local v ns n a sub
+  v=$(buffers_value)
+  for m in sch_netem sch_tbf cls_basic em_meta; do
+    as_root modprobe "$m" 2> /dev/null || true
+  done
+  for ns in "${ALL[@]}"; do
+    as_root ip netns add "$ns"
+    in_ns "$ns" ip link set lo up
+    in_ns "$ns" sysctl -qw net.ipv6.conf.all.disable_ipv6=1
+    in_ns "$ns" sysctl -qw net.ipv6.conf.default.disable_ipv6=1
+  done
+  in_ns rc-r sysctl -qw net.ipv4.ip_forward=1
+  for n in "${NODES[@]}"; do
+    a=$(addr_of "$n")
+    sub=$(subnet_of "$n")
+    # Made in the root namespace under names of their own, then moved and
+    # renamed, so that no name meets one of the runner's own interfaces.
+    as_root ip link add "rc-$n-a" type veth peer name "rc-$n-b"
+    as_root ip link set "rc-$n-a" netns "rc-$n"
+    as_root ip link set "rc-$n-b" netns rc-r
+    in_ns "rc-$n" ip link set "rc-$n-a" name eth0 mtu "$MTU"
+    in_ns rc-r ip link set "rc-$n-b" name "to-$n" mtu "$MTU"
+    in_ns "rc-$n" ip addr add "$a/24" dev eth0
+    in_ns "rc-$n" ip link set eth0 up
+    in_ns rc-r ip addr add "10.81.$sub.1/24" dev "to-$n"
+    in_ns rc-r ip link set "to-$n" up
+    in_ns "rc-$n" ip route add default via "10.81.$sub.1"
+  done
+  while read -r ns dev; do
+    offloads_off "$ns" "$dev"
+    in_ns "$ns" tc qdisc add dev "$dev" clsact
+    # Without the filter the runs go on, but their packet sizes are not
+    # proven: `stats` then reports `oversized` as null.
+    in_ns "$ns" tc filter add dev "$dev" egress prio 1 protocol all basic \
+      match "meta(pkt_len gt $FRAME)" action pass \
+      || echo "netns.sh: WARNING: no counting filter on $ns $dev (cls_basic, em_meta)" >&2
+  done < <(ends)
+  # Socket buffer limits: in the root namespace and, where the kernel keeps
+  # them per namespace, in each.
+  for k in rmem_max wmem_max rmem_default wmem_default; do
+    as_root sysctl -qw "net.core.$k=$v"
+    for ns in "${ALL[@]}"; do
+      in_ns "$ns" sysctl -qw "net.core.$k=$v" 2> /dev/null || true
+    done
+  done
+  [ "${RC_DRY_RUN:-0}" = 1 ] && return
+  # Read back where a socket of a node finds them: in its namespace if the
+  # kernel keeps them per namespace there, else in the root namespace.
+  local got where
+  for n in "${NODES[@]}"; do
+    for k in rmem_max wmem_max rmem_default wmem_default; do
+      if got=$(in_ns "rc-$n" cat "/proc/sys/net/core/$k" 2> /dev/null); then
+        where="rc-$n"
+      else
+        got=$(cat "/proc/sys/net/core/$k")
+        where="the root namespace (global)"
+      fi
+      [ "$got" = "$v" ] || fail "net.core.$k is $got in $where, not $v"
+      echo "net.core.$k = $got ($where)"
+    done
+  done
+  # The helper that lets the user's processes join a namespace.
+  as_root install -m 0755 "$(command -v nsenter)" "$NSENTER"
+  as_root setcap cap_sys_admin+ep "$NSENTER"
+  run "$NSENTER" --net=/run/netns/rc-d -- ip -br addr show dev eth0 \
+    | grep -q 10.81.1.2 || fail "$NSENTER cannot enter rc-d"
+  echo "namespaces up; socket buffer limits $v in every node's namespace"
+}
+
+shape() { # RATE RTT LOSS
+  local bps rtt loss half q b n
+  bps=$(parse_rate "$1")
+  rtt=$(parse_rtt "$2")
+  loss=$(parse_loss "$3")
+  half=$((rtt / 2))
+  q=$(bdp_bytes "$bps" "$rtt")
+  b=$(burst_bytes "$bps")
+  local lossarg=()
+  [ "$loss" = 0 ] || lossarg=(loss "$loss%")
+  for n in d l; do
+    in_ns "rc-$n" tc qdisc replace dev eth0 root handle 1: netem \
+      delay "${half}us" "${lossarg[@]}" limit "$NETEM_LIMIT"
+    in_ns rc-r tc qdisc replace dev "to-$n" root handle 1: tbf \
+      rate "${bps}bit" burst "$b" limit "$q"
+  done
+  echo "{\"rate_bps\": $bps, \"rtt_us\": $rtt, \"loss_pct\": $loss, \"one_way_us\": $half, \"queue_bytes\": $q, \"burst_bytes\": $b, \"netem_limit\": $NETEM_LIMIT}"
+}
+
+check() { # RATE RTT LOSS
+  local bps rtt loss
+  bps=$(parse_rate "$1")
+  rtt=$(parse_rtt "$2")
+  loss=$(parse_loss "$3")
+  local dir
+  dir=$(mktemp -d)
+  # shellcheck disable=SC2064 # expand now: the directory is this call's
+  trap "rm -rf '$dir'" RETURN
+  in_ns rc-d ping -c 20 -i 0.2 -q "$(addr_of l)" > "$dir/ping.txt" || true
+  in_ns rc-l iperf3 -s -1 -B "$(addr_of l)" -p "$IPERF_PORT" > /dev/null 2>&1 &
+  local srv=$!
+  sleep 1
+  in_ns rc-d iperf3 -c "$(addr_of l)" -p "$IPERF_PORT" -t 10 -C cubic -J > "$dir/up.json" || true
+  wait "$srv" || true
+  in_ns rc-l iperf3 -s -1 -B "$(addr_of l)" -p "$IPERF_PORT" > /dev/null 2>&1 &
+  srv=$!
+  sleep 1
+  in_ns rc-d iperf3 -c "$(addr_of l)" -p "$IPERF_PORT" -t 10 -C cubic -R -J > "$dir/down.json" || true
+  wait "$srv" || true
+  python3 - "$dir" "$bps" "$rtt" "$loss" << 'PY'
+import json, re, sys
+d, bps, rtt_us, loss = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4])
+ping = open(f"{d}/ping.txt").read()
+m = re.search(r"= ([\d.]+)/([\d.]+)/([\d.]+)/([\d.]+) ms", ping)
+rtt = {"min": float(m[1]), "avg": float(m[2]), "max": float(m[3])} if m else None
+out = {"rate_bps": bps, "rtt_ms": rtt_us / 1000, "loss_pct": loss, "ping_ms": rtt,
+       "ping_loss": (re.search(r"([\d.]+)% packet loss", ping) or [None, None])[1]}
+problems = []
+if not rtt or abs(rtt["avg"] - rtt_us / 1000) > 1.0:
+    problems.append(f"round trip {rtt and rtt['avg']} ms, not {rtt_us / 1000} ms within 1 ms")
+for way in ("up", "down"):
+    try:
+        j = json.load(open(f"{d}/{way}.json"))
+        e = j["end"]
+        got = e["sum_received"]["bits_per_second"]
+        out[way] = {"bits_per_second": round(got), "share": round(got / bps, 3),
+                    "retransmits": e["sum_sent"].get("retransmits"),
+                    "cc": e.get("receiver_tcp_congestion") or e.get("sender_tcp_congestion")}
+    except (OSError, KeyError, ValueError) as err:
+        out[way] = {"error": str(err)}
+        got = 0
+    if loss == 0 and got < 0.9 * bps:
+        problems.append(f"kernel TCP {way} {got / 1e6:.1f} Mbit/s, below 90 % of {bps / 1e6:g}")
+out["gate"] = "loss" if loss else "rate"
+out["valid"] = not problems
+out["problems"] = problems
+print(json.dumps(out))
+sys.exit(0 if not problems else 3)
+PY
+}
+
+stats() {
+  local ns dev
+  {
+    while read -r ns dev; do
+      echo "== $ns $dev"
+      in_ns "$ns" tc -s -j qdisc show dev "$dev"
+      echo
+      in_ns "$ns" tc -s -j filter show dev "$dev" egress
+      echo
+      in_ns "$ns" ip -s -j link show dev "$dev"
+      echo
+    done < <(ends)
+    for n in "${NODES[@]}"; do
+      echo "== rc-$n snmp"
+      in_ns "rc-$n" cat /proc/net/snmp
+    done
+  } | python3 -c '
+import json, sys
+out, cur, kind = {}, None, None
+for block in sys.stdin.read().split("== ")[1:]:
+    head, _, body = block.partition("\n")
+    ns, name = head.split()
+    if name == "snmp":
+        lines = [l.split() for l in body.splitlines() if l.startswith("Udp:")]
+        out[f"{ns} udp"] = dict(zip(lines[0][1:], map(int, lines[1][1:]))) if len(lines) == 2 else {}
+        continue
+    parts = [p for p in body.split("\n") if p.strip()]
+    qd, fl, ln = (json.loads(p) for p in parts[:3])
+    hits = None
+    for f in fl:
+        for a in (f.get("options") or {}).get("actions") or []:
+            hits = (hits or 0) + ((a.get("stats") or {}).get("packets") or 0)
+    out[f"{ns} {name}"] = {
+        "qdiscs": [{k: q.get(k) for k in ("kind", "handle", "parent", "bytes", "packets",
+                                           "drops", "overlimits", "requeues", "backlog", "qlen")}
+                   for q in qd],
+        "oversized": hits,
+        "link": (ln[0].get("stats64") or {}) if ln else {},
+    }
+print(json.dumps(out))
+'
+}
+
+show() {
+  local ns dev
+  for ns in "${ALL[@]}"; do
+    echo "== $ns"
+    in_ns "$ns" ip -br addr
+    in_ns "$ns" ip route
+  done
+  while read -r ns dev; do
+    echo "== $ns $dev"
+    in_ns "$ns" tc -s qdisc show dev "$dev"
+    in_ns "$ns" tc -s filter show dev "$dev" egress
+    in_ns "$ns" ethtool -k "$dev" | grep -E ': on' || true
+  done < <(ends)
+}
+
+down() {
+  local ns
+  for ns in "${ALL[@]}"; do
+    as_root ip netns del "$ns" 2> /dev/null || true
+  done
+  as_root rm -f "$NSENTER"
+}
+
+case ${1:-} in
+  up) up ;;
+  shape) shape "${2:?rate}" "${3:?round trip}" "${4:?loss}" ;;
+  check) check "${2:?rate}" "${3:?round trip}" "${4:?loss}" ;;
+  stats) stats ;;
+  show) show ;;
+  down) down ;;
+  *)
+    sed -n '2,/^set -euo/p' "$0" | sed '$d; s/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

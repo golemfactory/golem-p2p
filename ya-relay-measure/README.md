@@ -21,3 +21,11 @@ yagna pins and builds with the toolchain ya-relay pins
 
 `compare.py` runs the cells of the comparison for both libraries and writes
 `results.jsonl` and `summary.md` (`python3 compare.py --help`).
+
+`--channel vpn --connections N` runs N TCP connections of yagna main's VPN
+stack (ya-relay-stack 0.5.0 at the revision yagna pins, smoltcp 0.8.1)
+inside one direct session, their packets on the unreliable channel as
+yagna's net service sends them, against a stand-in for the VM
+(`src/vpn.rs`; section 11 of the document). `vpn_compare.py` sweeps the
+connection count for it and for golem-p2p (`smoltcp-experiments`, router
+carrier) and summarizes each cell (`python3 vpn_compare.py --help`).

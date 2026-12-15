@@ -20,10 +20,12 @@ mod node;
 mod raw;
 mod report;
 mod residency;
+mod routed;
 mod router;
 mod router081;
 mod scenario;
 mod sim;
+mod sniffer;
 mod spec;
 mod stack;
 
@@ -32,6 +34,8 @@ use std::{path::PathBuf, process::ExitCode, time::Duration};
 use clap::{ArgAction, Args, Parser, Subcommand, ValueEnum};
 use serde_json::json;
 
+// The stack whose rules `sniffer` applies.
+use crate::scenario::TcpStack;
 use crate::spec::{Carrier, Cc, Direction, Requests, RunSpec, Tcp};
 
 #[derive(Parser)]
@@ -187,6 +191,12 @@ struct RunArgs {
     /// Free text copied into the JSON lines (e.g. the cell of a matrix).
     #[arg(long)]
     label: Option<String>,
+    /// A setting of the router carrier, as `sim` takes it (`tcp.stack=0.8.1`,
+    /// `carrier.kind="stream-drop"`, `node.1.tcp.cc=cubic`; node 0 is the
+    /// dialer, node 1 the listener). Repeat for several. The other options
+    /// of the TCP sockets (`--mtu`, `--buffer`, ...) do not apply to it.
+    #[arg(long = "set", value_name = "KEY=VALUE")]
+    sets: Vec<String>,
 }
 
 impl RunArgs {
@@ -229,6 +239,10 @@ impl RunArgs {
                     verify: self.verify,
                     tcp: tcp.clone(),
                     requests,
+                    router: (carrier == Carrier::Router).then(|| spec::RouterSpec {
+                        sets: self.sets.clone(),
+                        mtu: None,
+                    }),
                 };
                 spec.check()?;
                 specs.push(spec);
@@ -324,6 +338,9 @@ async fn run(cmd: Cmd) -> anyhow::Result<bool> {
             if run.requests {
                 anyhow::bail!("--requests needs `listen` and `dial`");
             }
+            if !run.sets.is_empty() {
+                anyhow::bail!("--set needs `listen` and `dial` (the router carrier)");
+            }
             let mut all_ok = true;
             for spec in run.specs(Carrier::Pipe).map_err(anyhow::Error::msg)? {
                 let pipe = usize::try_from(pipe)?;
@@ -363,6 +380,9 @@ async fn run(cmd: Cmd) -> anyhow::Result<bool> {
         Cmd::Dial { dial, carrier, run } => {
             if carrier.contains(&Carrier::Pipe) {
                 anyhow::bail!("the pipe carrier is for `local` only");
+            }
+            if !run.sets.is_empty() && !carrier.contains(&Carrier::Router) {
+                anyhow::bail!("--set applies to the router carrier only");
             }
             let mut specs = Vec::new();
             for c in carrier {

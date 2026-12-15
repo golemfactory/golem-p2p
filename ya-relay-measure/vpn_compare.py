@@ -1,0 +1,555 @@
+#!/usr/bin/env python3
+"""Parallel TCP connections inside one direct peer-to-peer connection, the
+case of yagna's VPN: the same transfer for the old stack and for golem-p2p,
+swept over the connection count, and summarized per cell.
+
+Rows:
+
+  old            ya-relay-measure --channel vpn: yagna main's VPN stack
+                 (ya-relay-stack at c92a75b, smoltcp 0.8.1, the settings
+                 of yagna main) on the unreliable channel of a direct
+                 ya-relay session, packets as yagna's net service sends
+                 them; the far end stands in for the VM.
+  old-tx         the same with the requestor's TCP send buffer raised
+                 (--old-tx-buffer; as shipped 128 KiB).
+  old-udp        the same with both nodes' UDP socket buffers raised
+                 (--old-udp-buffer; as shipped the system's default).
+  old-log        old with ya-relay's warning for every packet above its
+                 soft maximum written to the log, as yagna's default log
+                 level (info) writes it; the other old rows drop them.
+  shipped        smoltcp-experiments, router carrier: the VPN as yagna's
+                 golem-p2p branch ships it (stream-drop carrier, smoltcp
+                 0.8.1, the 250 ms poll tick, a send budget of 512 KiB per
+                 peer, receive buffers of 4 MiB, MTU 1386).
+  proposed       smoltcp-experiments (build `smol`), router carrier: the
+                 datagram carrier with back-pressure, smoltcp 0.14.0 with
+                 SACK recovery and 32 assembler segments, no congestion
+                 control in TCP (QUIC's Cubic), a shared budget per pair
+                 (--budget), smoltcp's own timers.
+
+In every row the dialer is the requestor (it connects) and the listener
+stands in for the VM: smoltcp 0.14.0 with Cubic, 4 MiB buffers, Nagle
+off, delayed ACK 40 ms, its own timers. Upload: the requestor sends.
+
+Every run starts its processes fresh (for the old rows a ya-relay server
+too). Runs are interleaved: each repetition goes through all cells and
+rows before the next one starts. A run that stalls or does not complete
+is kept and counted, never dropped.
+
+    vpn_compare.py --ya-relay-measure BIN --shipped BIN --proposed BIN \\
+        --out DIR [--runs 3] [--duration 30s] [--conns 1,2,5,10,20] \\
+        [--directions upload,download] [--rows old,shipped,proposed]
+
+Results: DIR/results.jsonl (one line per run: the dialer's report and the
+driver's fields `row`, `direction_wanted`, `conns_wanted`, `index`) and
+DIR/summary.md. Each role's
+command may be prefixed (--wrap-dialer "ip netns exec d", ...) and bound
+to an address (--dialer-ip, ...), for runs in network namespaces.
+"""
+
+import argparse
+import json
+import math
+import os
+import re
+import shlex
+import signal
+import statistics
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+MIB = float(1 << 20)
+GIB = float(1 << 30)
+# yagna's connect timeout of a VPN connection (ya-relay-stack socket.rs:17).
+CONNECT_LIMIT_S = 5.0
+
+
+def shipped_sets():
+    """The VPN of yagna's golem-p2p branch, and the VM beside it."""
+    return [
+        'carrier.kind="stream-drop"', "carrier.queue=1024p",
+        "tcp.stack=0.8.1", "tcp.cc=none", "tcp.mtu=1386",
+        "tcp.nagle=false", "tcp.ack-delay=40ms", "tcp.poll-tick=250ms",
+        'tcp.buffers="shared-send"', "tcp.budget=512KiB",
+        "tcp.rx-buffer=4MiB",
+    ] + vm_sets()
+
+
+def proposed_sets(budget):
+    return [
+        'carrier.kind="datagram"',
+        "tcp.stack=0.14", "tcp.cc=none", "tcp.mtu=1386",
+        "tcp.nagle=false", "tcp.ack-delay=40ms",
+        "tcp.sack-recovery=true",
+        'tcp.buffers="shared"', f"tcp.budget={budget}",
+    ] + vm_sets()
+
+
+def vm_sets():
+    """The VM stand-in (node 1, the listener), as in ya-relay-measure."""
+    return [
+        "node.1.tcp.stack=0.14", "node.1.tcp.cc=cubic",
+        'node.1.tcp.buffers="own"', "node.1.tcp.buffer=4MiB",
+        "node.1.tcp.rx-buffer=4MiB", "node.1.tcp.tx-buffer=4MiB",
+        "node.1.tcp.nagle=false", "node.1.tcp.ack-delay=40ms",
+        "node.1.tcp.poll-tick=off", "node.1.tcp.sack-recovery=false",
+    ]
+
+
+class Proc:
+    """A started process; stdout to a file, stderr to a log."""
+
+    def __init__(self, args, out, log):
+        self.out_path = out
+        self.out = open(out, "w")
+        self.log = open(log, "w")
+        self.p = subprocess.Popen(args, stdout=self.out, stderr=self.log,
+                                  text=True)
+        self.pid = self.p.pid
+
+    def first_line(self, timeout=30):
+        end = time.time() + timeout
+        while time.time() < end:
+            lines = Path(self.out_path).read_text().splitlines()
+            if lines:
+                return json.loads(lines[0])
+            if self.p.poll() is not None:
+                break
+            time.sleep(0.05)
+        raise RuntimeError(f"no ready line from {self.p.args}")
+
+    def wait(self, timeout):
+        try:
+            self.p.wait(timeout)
+        except subprocess.TimeoutExpired:
+            pass
+
+    def stop(self):
+        if self.p.poll() is None:
+            self.p.send_signal(signal.SIGTERM)
+            try:
+                self.p.wait(5)
+            except subprocess.TimeoutExpired:
+                self.p.kill()
+                self.p.wait()
+        self.out.close()
+        self.log.close()
+
+
+def cmd(a, role, args):
+    return shlex.split(getattr(a, f"wrap_{role}") or "") + \
+        ["taskset", "-c", a.cpus] + args
+
+
+def last_json(path):
+    for line in reversed(Path(path).read_text().splitlines()):
+        line = line.strip()
+        if line.startswith("{"):
+            return json.loads(line)
+    return None
+
+
+def run_old(a, row, direction, conns, work):
+    B = a.ya_relay_measure
+    srv = f"{a.server_ip}:{a.port_base}"
+    log = ["--log", "warn" if row == "old-log" else
+           "warn,ya_relay_core::udp_stream=error"]
+    started = []
+    try:
+        server = Proc(cmd(a, "server", [B, "server", "--", "--listen-on", srv]),
+                      work / "server.out", work / "server.log")
+        started.append(server)
+        server.first_line()
+        relay = ["--relay", f"udp://{srv}"]
+        udp = ["--udp-buffer", a.old_udp_buffer] if row == "old-udp" else []
+        listener = Proc(
+            cmd(a, "listener", [B] + log + ["listen"] + relay + udp
+                + ["--bind", f"udp://{a.listener_ip}:0", "--runs", "1"]),
+            work / "listener.out", work / "listener.log")
+        started.append(listener)
+        ready = listener.first_line()
+        extra = []
+        if row == "old-tx":
+            extra = ["--vpn-tx-buffer", a.old_tx_buffer]
+        if row == "old-udp":
+            extra = ["--udp-buffer", a.old_udp_buffer]
+        dial = cmd(a, "dialer", [B] + log + ["dial"] + relay + [
+            "--bind", f"udp://{a.dialer_ip}:0", "--to", ready["node_id"],
+            "--channel", "vpn", "--connections", str(conns),
+            "--direction", direction, "--duration", a.duration,
+            "--label", f"{row}/{direction}/{conns}"] + extra)
+        v = dial_and_collect(a, dial, work, listener)
+        # The direct session needs the listener reachable unsolicited.
+        v["listener_public"] = ready.get("public")
+    finally:
+        for p in reversed(started):
+            p.stop()
+    if row == "old-log":
+        v["log_lines"] = {r: shrink_log(work / f"{r}.log")
+                          for r in ("dialer", "listener")}
+    return v
+
+
+def shrink_log(path, keep=200):
+    """The lines of a log, which is then cut to its last `keep` lines."""
+    with open(path, "rb") as f:
+        lines = f.read().splitlines()
+    path.write_bytes(b"\n".join(lines[-keep:]) + b"\n")
+    return len(lines)
+
+
+def run_new(a, row, direction, conns, work):
+    B = a.shipped if row == "shipped" else a.proposed
+    sets = shipped_sets() if row == "shipped" else proposed_sets(a.budget)
+    record = work / "listener.record"
+    started = []
+    try:
+        listener = Proc(
+            cmd(a, "listener", [B, "listen", "--bind", f"{a.listener_ip}:0",
+                                "--record-file", str(record), "--runs", "1"]),
+            work / "listener.out", work / "listener.log")
+        started.append(listener)
+        listener.first_line()
+        dial = cmd(a, "dialer", [
+            B, "dial", "--bind", f"{a.dialer_ip}:0",
+            "--peer-record", f"@{record}", "--require-direct",
+            "--carrier", "router", "--conns", str(conns),
+            "--direction", direction, "--duration", a.duration,
+            "--label", f"{row}/{direction}/{conns}",
+        ] + [x for s in sets for x in ("--set", s)])
+        return dial_and_collect(a, dial, work, listener)
+    finally:
+        for p in reversed(started):
+            p.stop()
+
+
+def udp_sockets(a, pids):
+    """`ss` on the UDP sockets of the processes: {pid: (rb, tb, drops)}
+    (rb, tb: the buffers as the kernel reports them)."""
+    out = {}
+    for role, pid in pids.items():
+        args = shlex.split(getattr(a, f"wrap_{role}") or "") + ["ss", "-uampn"]
+        try:
+            text = subprocess.run(args, capture_output=True, text=True,
+                                  timeout=10).stdout
+        except (OSError, subprocess.TimeoutExpired):
+            continue
+        lines = text.splitlines()
+        for i, line in enumerate(lines):
+            if f"pid={pid}," not in line or i + 1 >= len(lines):
+                continue
+            # skmem:(r0,rb212992,t0,tb212992,f0,w0,o0,bl0,d0)
+            f = dict(re.findall(r"([a-z]+)(\d+)", lines[i + 1]))
+            out[role] = {"local": line.split()[3], "rb": int(f.get("rb", 0)),
+                         "tb": int(f.get("tb", 0)), "d": int(f.get("d", 0))}
+    return out
+
+
+def dial_and_collect(a, dial, work, listener):
+    (work / "dialer.cmd").write_text(shlex.join(dial) + "\n")
+    with open(work / "dialer.out", "w") as out, \
+            open(work / "dialer.log", "w") as err:
+        p = subprocess.Popen(dial, stdout=out, stderr=err, text=True)
+        # The UDP sockets' buffers, once both ends are up.
+        time.sleep(min(2.0, seconds_of(a.duration) / 2))
+        socks = udp_sockets(a, {"dialer": p.pid, "listener": listener.pid})
+        try:
+            code = p.wait(seconds_of(a.duration) + 600)
+        except subprocess.TimeoutExpired:
+            p.kill()
+            code = p.wait()
+    listener.wait(15)
+    v = last_json(work / "dialer.out")
+    if v is None:
+        tail = (work / "dialer.log").read_text()[-400:]
+        raise RuntimeError(f"dialer exit {code}: {tail}")
+    v["dialer_exit"] = code
+    v["udp_sockets"] = socks
+    return v
+
+
+def seconds_of(duration):
+    s = duration.strip()
+    for unit, f in (("ms", 1e-3), ("s", 1.0), ("m", 60.0)):
+        if s.endswith(unit):
+            return float(s[: -len(unit)]) * f
+    return float(s)
+
+
+def figures(v):
+    """The cell's figures of one run, from the dialer's report."""
+    if not v.get("conns"):
+        return {"complete": False, "error": v.get("error")}
+    D = v.get("duration_s") or 0.0
+    W = max(1, int(math.floor(D + 1e-9)))
+    half = W // 2
+    rates, gaps, silent, late = [], [], 0, 0
+    totals = [0] * W
+    retrans = rto = resent = 0
+    for c in v["conns"]:
+        ps = list(c.get("per_second") or [])
+        ps += [0] * max(0, W - len(ps))
+        for s in range(W):
+            totals[s] += ps[s]
+        rates.append(sum(ps[:W]) / W / MIB)
+        if sum(ps[half:W]) == 0:
+            silent += 1
+        est = c.get("established_s")
+        if est is None or est > CONNECT_LIMIT_S:
+            late += 1
+        first, last = c.get("first_s"), c.get("last_s")
+        if first is None or last is None:
+            gaps.append(D)
+        else:
+            gaps.append(max(min(first, D), (c.get("stall_max_ms") or 0) / 1e3,
+                            max(0.0, D - last)))
+        t = c.get("sender_tcp") or c.get("tcp") or {}
+        retrans += t.get("retransmits") or 0
+        rto += t.get("rto_events") or 0
+        resent += t.get("retransmitted_bytes") or 0
+    total = sum(rates)
+    n = len(rates)
+    jain = (total * total / (n * sum(r * r for r in rates))
+            if total > 0 else None)
+    cpu = v.get("cpu") or {}
+    mem = v.get("memory") or {}
+    drops = v.get("socket_drops") or {}
+    # Everything received, also after the duration (the CPU time is the
+    # whole run's).
+    moved = sum(c.get("bytes") or 0 for c in v["conns"]) / GIB
+
+    def cpu_s(side):
+        c = cpu.get(side) or {}
+        return None if not c else c.get("user_s", 0) + c.get("sys_s", 0)
+
+    def per_gib(x):
+        return None if x is None or moved < 0.01 else x / moved
+
+    def peak(side):
+        k = (mem.get(side) or {}).get("peak_kib")
+        return None if k is None else k / 1024
+
+    # Where packets wait or are dropped on the way: the old stack's queues
+    # (messages waiting to reach the stack, send tasks not finished), the
+    # stream-drop queues of the golem-p2p branch's VPN.
+    vpn = v.get("vpn") or {}
+    req_path = (vpn.get("requestor") or {}).get("path") or {}
+    vm_path = (vpn.get("vm") or {}).get("path") or {}
+    router = v.get("router") or {}
+    lanes = [l for side in ("dialer", "listener")
+             for l in ((router.get(side) or {}).get("lanes") or [])]
+
+    written = sum(c.get("sent_bytes") or 0 for c in v["conns"])
+    return {
+        "total": total,
+        # What the sending application wrote, per second of the run: above
+        # the total when data waits between the stack and the receiving
+        # application.
+        "written": written / max(D, 1e-9) / MIB if written else None,
+        "conn_min": min(rates), "conn_median": statistics.median(rates),
+        "conn_max": max(rates), "jain": jain,
+        "gap_max_s": max(gaps), "zero_seconds": sum(1 for x in totals if x == 0),
+        "silent_half": silent, "not_connected_5s": late,
+        "retransmits": retrans, "timeouts": rto, "resent_mib": resent / MIB,
+        "drops_requestor": drops.get("dialer"),
+        "drops_vm": drops.get("listener"),
+        "cpu_requestor_s_gib": per_gib(cpu_s("dialer")),
+        "cpu_vm_s_gib": per_gib(cpu_s("listener")),
+        "busiest_requestor": (cpu.get("dialer") or {}).get("busiest_thread"),
+        "busiest_vm": (cpu.get("listener") or {}).get("busiest_thread"),
+        "peak_requestor_mib": peak("dialer"),
+        "arriving_max_req": req_path.get("arriving_max"),
+        "arriving_max_vm": vm_path.get("arriving_max"),
+        "sending_max_req": req_path.get("sending_max"),
+        "sending_max_vm": vm_path.get("sending_max"),
+        "over_soft_max": (sum(p.get("over_soft_max") or 0 for p in (req_path, vm_path))
+                          if req_path or vm_path else None),
+        "queue_drops_req": sum(l.get("dropped") or 0 for l in
+                               (router.get("dialer") or {}).get("lanes") or [])
+        if lanes else None,
+        "queue_drops_vm": sum(l.get("dropped") or 0 for l in
+                              (router.get("listener") or {}).get("lanes") or [])
+        if lanes else None,
+        "complete": bool(v.get("complete")),
+        "error": v.get("error"),
+    }
+
+
+def fmt(xs, digits=3):
+    xs = [x for x in xs if isinstance(x, (int, float)) and not isinstance(x, bool)]
+    if not xs:
+        return "-"
+    m, lo, hi = statistics.median(xs), min(xs), max(xs)
+
+    def r(x):
+        if x == int(x) and abs(x) >= 1:
+            return f"{int(x)}"
+        return f"{x:.{digits}g}" if abs(x) < 1000 else f"{x:.0f}"
+
+    return r(m) if lo == hi else f"{r(m)} ({r(lo)}-{r(hi)})"
+
+
+ROW_ORDER = {"old": 0, "old-tx": 1, "old-udp": 2, "old-log": 3,
+             "shipped": 4, "proposed": 5}
+
+
+def summarize(results, out):
+    text = summary_text(results)
+    (out / "summary.md").write_text(text)
+    print(text)
+
+
+def summary_text(results):
+    """Two tables, rates and fairness, then losses and cost; a row per
+    row, direction and connection count."""
+    groups = {}
+    for v in results:
+        groups.setdefault((v["row"], v["direction_wanted"], v["conns_wanted"]),
+                          []).append(figures(v))
+    base = {}
+    for (row, d, n), fs in groups.items():
+        if n == 1:
+            base[(row, d)] = statistics.median(
+                [f.get("total", 0.0) for f in fs])
+    keys = sorted(groups, key=lambda k: (k[1], ROW_ORDER.get(k[0], 9), k[2]))
+    rate = ["| direction | row | conns | runs | complete | total MiB/s | "
+            "vs 1 conn | per conn min | median | max | Jain | longest gap s | "
+            "zero s | silent 2nd half | not up in 5 s |",
+            "|" + "---|" * 15]
+    cost = ["| direction | row | conns | written MiB/s | retransmits | "
+            "timeouts | resent MiB | socket drops req / VM | CPU s/GiB req / "
+            "VM | busiest thread req / VM | peak MiB req |",
+            "|" + "---|" * 11]
+    for k in keys:
+        row, d, n = k
+        fs = groups[k]
+        ok = [f for f in fs if "total" in f]
+        col = lambda name: [f.get(name) for f in ok]  # noqa: E731
+        ratio = "-"
+        b = base.get((row, d))
+        if b:
+            ratio = fmt([t / b for t in col("total")], 2)
+        rate.append(
+            f"| {d} | {row} | {n} | {len(fs)} | "
+            f"{sum(1 for f in fs if f['complete'])} | {fmt(col('total'))} | "
+            f"{ratio} | {fmt(col('conn_min'))} | {fmt(col('conn_median'))} | "
+            f"{fmt(col('conn_max'))} | {fmt(col('jain'), 2)} | "
+            f"{fmt(col('gap_max_s'), 2)} | {fmt(col('zero_seconds'))} | "
+            f"{fmt(col('silent_half'))} | {fmt(col('not_connected_5s'))} |")
+        cost.append(
+            f"| {d} | {row} | {n} | {fmt(col('written'))} | "
+            f"{fmt(col('retransmits'))} | "
+            f"{fmt(col('timeouts'))} | {fmt(col('resent_mib'))} | "
+            f"{fmt(col('drops_requestor'))} / {fmt(col('drops_vm'))} | "
+            f"{fmt(col('cpu_requestor_s_gib'))} / {fmt(col('cpu_vm_s_gib'))} | "
+            f"{fmt(col('busiest_requestor'), 2)} / "
+            f"{fmt(col('busiest_vm'), 2)} | "
+            f"{fmt(col('peak_requestor_mib'))} |")
+    where = ["| direction | row | conns | waiting to reach the stack, most, "
+             "req / VM | send tasks, most, req / VM | packets over the soft "
+             "maximum | stream-drop queue drops req / VM |", "|" + "---|" * 7]
+    for k in keys:
+        row, d, n = k
+        ok = [f for f in groups[k] if "total" in f]
+        col = lambda name: [f.get(name) for f in ok]  # noqa: E731
+        where.append(
+            f"| {d} | {row} | {n} | {fmt(col('arriving_max_req'))} / "
+            f"{fmt(col('arriving_max_vm'))} | {fmt(col('sending_max_req'))} / "
+            f"{fmt(col('sending_max_vm'))} | {fmt(col('over_soft_max'))} | "
+            f"{fmt(col('queue_drops_req'))} / {fmt(col('queue_drops_vm'))} |")
+    errors = sorted({(k[0], k[1], k[2], f["error"]) for k, fs in groups.items()
+                     for f in fs if f.get("error")})
+    text = ("\n".join(rate) + "\n\n" + "\n".join(cost) + "\n\n"
+            + "\n".join(where) + "\n")
+    if errors:
+        text += "\nErrors:\n\n" + "\n".join(
+            f"* {r}/{d}/{n}: {e}" for r, d, n, e in errors) + "\n"
+    return text
+
+
+def main():
+    ap = argparse.ArgumentParser(
+        description=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--ya-relay-measure")
+    ap.add_argument("--shipped", help="smoltcp-experiments as the lock file pins")
+    ap.add_argument("--proposed", help="smoltcp-experiments, build smol")
+    ap.add_argument("--out", required=True, type=Path)
+    ap.add_argument("--runs", type=int, default=3)
+    ap.add_argument("--duration", default="30s")
+    ap.add_argument("--conns", default="1,2,5,10,20")
+    ap.add_argument("--directions", default="upload,download")
+    ap.add_argument("--rows", default="old,shipped,proposed")
+    ap.add_argument("--budget", default="4MiB",
+                    help="the proposed row's budget per pair (the path's "
+                    "rate times its round trip plus its queue)")
+    ap.add_argument("--old-tx-buffer", default="4MiB",
+                    help="the old-tx row's send buffer")
+    ap.add_argument("--old-udp-buffer", default="4MiB",
+                    help="the old-udp row's UDP socket buffers (both nodes)")
+    ap.add_argument("--cpus", default="0,2,4,6,8,10,12,14")
+    ap.add_argument("--port-base", type=int, default=47470,
+                    help="the ya-relay server's UDP port")
+    for role in ("dialer", "listener", "server"):
+        ap.add_argument(f"--wrap-{role}", default="",
+                        help=f"prefix of the {role}'s command")
+        ap.add_argument(f"--{role}-ip", default="127.0.0.1")
+    ap.add_argument("--summarize", action="store_true",
+                    help="only summarize OUT/results.jsonl")
+    a = ap.parse_args()
+    a.out.mkdir(parents=True, exist_ok=True)
+    res_file = a.out / "results.jsonl"
+    if a.summarize:
+        summarize([json.loads(x) for x in res_file.read_text().splitlines()],
+                  a.out)
+        return
+    rows = a.rows.split(",")
+    for r in rows:
+        if r not in ROW_ORDER:
+            sys.exit(f"unknown row {r}")
+        need = {"old": "ya_relay_measure", "old-tx": "ya_relay_measure",
+                "old-udp": "ya_relay_measure", "old-log": "ya_relay_measure",
+                "shipped": "shipped",
+                "proposed": "proposed"}[r]
+        if not getattr(a, need):
+            sys.exit(f"row {r} needs --{need.replace('_', '-')}")
+    conns = [int(x) for x in a.conns.split(",")]
+    directions = a.directions.split(",")
+    (a.out / "driver.json").write_text(json.dumps(
+        {**{k: str(x) for k, x in vars(a).items()},
+         "shipped_sets": shipped_sets(),
+         "proposed_sets": proposed_sets(a.budget)}, indent=1) + "\n")
+    with open(res_file, "a") as rf:
+        for i in range(a.runs):
+            for d in directions:
+                for n in conns:
+                    for row in rows:
+                        work = a.out / "work" / f"{row}-{d}-{n}-{i}"
+                        work.mkdir(parents=True, exist_ok=True)
+                        run = run_old if row.startswith("old") else run_new
+                        t0 = time.time()
+                        try:
+                            v = run(a, row, d, n, work)
+                        except Exception as e:  # noqa: BLE001 - a result too
+                            v = {"complete": False, "error": f"driver: {e}"}
+                        v.update({"row": row, "direction_wanted": d,
+                                  "conns_wanted": n, "index": i,
+                                  "wall_s": round(time.time() - t0, 1)})
+                        rf.write(json.dumps(v) + "\n")
+                        rf.flush()
+                        f = figures(v)
+                        print(f"{row}/{d}/{n} run {i}: "
+                              f"{fmt([f.get('total')])} MiB/s, "
+                              f"Jain {fmt([f.get('jain')], 2)}, "
+                              f"gap {fmt([f.get('gap_max_s')], 2)} s, "
+                              f"complete {f['complete']}, "
+                              f"{v['wall_s']} s", file=sys.stderr, flush=True)
+    summarize([json.loads(x) for x in res_file.read_text().splitlines()],
+              a.out)
+
+
+if __name__ == "__main__":
+    os.umask(0o022)
+    main()

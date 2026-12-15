@@ -37,9 +37,11 @@ use tokio::{
 };
 
 use crate::{
+    carrier::{self, NodeShared, TAG_CARRIER, TAG_OVERSIZED},
     link::{self, Queue},
     raw,
     report::{self, CpuMeter, SideResult},
+    routed,
     spec::{Carrier, Direction, MAX_REQUEST, Requests, RunSpec},
     stack::{self, Role},
 };
@@ -248,6 +250,11 @@ type DataStream = (u8, usize, SendStream, RecvStream);
 #[derive(Default)]
 struct Router {
     current: Mutex<Option<(u64, mpsc::Sender<DataStream>)>>,
+    /// The listener's endpoint (for the router carrier).
+    endpoint: Option<Endpoint>,
+    /// The carriers of the current run of the router carrier, which take
+    /// its carrier streams.
+    carrier: Mutex<Option<Arc<NodeShared>>>,
     /// Told when a run ends (whether it completed at both ends) and on
     /// which connection, with `--runs`.
     ended: Option<mpsc::UnboundedSender<(bool, Connection)>>,
@@ -282,6 +289,7 @@ pub async fn listen(
     let (ended_tx, mut ended_rx) = mpsc::unbounded_channel();
     let router = Arc::new(Router {
         ended: runs.map(|_| ended_tx),
+        endpoint: Some(ep.clone()),
         ..Router::default()
     });
     let accept = async {
@@ -301,7 +309,7 @@ pub async fn listen(
             let conn = inc.connection().clone();
             tokio::spawn(async move {
                 let (send, recv) = inc.into_streams();
-                if let Err(e) = serve_stream(&router, &conn, send, recv).await {
+                if let Err(e) = serve_stream(&router, &conn, peer, send, recv).await {
                     tracing::warn!(%peer, "{e:#}");
                 }
             });
@@ -362,13 +370,19 @@ pub async fn listen(
 async fn serve_stream(
     router: &Router,
     conn: &Connection,
+    from: NodeId,
     send: SendStream,
     mut recv: RecvStream,
 ) -> anyhow::Result<()> {
     let mut tag = [0u8; 1];
     tokio::time::timeout(STEP_TIMEOUT, recv.read_exact(&mut tag)).await??;
     match tag[0] {
-        TAG_CONTROL => serve_run(router, conn, send, recv).await,
+        TAG_CONTROL => serve_run(router, conn, from, send, recv).await,
+        TAG_CARRIER | TAG_OVERSIZED => {
+            let node = router.carrier.lock().expect("poisoned").clone();
+            let node = node.ok_or_else(|| anyhow!("a carrier stream without a run"))?;
+            carrier::accept_tagged(&node, from, conn, tag[0], send, recv).await
+        }
         TAG_PACKETS | TAG_RAW => {
             let mut head = [0u8; 12];
             tokio::time::timeout(STEP_TIMEOUT, recv.read_exact(&mut head)).await??;
@@ -479,6 +493,7 @@ async fn request(
 async fn serve_run(
     router: &Router,
     conn: &Connection,
+    from: NodeId,
     mut send: SendStream,
     recv: RecvStream,
 ) -> anyhow::Result<()> {
@@ -508,6 +523,26 @@ async fn serve_run(
         write_msg(&mut send, &Msg::Error("busy".into())).await?;
         bail!("refused run: busy");
     }
+    let ep = router.endpoint.as_ref().context("no endpoint")?;
+    // The router carrier's stack listens from before the run is accepted.
+    let prepared = match spec.carrier {
+        Carrier::Router => {
+            let p = routed::Prepared::new(&spec, 1, ep, conn, [from, ep.node_id()], false);
+            match p {
+                Ok(p) => {
+                    *router.carrier.lock().expect("poisoned") = Some(p.shared());
+                    Some(p)
+                }
+                Err(e) => {
+                    *router.current.lock().expect("poisoned") = None;
+                    let e = format!("{e:#}");
+                    write_msg(&mut send, &Msg::Error(e.clone())).await?;
+                    bail!("refused run: {e}");
+                }
+            }
+        }
+        _ => None,
+    };
     let result = async {
         write_msg(&mut send, &Msg::Ok).await?;
         eprintln!(
@@ -520,7 +555,8 @@ async fn serve_run(
             Role::Listener,
             sends,
             rx,
-            None,
+            (ep, None),
+            prepared,
             conn,
             (&mut send, &mut lines),
         )
@@ -535,6 +571,7 @@ async fn serve_run(
     }
     .await;
     *router.current.lock().expect("poisoned") = None;
+    *router.carrier.lock().expect("poisoned") = None;
     // Tell the dialer this end is free for the next run.
     let _ = write_msg(&mut send, &Msg::Ok).await;
     let _ = send.finish();
@@ -545,26 +582,33 @@ async fn serve_run(
 }
 
 /// One end's part of a run once both ends agreed on `spec`: sets up the
-/// carrier or the raw streams (opening them on `conn` at the dialer, taking
-/// them from `incoming` at the listener), runs the workload, then exchanges
-/// the results over the control stream. Returns this end's and the peer's
-/// results.
+/// carrier or the raw streams (opening them on `conn` at the dialer, which
+/// gives the peer's ID in `ep`, taking them from `incoming` at the
+/// listener), runs the workload, then exchanges the results over the
+/// control stream. The router carrier's end is `prepared`. Returns this
+/// end's and the peer's results.
+#[allow(clippy::too_many_arguments)]
 async fn run_side(
     spec: &RunSpec,
     role: Role,
     sends: bool,
     mut incoming: mpsc::Receiver<DataStream>,
-    open: Option<(&Endpoint, NodeId)>,
+    ep: (&Endpoint, Option<NodeId>),
+    prepared: Option<routed::Prepared>,
     conn: &Connection,
     control: (&mut SendStream, &mut BufReader<RecvStream>),
 ) -> anyhow::Result<(SideResult, SideResult)> {
     let (control, lines) = control;
+    let open = ep.1.map(|to| (ep.0, to));
+    let ports = udp_ports(ep.0);
+    let drops0 = report::udp_drops(&ports);
     let clock = Instant::now();
     let cpu = CpuMeter::start();
     let quic0 = quic_snapshot(conn);
     // The data streams of this run (none with requests only).
     let wanted = match spec.carrier {
         _ if spec.connections == 0 => 0,
+        Carrier::Router => 0,
         Carrier::Stream => 1,
         _ => spec.connections,
     };
@@ -616,6 +660,26 @@ async fn run_side(
             };
             (r, None)
         }
+        Carrier::Router => {
+            let p = prepared.context("the router carrier is not prepared")?;
+            let mut running = p.start();
+            let late = running.wait_done().await;
+            let cpu = cpu.read();
+            // Stop when both ends are done (the peer may still wait for
+            // this end's acknowledgements), or the peer gave up.
+            write_msg(control, &Msg::Ok).await?;
+            let peer = tokio::time::timeout(GRACE, read_msg(lines)).await;
+            let mut r = running.stop().await;
+            r.cpu = cpu;
+            if let Some(e) = late {
+                r.error.get_or_insert(e);
+            }
+            if !matches!(peer, Ok(Ok(Msg::Ok))) {
+                r.error
+                    .get_or_insert_with(|| "the peer did not finish".into());
+            }
+            (r, None)
+        }
         Carrier::Raw => {
             let r = tokio::time::timeout(deadline, raw::run(spec, streams, sends, clock)).await;
             let mut r = r.unwrap_or_else(|_| SideResult {
@@ -664,6 +728,9 @@ async fn run_side(
     }
     local.quic = Some(quic_delta(&quic0, &quic_snapshot(conn)));
     local.memory = report::memory();
+    local.socket_drops = report::udp_drops(&ports)
+        .zip(drops0)
+        .map(|(a, b)| a.saturating_sub(b));
     let result = finish(local, control, lines).await;
     // Both ends are done (or one gave up): stop the stack, which finishes
     // the carrier stream.
@@ -676,6 +743,20 @@ async fn run_side(
         reader.abort();
     }
     result
+}
+
+/// The local UDP ports of `ep` (its direct addresses).
+fn udp_ports(ep: &Endpoint) -> Vec<u16> {
+    let mut v: Vec<u16> = ep
+        .local_record()
+        .record()
+        .direct_addrs
+        .iter()
+        .map(|a| a.port())
+        .collect();
+    v.sort_unstable();
+    v.dedup();
+    v
 }
 
 /// Sends this end's result and reads the peer's.
@@ -1003,6 +1084,20 @@ async fn dial_run(
     to: NodeId,
     spec: &RunSpec,
 ) -> anyhow::Result<(SideResult, SideResult)> {
+    // The router carrier: this end's carriers take the listener's streams
+    // and datagrams from now; the listener learns this end's IP MTU.
+    let mut spec = spec.clone();
+    let prepared = match spec.carrier {
+        Carrier::Router => {
+            let p = routed::Prepared::new(&spec, 0, ep, conn, [ep.node_id(), to], true)?;
+            if let Some(r) = &mut spec.router {
+                r.mtu = Some(p.mtu());
+            }
+            Some(p)
+        }
+        _ => None,
+    };
+    let spec = &spec;
     let (mut send, recv) = conn.open_bi(ep.node_id(), to).await?;
     send.write_all(&[TAG_CONTROL]).await?;
     write_msg(&mut send, &Msg::Spec(spec.clone())).await?;
@@ -1019,7 +1114,8 @@ async fn dial_run(
         Role::Dialer,
         sends,
         incoming,
-        Some((ep, to)),
+        (ep, Some(to)),
+        prepared,
         conn,
         (&mut send, &mut lines),
     )

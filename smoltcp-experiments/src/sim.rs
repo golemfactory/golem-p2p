@@ -137,13 +137,13 @@ const NOT_FINISHED: &str = "did not finish before the deadline";
 
 /// One TCP connection of the run.
 #[derive(Debug, Clone)]
-struct Planned {
+pub(crate) struct Planned {
     slot: usize,
     transfer: usize,
     index: usize,
     client: usize,
     server: usize,
-    client_port: u16,
+    pub(crate) client_port: u16,
     server_port: u16,
     lane: u32,
 }
@@ -155,7 +155,7 @@ struct Planned {
 const SERVER_PORT: u16 = 5001;
 const CLIENT_PORT: u16 = 20000;
 
-fn plan(sc: &Scenario) -> anyhow::Result<(Vec<Planned>, Vec<Vec<ConnPlan>>)> {
+pub(crate) fn plan(sc: &Scenario) -> anyhow::Result<(Vec<Planned>, Vec<Vec<ConnPlan>>)> {
     let total: usize = sc.transfers.iter().map(|t| t.connections).sum();
     let kernel = (0..sc.nodes.len()).any(|i| sc.tcp_of(i).stack == TcpStack::Kernel);
     let client_base = if kernel && total < 40_000 {
