@@ -23,7 +23,8 @@
 //!   counted.
 //! * `datagram-drop`: the same datagrams without waiting: a packet that
 //!   finds the queue limit's number of packets handed to QUIC and not yet
-//!   sent is dropped, and the stack is never refused.
+//!   sent, or no room for itself in QUIC's datagram send buffer, is
+//!   dropped, and the stack is never refused.
 //!
 //! The datagram carriers sample their counters every millisecond, for the
 //! time packets wait in the carrier and in QUIC's datagram send buffer

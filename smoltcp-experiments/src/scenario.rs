@@ -324,9 +324,11 @@ impl Tcp {
         }
         self.ack_delay()?;
         self.poll_tick()?;
+        // A kernel node has its own recovery and ignores them (so that a
+        // smoltcp node of the same run can use them).
         if self.sack_recovery || self.min_rto.is_some() {
             ensure!(
-                crate::router::SMOLTCP_PATCHED && self.stack == TcpStack::V014,
+                crate::router::SMOLTCP_PATCHED && self.stack != TcpStack::V081,
                 "tcp.sack-recovery and tcp.min-rto need smoltcp 0.14 with the SACK-recovery \
                  patch (a build made as smoltcp-experiments/patches/README.md says)"
             );
@@ -768,9 +770,25 @@ pub struct Transfer {
     pub request: usize,
     #[serde(default = "default_small")]
     pub response: usize,
+    /// Bulk: the most the receiving application reads, per second
+    /// (`"200mbit"`; a slow reader). Kernel receivers only. Default: as
+    /// fast as data comes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_rate: Option<String>,
 }
 
 impl Transfer {
+    /// `read-rate` in bytes per second, if set.
+    pub fn read_rate(&self) -> anyhow::Result<Option<u64>> {
+        let Some(r) = &self.read_rate else {
+            return Ok(None);
+        };
+        match units::parse_rate(r).map_err(anyhow::Error::msg)? {
+            units::Rate::Bps(b) => Ok(Some((b / 8).max(1))),
+            units::Rate::Unlimited => Ok(None),
+        }
+    }
+
     pub fn label(&self) -> String {
         self.name
             .clone()

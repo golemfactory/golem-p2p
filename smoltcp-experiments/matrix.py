@@ -4,9 +4,10 @@ docs/smoltcp-versions.md.
 
     matrix.py cells TABLE
         prints the cells of a table (A, B, Bs, C, D, E, F, G; VA to VG, VBW,
-        VM, VS, VT, VAF and VFX of docs/smoltcp-versions.md; KC, KD, K1 to
-        K8 and K3L of docs/kernel-tcp-over-quic.md; DR, DW, DM, DT, DB, DL,
-        DX, DS, DA, DZ, DO and DY of docs/datagram-carrier.md), one per line:
+        VM, VS, VT, VAF and VFX of docs/smoltcp-versions.md; KD, KC, KS,
+        K1 to K8, K3L and K5X of docs/kernel-tcp-over-quic.md; DR, DW, DM,
+        DT, DB, DL, DX, DS, DA, DZ, DO and DY of docs/datagram-carrier.md),
+        one per line:
         `ID|BUILD|ARGUMENTS`, and for a kernel cell `|NAMESPACE SETTINGS`
     matrix.py run TABLE RESULTS [--repeat 3] [--cpus 0,2,4] --bin BUILD=PATH ...
         runs the cells one at a time, from the repository root, appending
@@ -20,8 +21,9 @@ repository and with large-window QUIC (docs/simulated-network.md, section
 5); `asm32` and `smol` are the patched build with smoltcp variants (32
 assembler segments; also SACK recovery and a settable minimum RTO, the
 `tcp.sack-recovery` and `tcp.min-rto` keys: with
-patches/smoltcp-0.14.0-sack-recovery-2.diff for the D tables, the first
-version of the patch for the earlier ones and for `smolorig`, table DO);
+patches/smoltcp-0.14.0-sack-recovery-2.diff for the D tables and KD, the
+first version of the patch for the earlier ones and for `smolorig`, table
+DO);
 `raw-shipped` and `raw-patched`
 are golem-p2p-sim of the same builds, plain QUIC streams for comparison;
 `timerfix` and `patched-timerfix` are the first two with ya-smoltcp
@@ -548,50 +550,108 @@ def table_k7():
     return out
 
 
-# 16 MiB windows for the kernel: room to send 16 MiB (the send buffer
-# also holds what is in flight) and the receive buffer it has by default
-# (32 MiB here; a window of about half to two thirds of it).
-KD16 = j(KQ, 'rmem=4096,131072,33554432 wmem=4096,16384,67108864')
+def _kpath(size, tql):
+    """Namespace settings for a kernel end sized to the path: a receive
+    buffer of twice the path (the window is about half the buffer with the
+    segments of 1109 to 1448 bytes a TUN device gives) and room to send it
+    (the send buffer also holds the segments in flight, at their memory
+    size)."""
+    b = int(size[:-3]) << 20
+    return f'txqueuelen={tql} rmem=4096,131072,{2 * b} wmem=4096,16384,{4 * b}'
+
+
+# Table KD: one TCP connection with a kernel end, the datagram carrier
+# against the stream carrier. smoltcp ends: `a` as it is (0.14, `cc =
+# none`, build `patched`) and `c`, "chosen" in docs/datagram-carrier.md
+# (32 assembler segments and the SACK-recovery patch, build `smol`).
+# Buffers: `path` (both ends sized to the path) or `kdef` (the kernel's
+# defaults; smoltcp 32 MiB). Large QUIC windows; QUIC's Cubic and a TUN
+# queue of 10000 packets unless a cell says otherwise.
+KDNETS = {'1g-r36': ('36', L1G), '1g-r90': ('90', L1G), '1g-r150': ('150', L1G),
+          '100m-r90': ('90', '--set network.rate=100mbit --set network.queue=4MiB')}
+KDPATH = {'1g-r36': '9MiB', '1g-r90': '15MiB', '1g-r150': '22MiB', '100m-r90': '6MiB'}
+KDPAIRS = {'k2k': ('patched', '--set tcp.stack=kernel'),
+           'a2k': ('patched', '--set node.1.tcp-stack=kernel'),
+           'k2a': ('patched', '--set node.0.tcp-stack=kernel'),
+           'c2k': ('smol', '--set node.1.tcp-stack=kernel --set tcp.sack-recovery=true'),
+           'k2c': ('smol', '--set node.0.tcp-stack=kernel --set tcp.sack-recovery=true')}
+KDCARS = {'stream': '', 'dgram': '--set carrier.kind=datagram'}
+
+
+def _kdcell(cid, car, pair, buf, net, *extra, tql=10000):
+    rtt, link = KDNETS[net]
+    build, pa = KDPAIRS[pair]
+    smol_buf = KDPATH[net] if buf == 'path' else '32MiB'
+    ns = _kpath(KDPATH[net], tql) if buf == 'path' else f'txqueuelen={tql}'
+    return (cid, build, j(PAIR, f'--set network.delay={DDELAY[rtt]}', link, LARGE32, KDCARS[car],
+                          f'--set tcp.buffer={smol_buf}', '--set run.series=true', pa, *extra), ns)
 
 
 def table_kd():
-    """One connection, the datagram carrier against the stream: each pair
-    of stacks, no loss, 0.1 and 1 %, QUIC's Cubic and BBR, default and
-    16 MiB windows, 1 Gbit/s at 36 and 90 ms and the unlimited link at
-    90 ms. Then datagrams that are dropped rather than wait (k2k and s2k),
-    the stream at the datagram carrier's MTU (k2k), and smoltcp at both
-    ends on datagrams (16 MiB)."""
-    wins = {'def': ('shipped', '--set tcp.buffer=1250000', KQ),
-            'w16': ('patched', j(LARGE16, '--set tcp.buffer=16MiB'), KD16)}
-    nets = [('1g-r36', j('--set network.delay=18ms', L1G)), ('1g-r90', j('--set network.delay=45ms', L1G)),
-            ('unl-r90', j('--set network.delay=45ms', UNL))]
-    cars = {'dgram': '--set carrier.kind=datagram --set tcp.cc=cubic', 'stream': '',
-            'ddrop64': '--set carrier.kind=datagram-drop --set carrier.queue=64p --set tcp.cc=cubic',
-            'ddrop1024': '--set carrier.kind=datagram-drop --set carrier.queue=1024p --set tcp.cc=cubic',
-            'mtu1161': '--set tcp.mtu=1161'}
-    dirs = dict(KDIRS, s2s='')
+    """One TCP connection with the kernel at one or both ends: the
+    datagram carrier against the stream on a clean path (four links, two
+    buffer sizes); back-pressure towards a kernel sender (TUN queue
+    length, dropping instead of waiting); a slow reading application;
+    random loss (secondary); a few cells with QUIC's BBR (reference); a
+    slow reader below TCP (the receiving carrier)."""
+    out = []
+    for net in KDNETS:
+        for buf in ['path', 'kdef']:
+            for car, pairs in [('dgram', ['k2k', 'c2k', 'k2c', 'a2k', 'k2a']), ('stream', ['k2k', 'a2k', 'k2a'])]:
+                for pair in pairs:
+                    out.append(_kdcell(f'KD-{car}-{pair}-{buf}-{net}', car, pair, buf, net))
+    # Back-pressure towards a kernel sender: the TUN queue's length
+    # (10000 in the cells above), the carrier dropping instead of waiting,
+    # QUIC's datagram send buffer at 256 KiB.
+    drop = '--set carrier.kind=datagram-drop --set carrier.queue='
+    sb = '--set quic.datagram-send-buffer=256KiB'
+    for net in ['1g-r36', '1g-r90', '100m-r90']:
+        for mode, car, extra, tql in [('wait-tql500', 'dgram', '', 500),
+                                      ('wait-tql1000', 'dgram', '', 1000),
+                                      ('wait-sb256k-tql1000', 'dgram', sb, 1000),
+                                      ('wait-sb256k-tql10000', 'dgram', sb, 10000),
+                                      ('drop64-tql1000', 'dgram', drop + '64p', 1000),
+                                      ('drop1024-tql1000', 'dgram', drop + '1024p', 1000),
+                                      ('drop64-tql10000', 'dgram', drop + '64p', 10000),
+                                      ('drop1024-tql10000', 'dgram', drop + '1024p', 10000),
+                                      ('drop8192-tql10000', 'dgram', drop + '8192p', 10000),
+                                      ('stream-tql500', 'stream', '', 500),
+                                      ('stream-tql1000', 'stream', '', 1000)]:
+            out.append(_kdcell(f'KD-bp-{mode}-{net}', car, 'k2k', 'path', net, extra, tql=tql))
+    for net in ['1g-r36', '1g-r90']:
+        for car, pair in [('dgram', 'k2k'), ('dgram', 'c2k'), ('stream', 'k2k'), ('stream', 'a2k')]:
+            out.append(_kdcell(f'KD-read-{car}-{pair}-{net}', car, pair, 'path', net,
+                               '--set transfer.0.read-rate=200mbit'))
+    for net in ['1g-r36', '1g-r90']:
+        for loss in ['0.1', '1']:
+            for car, pair in [('dgram', 'k2k'), ('dgram', 'c2k'), ('dgram', 'k2c'), ('stream', 'k2k')]:
+                out.append(_kdcell(f'KD-loss-{car}-{pair}-qcubic-{net}-l{loss}', car, pair, 'path', net,
+                                   f'--set network.loss={loss}%'))
+        for car, pair in [('dgram', 'k2k'), ('dgram', 'c2k'), ('stream', 'k2k')]:
+            out.append(_kdcell(f'KD-loss-{car}-{pair}-qbbr-{net}-l0.1', car, pair, 'path', net,
+                               '--set network.loss=0.1%', '--set quic.cc=bbr'))
+    for car, buf, net in [('dgram', 'path', '1g-r36'), ('dgram', 'path', '1g-r90'), ('dgram', 'kdef', '1g-r90'),
+                          ('stream', 'path', '1g-r90')]:
+        out.append(_kdcell(f'KD-bbr-{car}-k2k-{buf}-{net}', car, 'k2k', buf, net, '--set quic.cc=bbr'))
+    # A slow reader below TCP: the receiving carrier takes datagrams from
+    # QUIC no faster than this (docs/datagram-carrier.md, table DB).
+    for rr, pairs in [('200mbit', ['k2k', 'c2k', 'k2c']), ('500mbit', ['k2k'])]:
+        for pair in pairs:
+            out.append(_kdcell(f'KD-cread{rr[:-4]}-dgram-{pair}-1g-r36', 'dgram', pair, 'path', '1g-r36',
+                               f'--set carrier.read-rate={rr}'))
+    return out
 
-    def cells(car, ds, ws, ns):
-        out = []
-        for d in ds:
-            for w in ws:
-                build, wa, kns = wins[w]
-                for net, na in [n for n in nets if n[0] in ns]:
-                    for loss in ['0', '0.1', '1']:
-                        for q in ['cubic', 'bbr']:
-                            cell = (f'KD-{car}-{d}-{w}-{net}-q{q}-l{loss}', build,
-                                    j(PAIR, na, f'--set network.loss={loss}%' if loss != '0' else '', wa,
-                                      f'--set quic.cc={q}', cars[car], dirs[d]))
-                            out.append(cell + (kns,) if d != 's2s' else cell)
-        return out
 
-    allnets = [n for n, _ in nets]
-    return (cells('dgram', ['k2k', 's2k', 'k2s'], ['def', 'w16'], allnets)
-            + cells('stream', ['k2k', 's2k', 'k2s'], ['def', 'w16'], allnets)
-            + cells('ddrop64', ['k2k', 's2k'], ['w16'], ['1g-r90'])
-            + cells('ddrop1024', ['k2k'], ['w16'], ['1g-r90'])
-            + cells('mtu1161', ['k2k'], ['w16'], ['1g-r90', 'unl-r90'])
-            + cells('dgram', ['s2s'], ['w16'], allnets))
+def table_k5x():
+    """The cells of K5 beside the chain: the VM's VPN MTU (1220) and
+    `win` with the VM's send buffer raised."""
+    return [c for c in table_k5() if c[0].startswith(('K5-ship1220-', 'K5-winwmem-'))]
+
+
+def table_ks():
+    """A spot check of K1, K2 and K5 with later builds."""
+    want = ['K1-k2k-large-kbig-1g-r90', 'K2-k2k-large-qbbr-r36-l0.1', 'K5-ship-down-r36']
+    return [c for t in (table_k1, table_k2, table_k5) for c in t() if c[0] in want]
 
 
 def table_k8():
@@ -784,6 +844,7 @@ TABLES = {'A': table_a, 'B': table_b, 'Bs': table_bs, 'C': table_c, 'D': table_d
           'VAF': table_vaf, 'VFX': table_vfx, 'VBW': table_vbw,
           'KC': table_kc, 'K1': table_k1, 'K2': table_k2, 'K3': table_k3, 'K3L': table_k3l, 'K4': table_k4,
           'K5': table_k5, 'K6': table_k6, 'K7': table_k7, 'K8': table_k8, 'KD': table_kd,
+          'K5X': table_k5x, 'KS': table_ks,
           'DR': table_dr, 'DW': table_dw, 'DM': table_dm, 'DT': table_dt, 'DB': table_db, 'DL': table_dl,
           'DX': table_dx, 'DS': table_ds, 'DA': table_da, 'DZ': table_dz, 'DO': table_do, 'DY': table_dy}
 NETNS = 'smoltcp-experiments/kernel-netns.sh'

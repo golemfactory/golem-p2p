@@ -665,6 +665,8 @@ async fn conn(
 }
 
 const CHUNK: usize = 256 << 10;
+/// How far a slow reader (`read-rate`) may catch up after waiting for data.
+const READ_SLACK: Duration = Duration::from_millis(10);
 
 fn io_error(e: &std::io::Error) -> String {
     match e.kind() {
@@ -767,13 +769,29 @@ async fn work(
             out.done = true;
         }
         Work::Receive => {
-            let mut buf = vec![0u8; CHUNK];
+            // A slow reader reads at most `read_rate` bytes a second, in
+            // reads of at most 1/100 s of it: after each read it waits as
+            // long as the bytes take at that rate. A reader that waited for
+            // data catches up by at most READ_SLACK, so it never reads
+            // faster than the rate for longer than that.
+            let rate = p.read_rate;
+            let chunk = rate.map_or(CHUNK, |r| (r / 100).clamp(1024, CHUNK as u64) as usize);
+            let mut buf = vec![0u8; chunk];
             let mut last: Option<Instant> = None;
+            let mut next_read: Option<Instant> = None;
             loop {
+                if let Some(t) = next_read {
+                    tokio::time::sleep_until(t.into()).await;
+                }
                 let n = s.read(&mut buf).await.map_err(|e| io_error(&e))?;
                 let now = Instant::now();
                 if n == 0 {
                     break;
+                }
+                if let Some(r) = rate {
+                    let floor = now.checked_sub(READ_SLACK).unwrap_or(now);
+                    let from = next_read.map_or(now, |t| t.max(floor));
+                    next_read = Some(from + Duration::from_secs_f64(n as f64 / r as f64));
                 }
                 if sh.open.verify
                     && let Some(at) = spec::mismatch(&buf[..n], out.bytes)

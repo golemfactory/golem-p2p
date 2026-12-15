@@ -151,6 +151,18 @@ fn plan(sc: &Scenario) -> anyhow::Result<(Vec<Planned>, Vec<Vec<ConnPlan>>)> {
         let client = sc.node_index(&t.client).expect("checked");
         let server = sc.node_index(&t.server).expect("checked");
         let amount_total = t.amount.unwrap_or(u64::MAX);
+        // The receiving application's rate limit: kernel receivers only.
+        let read_rate = t.read_rate()?;
+        if read_rate.is_some() {
+            let receiver = match t.direction {
+                Dir::Upload => server,
+                Dir::Download => client,
+            };
+            anyhow::ensure!(
+                t.kind == Kind::Bulk && sc.tcp_of(receiver).stack == TcpStack::Kernel,
+                "transfer.{ti}.read-rate applies to bulk transfers into a kernel node only"
+            );
+        }
         for k in 0..t.connections {
             let slot = conns.len();
             let client_port = u16::try_from(client_base + slot)
@@ -208,6 +220,11 @@ fn plan(sc: &Scenario) -> anyhow::Result<(Vec<Planned>, Vec<Vec<ConnPlan>>)> {
                 start: t.start,
                 end: t.start + t.duration,
                 work: cw,
+                read_rate: if t.direction == Dir::Download {
+                    read_rate
+                } else {
+                    None
+                },
             };
             per_node[server].push(ConnPlan {
                 peer: client,
@@ -216,6 +233,11 @@ fn plan(sc: &Scenario) -> anyhow::Result<(Vec<Planned>, Vec<Vec<ConnPlan>>)> {
                 local_port: server_port,
                 remote_port: client_port,
                 work: sw,
+                read_rate: if t.direction == Dir::Upload {
+                    read_rate
+                } else {
+                    None
+                },
                 ..base.clone()
             });
             per_node[client].push(base);
@@ -1866,6 +1888,29 @@ mod tests {
             assert!(conns[0].client_port >= CLIENT_PORT);
             assert_eq!(conns[1].client_port, conns[0].client_port + 1);
             assert_eq!(per_node[1][0].remote_port, conns[0].client_port);
+        }
+    }
+
+    #[test]
+    fn read_rate_goes_to_the_receiver() {
+        let set = |extra: &[&str]| {
+            let mut s = vec![
+                "transfer.0.read-rate=200mbit".to_string(),
+                "transfer.1.read-rate=8mbit".to_string(),
+            ];
+            s.extend(extra.iter().map(|x| x.to_string()));
+            parse(BOTH_WAYS, &s).unwrap()
+        };
+        // A smoltcp receiver has no slow application.
+        let err = plan(&set(&[])).unwrap_err().to_string();
+        assert!(err.contains("read-rate"), "{err}");
+        if crate::kernel::AVAILABLE {
+            let (_, per_node) = plan(&set(&["tcp.stack=\"kernel\""])).unwrap();
+            // Upload: b receives; download: a receives.
+            assert_eq!(per_node[1][0].read_rate, Some(25_000_000));
+            assert_eq!(per_node[0][0].read_rate, None);
+            assert_eq!(per_node[0][1].read_rate, Some(1_000_000));
+            assert_eq!(per_node[1][1].read_rate, None);
         }
     }
 

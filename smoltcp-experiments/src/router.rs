@@ -69,6 +69,10 @@ pub struct ConnPlan {
     /// When sending (or requesting) stops, from the start of the run.
     pub end: Duration,
     pub work: Work,
+    /// Receiving bulk data: the most the application reads per second
+    /// (kernel nodes only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub read_rate: Option<u64>,
 }
 
 /// What this end of a connection does.

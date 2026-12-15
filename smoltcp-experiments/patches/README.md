@@ -37,8 +37,8 @@ here. Nothing here is used by a normal build.
   lost retransmission of the first missing segment is resent when data
   sent after it is reported. Nine tests added; applied the same way, on
   the same commit, instead of the first version. The D tables of
-  `matrix.py` use it (build `smol`); table `DO` the first version (build
-  `smolorig`).
+  `matrix.py` and the smoltcp ends called *chosen* in table KD use it
+  (build `smol`); table `DO` the first version (build `smolorig`).
 
 * `add-smoltcp-settings.py TREE`: switches on the settings
   `tcp.sack-recovery` and `tcp.min-rto` of the tool in the copy `TREE`

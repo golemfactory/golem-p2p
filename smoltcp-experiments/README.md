@@ -183,8 +183,11 @@ the first packet either node sends to the other.
   TCP repairs all loss. QUIC's congestion control applies to datagrams too.
 * `datagram-drop`: the same datagrams without waiting. A packet that finds
   `carrier.queue` packets handed to QUIC and not yet sent (64 by default; a
-  byte limit counts packets of the MTU) is dropped, as by a device queue,
-  and the stack is never refused. TCP sees those drops as loss.
+  byte limit counts packets of the MTU), or no room for itself in QUIC's
+  datagram send buffer, is dropped, as by a device queue, and the stack is
+  never refused. TCP sees those drops as loss. With the default send
+  buffer (1 MiB) a limit above about 880 packets of 1 161 bytes is never
+  reached: the full buffer drops first.
 
 Settings of the datagram carriers (`docs/datagram-carrier.md` measures
 them):
@@ -385,8 +388,8 @@ nagle = true
 ack-delay = "10ms"    # or "off"
 # poll-tick = "250ms" # poll on packets and this tick, not smoltcp's timers
 checksums = true
-# sack-recovery = true  # the patched build only (patches/)
-# min-rto = "200ms"     # the patched build only: smoltcp's minimum RTO
+# sack-recovery = true  # the patched build only (patches/); kernel nodes ignore it
+# min-rto = "200ms"     # the patched build only: smoltcp's minimum RTO (ditto)
 
 [carrier]
 kind = "stream"       # "stream", "stream-drop", "datagram", "datagram-drop"
@@ -441,6 +444,8 @@ amount = "256MiB"     # bulk: stop earlier after this much (all connections)
 every = "200ms"       # requests: one request every ...
 request = 100         # ... of this many bytes, answered with
 response = 100        # this many bytes
+# read-rate = "200mbit" # bulk into a kernel node: the receiving application
+                        # reads no faster (a slow reader; TCP's flow control)
 ```
 
 `scenarios/` has examples: `pair.toml` (one upload over one link; its nodes
