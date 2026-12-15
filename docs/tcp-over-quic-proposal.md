@@ -685,8 +685,16 @@ datagrams:
   at the start, and 2 of 13 runs at 36 ms were slower, 63.7 and
   76.5 MiB/s instead of about 106: a stall of some seconds in the middle
   of the transfer, with timeouts in a row. Both were runs that had
-  started without a loss; the cause is not found. Both directions under
-  one budget per pair are not measured.
+  started without a loss. In such runs TCP is the limit and QUIC's
+  congestion window grows unused, to 34 and 52 MiB on a path of about
+  4 MiB (issue #8), while the link's queue stands nearly full. One
+  overflow of the queue is then not contained: thousands of packets are
+  dropped within a second, QUIC's window falls to 3 to 5 MiB, and TCP
+  times out. What sets off the first drops is not in the records; a
+  short pause of the runner would be enough (inferred). Runs that lose
+  data at the start do not show it, because QUIC's window is cut early
+  and limits from then on; all 30 runs on the local machine started that
+  way. Both directions under one budget per pair are not measured.
 * **With a kernel at one end**: one kernel sender at 90 ms is held to 30
   to 35 MiB/s by its 4 MiB send buffer, 4 or 20 reach the link. 20 kernel
   senders overflow the device queue of 10 000 packets: about 24 000
@@ -1109,7 +1117,7 @@ choice of carrier. Items 5 to 9 follow from it.
    and SACK-based loss recovery. And from the two real machines
    (section 3.7): the connection task that does not send while packets
    keep arriving, and iroh's drop of a packet its socket is not ready for.
-   Nothing has been sent yet. The defects are tracked as issues #1 to #7
+   Nothing has been sent yet. The defects are tracked as issues #1 to #8
    of this repository (label `upstream`); the improvements that are not
    defects (loss recovery in smoltcp, slow-start exit on delay, finer
    window updates) are not.

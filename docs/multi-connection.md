@@ -126,11 +126,16 @@ connection, section 5.1; split was not measured with requests.)
   for a reader that never reads, in both arrangements.
 * **Both directions at once carry the link both ways** (measured): 101 to
   107 MiB/s in total at the median, Jain's index 1.00. With one datagram
-  connection each way, 2 of 13 runs at 36 ms were slower, 63.7 and
-  76.5 MiB/s in total: in the middle of the run one direction lost 3 to
-  7 s to successive timeouts; the cause is not found. At 90 ms every one of
-  13 runs lost one direction for 1.1 s to a timeout at the start
-  (section 5.3).
+  connection each way, 2 of 13 runs at 36 ms on the runners were slower,
+  63.7 and 76.5 MiB/s in total: in the middle of the run both links
+  overflowed at once and one direction lost 3 to 7 s to successive
+  timeouts. Both runs had started without a loss; QUIC's congestion window
+  then grew all the time (to 34 and 52 MiB on a path of 4.25 MiB) while
+  TCP's buffer of one path kept the link's queues nearly full. A loss at
+  the start holds QUIC's window near the path instead. What set off the
+  overflow is not recorded. On the local machine all 35 runs lost data at
+  the start and none slowed down. At 90 ms every one of 13 runs lost one
+  direction for 1.1 s to a timeout at the start (section 5.3).
 * **With the kernel at one end** (measured, section 6): one kernel sender at
   90 ms is held to 30 to 35 MiB/s by its 4 MiB send buffer on either
   carrier; four or twenty kernel senders reach the link. Twenty kernel
@@ -217,6 +222,13 @@ sockets are created, at its maximum and at the end. *Peak memory* is the
 process's peak resident set size; both nodes and the simulator are one
 process. Requests are 100 bytes answered with 1000, one every 50 ms; the
 answer time is from the request's write to the answer's last byte.
+
+Every run of the tables also keeps a sample a second of each link
+direction (packets delivered and dropped, the queue), of QUIC on each node
+(congestion window, congestion events, path MTU, round trip, room in the
+datagram send buffer) and of each TCP connection and node (timeouts,
+retransmissions, bytes in flight, segments the carrier refused). The
+merged results leave these samples out; the shards' files keep them.
 
 ### 2.5 Measuring on GitHub's runners
 
@@ -312,9 +324,10 @@ and the rules of the runners, one run at a time on 8 reserved CPUs:
   shared budget (table M4KS), to check that the cells work before a run on
   the runners (whose runs section 6.3 uses);
 * five runs of the datagram cell with one connection each way at 36 ms,
-  for its outlier (section 5.3).
+  for its outlier, and thirty more, built from the same source as the
+  runners' binaries (section 5.3).
 
-None of the 23 local runs was limited (timing error at the 99.9th
+None of the 53 local runs was limited (timing error at the 99.9th
 percentile 3 to 42 µs, busiest thread at most 0.39 of a core).
 
 ### 2.7 A defect of the tool, fixed before these runs
@@ -675,66 +688,126 @@ the datagram connections one timeout each at the start and the stream a
 round trip that grows with N.
 
 One run of three in the datagram cell with one connection each way at
-36 ms was slow: 10 s into the run both directions stalled; one recovered
-after about 2 s, the other after about 7 s and three timeouts in a row of
-1, 2 and 4 s, with 24 MiB resent; its total was 63.7 MiB/s. Five local
-runs of the cell did not repeat it (106 MiB/s, 0 or 1 timeout each). The
-cell therefore ran ten more times per round trip on the runners
-(section 8), with nodes a and b as in 2.1:
+36 ms was slow: about 9 s into the run both directions stalled; one
+recovered after about 2 s, the other after about 7 s and three timeouts in
+a row of 1, 2 and 4 s, with 24 MiB resent; its total was 63.7 MiB/s. Five
+local runs of the cell did not repeat it (106 MiB/s, 0 or 1 timeout each).
+The cell therefore ran ten more times per round trip on the runners
+(section 8) and thirty more times at 36 ms on the local machine, with
+nodes a and b as in 2.1 (the times are when delivery stopped before a
+timeout):
 
-| round trip | total MiB/s | timeouts per run | when, which direction | MiB resent per run |
+| runs | total MiB/s | timeouts per run | when, which direction | MiB resent per run |
 |---|---|---|---|---|
-| 36 ms | 106 (76.5–107) | none in 4 runs, one in 5, three in 1 | the single ones at 1.9 to 2.1 s, b to a, 1.0 s each | 8.3 (0–26.6) |
-| 90 ms | 102 (99.0–106) | one in every run | 2.9 to 3.3 s, a to b in 9 runs, 1.1 s each | 23.8 (18.1–27.0) |
+| runners, 36 ms, 10 | 106 (76.5–107) | none in 4 runs, one in 5, three in 1 | the single ones at 0.9 to 1.1 s, b to a, 1.0 s each | 8.3 (0–26.6) |
+| runners, 90 ms, 10 | 102 (99.0–106) | one in every run | at 1.8 to 2.2 s, a to b in 9 runs, 1.1 s each | 23.8 (18.1–27.0) |
+| local, 36 ms, 30 | 106 (102–107) | none in 15 runs, one in 15 | at 0.9 to 1.0 s, b to a in 14 runs, 1.0 s each | 11.1 (4.4–16.7) |
 
-Measured: the slowdown repeated once, at 36 ms (76.5 MiB/s). Over both
-matrices 2 of 13 runs at 36 ms had it, none of 13 at 90 ms and none of
-5 local runs; the other runs at 36 ms carried 104.7 to 107.8 MiB/s in
-total. At 90 ms a timeout at the start is the rule: every one of the 13
-runs lost one direction for 1.1 s at 2.9 to 3.3 s, and carried 99.0 to
-106 MiB/s in total.
+Measured: the slowdown repeated once on the runners (76.5 MiB/s) and not
+in the 30 local runs. Over all runs at 36 ms, 2 of 13 on the runners had
+it and none of 35 on the local machine; the others carried 101.9 to
+107.8 MiB/s in total. At 90 ms a timeout at the start is the rule: every
+one of the 13 runs lost one direction for 1.1 s from about 2 s, and
+carried 99.0 to 106 MiB/s in total.
 
-What the two slow runs have that the others do not (measured, from the
-per-second rates and the counters):
+**What the slow runs have that the others do not.** Measured, from the
+samples a second (2.4) of the 13 runs at 36 ms on the runners and of the
+30 local runs:
 
-* No sign of a loss at the start: both directions at 53 MiB/s from the
-  second second on, as in the runs that lost nothing at all. Of the other
-  eleven runs at 36 ms, eight lost data in their first seconds (six of
-  them with a timeout at about 2 s, from b to a), and three lost nothing
-  in 20 s.
-* Then, 9 to 11 s into the run, both directions fell in the same second,
-  with 3 872 and 2 503 datagrams dropped at the link's queue (5 888 and
-  4 423 in the first slow run), against at most 1 021 per direction in
-  any other run at 36 ms. Until then the per-second rates show both
-  directions at 50 to 53 MiB/s.
-* Then timeouts in a row from a to b, of 1 and 2 s (1, 2 and 4 s in the
-  first slow run), and one of 1 s from b to a (two in the first); 13.2
-  and 13.5 MiB resent. The direction from a to b lost about 3 s (7 s in
-  the first slow run).
-* Both had the highest timing error among the runs of the cell in their
-  matrix (196 and 157 µs at the 99.9th percentile, against 83 to 158 µs
-  in the other 24 runs), far below the 1 ms limit, with the busiest
-  thread at 0.44 and 0.50 of a core. They ran on a Xeon 8370C and an
-  EPYC 7763; the same 8370C runner ran another run at 36 ms without any
-  loss (105.6 MiB/s).
+* *A start without a loss.* Five of the 13 runs on the runners lost
+  nothing in their first seconds: three lost nothing in 20 s, the two
+  slow runs nothing until 8 and 10 s. The other eight, and all 35 local
+  runs, lost data in their first two seconds.
+* *Without a loss QUIC never limits.* Its congestion window grew the
+  whole time, from 8 to 17 MiB after 2 s to 34 MiB after 10 s in the slow
+  re-run, 52 MiB after 8 s in the first slow run and 19 to 49 MiB after
+  20 s in the three runs without any loss, against a path of 4.25 MiB.
+  After the first second QUIC's datagram buffer refused at most 137
+  segments a second, the TCP senders had their whole buffer of 4.25 MiB
+  in flight, and QUIC's round trip was 77 to 81 ms, the path's 36 ms plus
+  both queues. The link's queues stood at 1.1 to 1.9 MiB of 2 MiB from a
+  to b and at 0.7 to 1.5 MiB from b to a in every second, never empty.
+* *With a loss at the start QUIC limits.* The loss cut QUIC's window in
+  the first two seconds, and after 5 s it stayed at 2.8 to 4.1 MiB, below
+  the path (5.0 to 7.2 MiB at 90 ms, where the path is 7.5 MiB), on the
+  runners and locally alike. QUIC's datagram buffer then refused a median
+  of 37 000 to 98 000 segments a second on at least one node, and at
+  least one direction's queue emptied at times.
+* *The stall.* In the second from 10 to 11 s (the re-run) and from 8 to
+  9 s (the first slow run) both links began to drop, with queues and
+  windows as in the seconds before. In the re-run 2 420 and 1 284
+  datagrams were dropped in that second and 1 441 and 1 188 in the next;
+  in the first slow run the drops went on for five seconds, 451 to 2 868
+  a second in a direction. QUIC counted up to 262 congestion events a
+  second on a node, and its window fell from 26 to 54 MiB to 3 to 5 MiB
+  within two to five seconds. TCP's senders missed their fast
+  retransmits, as in every run, and timed out; the links went on dropping
+  after the first timeouts (until 12 s in the re-run, 13 s in the first
+  slow run), and the next timeouts waited twice and four times as long.
+* *Where the segments were lost.* Only at the link: QUIC's lost packets
+  equal the link's drops, the carrier and QUIC discarded nothing and had
+  nothing too large or left unsent, and in the whole run no datagram
+  waited longer than 227 ms in QUIC's send buffer or 108 ms in the
+  carrier's queue, against timeouts of 1 s and more. So the timeouts
+  fired for segments the link dropped, not for segments waiting behind
+  QUIC's smaller window (inferred from these counters, which are kept
+  for the whole run, not per second).
+* *After the stall* QUIC's window stayed near 3 MiB and grew slowly, as
+  in the runs that lost data at the start. In the re-run QUIC then
+  limited the direction from a to b (50 000 to 62 000 refusals a second)
+  to 42.8 to 47.7 MiB/s until the end, against 52.8 before; directions
+  that QUIC limits in other runs carry as little (42.8 to 45.9 MiB/s in
+  the last seconds of a run at 90 ms). In the first slow run that
+  direction was back at 50 to 52 MiB/s after its last timeout.
+* *The path MTU.* On node a QUIC's black-hole detection lowered the path
+  MTU from 1452 to 1200 during the stall in both slow runs, and it stayed
+  there. The same happened in the starting losses of 8 of the other 24
+  runs on the runners and of 9 of the 30 local runs. Directions whose
+  sending node's MTU fell carried 47.4 to 53.9 MiB/s in those runs, the
+  others 45.8 to 54.3: the carrier's datagrams of 1161 bytes fit the
+  lower MTU (`datagram-carrier.md`, section 6), and the lower MTU does
+  not by itself slow a direction.
 
-What does not set them apart: every timeout in all 26 runs, slow or not,
-followed a third duplicate ACK that brought no fast retransmit (the
-tool's count of missed fast retransmits equals the timeouts in every
-direction of every run), and the receivers' unanswered out-of-order
-segments, 8 475 to 16 570 per direction in the slow runs, reach 12 284 in
-ordinary runs at 90 ms. The missed fast retransmits therefore do not
-explain the slow runs; they are how every timeout here begins.
+Inferred: a loss early in the run is what holds QUIC's window near the
+path; without one nothing does, and TCP's buffer of exactly one path each
+way, with the other direction's ACKs on the same links, keeps the queues
+within 0.1 to 1.3 MiB of overflowing for the whole run. With a window of
+eight to twelve paths QUIC no longer paces either: its pacer releases
+1.25 windows per round trip (read from source). A burst then overflows a
+queue, and as neither TCP (without congestion control) nor QUIC (its
+window still far above the path) slows down, the links keep dropping
+until QUIC's window has come down, for two to five seconds; TCP misses
+its fast retransmits in this and times out. What set off the first drops
+is not in the samples, which are a second apart: with the queue that
+full, a pause of a few milliseconds and the burst after it are enough
+(0.1 MiB is 1.7 ms of the link). The runners' timing is coarser than the
+local machine's (the release error at the 99.9th percentile 83 to 196 µs
+against 5 to 8 µs, the two slow runs the highest of their matrices at 196
+and 157 µs; the largest single delays, 0.9 to 3.0 ms on the runners and
+0.3 to 3.4 ms locally, are alike), and no local run started without a
+loss (0 of 35, against 5 of 13 on the runners); why the start differs is
+not in the records. At the runners' rate of 2 in 13, 30 local runs
+without a slowdown would have a chance of 0.7 %, but as no local run met
+the condition, they say nothing about the software either way.
 
-Inferred, not checked: with own buffers of one path each way only TCP's
-windows limit the data in flight (QUIC's congestion window ended at 20 to
-51 MB in the three runs without a loss, the senders kept their whole
-4.25 MiB in flight), and the link's queues stay close to full (maxima of
-1.3 to 2.0 MiB of 2 MiB in those three runs). A run that passes the start
-without a loss runs at that edge, and in 2 of 5 such runs both directions
-then overflowed at once. What set this off the records do not show: they
-hold no per-second drops and no QUIC state over time. Both directions
-were measured with own buffers only.
+Read from source (the QUIC library, noq-proto 1.6.0, and its connection
+driver, noq 1.6.0): Cubic does not grow the window while the path is
+marked as limited by the application, and a path is marked so only when
+a call to build packets built none without being held back by the window
+or the pacer; the mark is that of the last call. The driver stops after
+20 datagrams without making such a call, and its own comment notes that
+the window then keeps growing. A signal that the window itself was full
+exists, but only the library's BBR uses it. Inferred: with TCP handing
+QUIC a steady stream well below its window, most calls build a packet,
+the path is rarely marked, and the window grows with almost every
+acknowledgement, which RFC 9002 (section 7.8) advises against when the
+window is not fully used. Of the 86 datagram cells of the main tables at
+500 Mbit/s, only this one had QUIC's window above 3.2 paths in a run (up
+to 13 paths); elsewhere the losses of the starting burst keep it down.
+
+Both directions were measured with own buffers only. With one connection
+each way a budget per pair of one path gives each connection the same
+buffer (2.3), so the same would hold there (inferred, not measured).
 
 ### 5.4 Egress order and the starting burst with 20 connections
 
@@ -1052,8 +1125,9 @@ Caveats:
   receiving connections from the handshake (6.3, inferred).
 * Three runs per cell of 20 to 40 s. With one datagram connection each
   way, 2 of 13 runs at 36 ms stalled for a few seconds in the middle of
-  the run for a cause not found, and at 90 ms every run lost one
-  direction for 1.1 s at the start (5.3).
+  the run, after a start without a loss had let QUIC's window grow far
+  beyond the path, and at 90 ms every run lost one direction for 1.1 s
+  at the start (5.3).
 * Not measured: several pairs with several connections each, rates above
   500 Mbit/s, longer paths, random loss, a real network (section 10).
 
@@ -1113,6 +1187,11 @@ Runs after the tables (section 2.5):
   (5.3), so rarer events in other cells may have been missed. The
   starting burst weighs more in the rate from the start than it would in
   longer transfers.
+* How a run starts can depend on the machine: in that cell 5 of 13 runs
+  on the runners started without a loss and none of 35 on the local
+  machine, whose timing is finer (5.3). The slowdown needs such a start,
+  so the local machine could not show whether it comes from the runners
+  or from the software.
 * Residency was read with the system allocator, which maps large zeroed
   buffers fresh. Another allocator could touch or keep pages differently.
   Peak memory is that of the whole process: both nodes, the simulator and
@@ -1136,8 +1215,12 @@ Runs after the tables (section 2.5):
 * The kernel at both ends with several connections.
 * Several slow or stalled readers at once under a shared budget.
 * Both directions at once under a budget per pair (M3B ran with own
-  buffers), and what sets off the stall of 5.3: the records hold no
-  per-second drops and no QUIC state over time.
+  buffers), and what sets off the first drops of the stall of 5.3: the
+  records keep the links and QUIC once a second (2.4), and the first
+  drops fall between two samples.
+* A QUIC window that grows only while it is full (5.3); and a run that
+  starts without a loss on the local machine, to tell whether the stall
+  needs the runners' timing.
 * Rings that grow, pools, returning idle rings, a fair order of sending in
   datagrams, a share rule by demand (section 7), and a receive share that
   counts a connection from its handshake (6.3).
