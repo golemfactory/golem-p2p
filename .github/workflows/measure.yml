@@ -115,7 +115,8 @@ jobs:
     timeout-minutes: 240
     strategy:
       fail-fast: false
-      max-parallel: ${{ inputs.max_parallel }}
+      # Inputs arrive as text; max-parallel needs a number.
+      max-parallel: ${{ fromJSON(inputs.max_parallel) }}
       matrix:
         shard: ${{ fromJSON(needs.plan.outputs.shards) }}
     env:
