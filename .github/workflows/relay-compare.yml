@@ -107,6 +107,12 @@ jobs:
             ya-relay-measure -> target
       - name: Build ya-relay-measure
         run: |
+          # ya-relay-proto's build script needs protoc.
+          if ! command -v protoc > /dev/null; then
+            sudo -n apt-get update -qq
+            sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq protobuf-compiler > /dev/null
+          fi
+          protoc --version
           cd ya-relay-measure
           cargo build --release --locked
           mkdir -p "$RUNNER_TEMP/bin"
