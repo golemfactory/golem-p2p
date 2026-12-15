@@ -34,6 +34,7 @@ use smoltcp_081::{
 
 use crate::{
     link::{FlowGlance, FlowStats, Sniffer},
+    residency::{self, Regions},
     router::{LaneIo, NodePlan, NodeStack, TcpOps, TcpState},
     scenario::{Tcp, TcpStack},
     spec::Cc,
@@ -55,6 +56,7 @@ pub(crate) struct Smol081 {
     /// send as an error of the whole poll), and the first one.
     errors: u64,
     first_error: Option<String>,
+    regions: Regions,
 }
 
 /// A lane: an interface with its device and sockets.
@@ -153,15 +155,19 @@ impl Smol081 {
             sniffer_off: !plan.sniffer,
             errors: 0,
             first_error: None,
+            regions: plan.regions.clone(),
         }
     }
 
-    fn new_socket(&self) -> TcpSocket<'static> {
+    fn new_socket(&self, (rx, tx): (usize, usize)) -> TcpSocket<'static> {
         let t = &self.tcp;
-        let mut s = TcpSocket::new(
-            TcpSocketBuffer::new(vec![0; t.rx()]),
-            TcpSocketBuffer::new(vec![0; t.tx()]),
-        );
+        let rxb = vec![0; rx];
+        let txb = vec![0; tx];
+        self.regions
+            .lock()
+            .expect("poisoned")
+            .extend([residency::region(&rxb), residency::region(&txb)]);
+        let mut s = TcpSocket::new(TcpSocketBuffer::new(rxb), TcpSocketBuffer::new(txb));
         s.set_nagle_enabled(t.nagle);
         s.set_ack_delay(
             t.ack_delay()
@@ -245,8 +251,13 @@ impl NodeStack for Smol081 {
             .map(|d| Duration::from_micros(d.total_micros()))
     }
 
-    fn listen(&mut self, lane: &mut Lane081, port: u16) -> (SocketHandle, Result<(), String>) {
-        let mut s = self.new_socket();
+    fn listen(
+        &mut self,
+        lane: &mut Lane081,
+        port: u16,
+        buffers: (usize, usize),
+    ) -> (SocketHandle, Result<(), String>) {
+        let mut s = self.new_socket(buffers);
         let r = s.listen(port).map_err(|e| e.to_string());
         (lane.iface.add_socket(s), r)
     }
@@ -257,9 +268,10 @@ impl NodeStack for Smol081 {
         peer: std::net::Ipv4Addr,
         remote_port: u16,
         local_port: u16,
+        buffers: (usize, usize),
     ) -> Result<SocketHandle, String> {
         // 0.8.1 connects a socket that is in the interface.
-        let handle = lane.iface.add_socket(self.new_socket());
+        let handle = lane.iface.add_socket(self.new_socket(buffers));
         let (s, cx) = lane.iface.get_socket_and_context::<TcpSocket>(handle);
         let peer = IpAddress::Ipv4(Ipv4Address081(peer.octets()));
         if let Err(e) = s.connect(cx, (peer, remote_port), local_port) {
@@ -271,6 +283,10 @@ impl NodeStack for Smol081 {
 
     fn socket(lane: &mut Lane081, handle: SocketHandle) -> &mut TcpSocket<'static> {
         lane.iface.get_socket::<TcpSocket>(handle)
+    }
+
+    fn regions(&self) -> &Regions {
+        &self.regions
     }
 
     fn flow(&self, lane: &Lane081, peer: [u8; 4], local: u16, remote: u16) -> Option<FlowStats> {
@@ -299,6 +315,7 @@ impl TcpOps for TcpSocket<'static> {
             State081::CloseWait => TcpState::CloseWait,
             State081::FinWait2 => TcpState::FinWait2,
             State081::TimeWait => TcpState::TimeWait,
+            State081::Listen => TcpState::Listen,
             _ => TcpState::Other,
         }
     }

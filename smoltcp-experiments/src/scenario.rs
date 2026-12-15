@@ -188,6 +188,54 @@ pub struct Tcp {
     /// `sack-recovery`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub min_rto: Option<String>,
+    /// How the sockets of a node share buffer memory with the node's other
+    /// sockets to the same peer (`Buffers`); `budget` is the memory of a
+    /// pair, per node and direction.
+    pub buffers: Buffers,
+    #[serde(
+        default,
+        with = "opt_size_str",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub budget: Option<u64>,
+    /// The least a connection may hold under a shared budget, however many
+    /// share it (the VPN's design uses 4 KiB).
+    #[serde(with = "size_str")]
+    pub budget_floor: u64,
+}
+
+/// How the TCP sockets of one node towards one peer use buffer memory.
+/// Written `"own"`, `"split"`, `"shared-send"` and `"shared"`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum Buffers {
+    /// Every socket has its own buffers of `rx-buffer` and `tx-buffer`.
+    #[default]
+    Own,
+    /// The pair's `budget` divided by its number of connections (all
+    /// transfers between the two nodes), fixed when the socket is made.
+    Split,
+    /// Send side shared: every socket's buffers have the budget's size,
+    /// and a connection keeps at most `max(budget-floor, budget / n)` bytes
+    /// in its send buffer, `n` being the pair's connections that have data
+    /// to send or unacknowledged (the rule of the VPN's send budget
+    /// design). Receive buffers are not limited: works with smoltcp as it
+    /// is.
+    SharedSend,
+    /// As `shared-send`, and the receive side shared too: each socket's
+    /// unread data plus its advertised window stay within
+    /// `max(budget-floor, budget / n)`, `n` being the pair's connections
+    /// that received data lately or hold unread data (a connection that
+    /// did not counts as one more). Needs smoltcp with the receive-limit
+    /// patch (`patches/`, `router::SMOLTCP_RECV_LIMIT`).
+    Shared,
+}
+
+impl Buffers {
+    /// Whether the send side is shared.
+    pub fn shares_send(self) -> bool {
+        matches!(self, Self::SharedSend | Self::Shared)
+    }
 }
 
 impl Default for Tcp {
@@ -205,6 +253,9 @@ impl Default for Tcp {
             stack: TcpStack::V014,
             sack_recovery: false,
             min_rto: None,
+            buffers: Buffers::Own,
+            budget: None,
+            budget_floor: 4 << 10,
         }
     }
 }
@@ -339,7 +390,43 @@ impl Tcp {
                 "tcp.min-rto must be 1 ms to 60 s"
             );
         }
+        if self.buffers != Buffers::Own {
+            let b = self
+                .budget
+                .ok_or_else(|| anyhow!("tcp.buffers = {:?} needs tcp.budget", self.buffers))?;
+            ensure!(
+                (1024..=(256 << 20)).contains(&b),
+                "tcp.budget must be 1 KiB to 256 MiB"
+            );
+            ensure!(
+                (1024..=b).contains(&self.budget_floor),
+                "tcp.budget-floor must be 1 KiB to tcp.budget"
+            );
+        }
+        // A kernel node has its own buffers and ignores them.
+        if self.buffers == Buffers::Shared && self.stack != TcpStack::Kernel {
+            ensure!(
+                crate::router::SMOLTCP_RECV_LIMIT && self.stack == TcpStack::V014,
+                "tcp.buffers = \"shared\" needs smoltcp 0.14 with the receive-limit patch \
+                 (a build made as smoltcp-experiments/patches/README.md says); \
+                 \"shared-send\" works without it"
+            );
+        }
         Ok(())
+    }
+
+    /// The buffers of a socket on a pair with `n` connections in all
+    /// (receive, transmit).
+    pub fn socket_buffers(&self, n: usize) -> (usize, usize) {
+        let budget = self.budget.unwrap_or(0) as usize;
+        match self.buffers {
+            Buffers::Own => (self.rx(), self.tx()),
+            Buffers::Split => {
+                let b = (budget / n.max(1)).max(self.budget_floor as usize);
+                (b, b)
+            }
+            Buffers::SharedSend | Buffers::Shared => (budget, budget),
+        }
     }
 }
 
@@ -722,6 +809,9 @@ pub enum Kind {
     /// A request of `request` bytes every `every`, answered with `response`
     /// bytes; the time to the whole answer is measured.
     Requests,
+    /// Connections that are opened at `start` and stay open without data
+    /// until `start + duration`, then close.
+    Idle,
 }
 
 /// Which way a bulk transfer's data goes.
@@ -753,6 +843,15 @@ pub struct Transfer {
     /// When the client connects, from the start of the run.
     #[serde(default = "zero_duration", with = "duration_str")]
     pub start: Duration,
+    /// Connection `k` of the transfer connects `k * stagger` after `start`
+    /// (connections joining one after another); all stop at `start +
+    /// duration`.
+    #[serde(
+        default = "zero_duration",
+        with = "duration_str",
+        skip_serializing_if = "Duration::is_zero"
+    )]
+    pub stagger: Duration,
     /// How long data is sent (bulk) or requests are made.
     #[serde(default = "default_duration", with = "duration_str")]
     pub duration: Duration,
@@ -771,22 +870,31 @@ pub struct Transfer {
     #[serde(default = "default_small")]
     pub response: usize,
     /// Bulk: the most the receiving application reads, per second
-    /// (`"200mbit"`; a slow reader). Kernel receivers only. Default: as
-    /// fast as data comes.
+    /// (`"200mbit"`; a slow reader), until the transfer's end, after which
+    /// it reads what is left at once; `"0"`: it reads nothing until then (a
+    /// stalled reader). Default: as fast as data comes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_rate: Option<String>,
 }
 
 impl Transfer {
-    /// `read-rate` in bytes per second, if set.
+    /// `read-rate` in bytes per second, if set; 0: no reads until the end.
     pub fn read_rate(&self) -> anyhow::Result<Option<u64>> {
         let Some(r) = &self.read_rate else {
             return Ok(None);
         };
+        if r.trim().trim_end_matches(char::is_alphabetic).trim() == "0" {
+            return Ok(Some(0));
+        }
         match units::parse_rate(r).map_err(anyhow::Error::msg)? {
             units::Rate::Bps(b) => Ok(Some((b / 8).max(1))),
             units::Rate::Unlimited => Ok(None),
         }
+    }
+
+    /// When connection `k` connects, from the start of the run.
+    pub fn start_of(&self, k: usize) -> Duration {
+        self.start + self.stagger * k as u32
     }
 
     pub fn label(&self) -> String {
@@ -1105,6 +1213,17 @@ impl Scenario {
                 "transfer connections: 1 to 256"
             );
             ensure!(!t.duration.is_zero(), "transfer duration must be above 0");
+            ensure!(
+                t.stagger * (t.connections as u32 - 1) < t.duration,
+                "transfer {}: the last connection must join before the end (stagger)",
+                t.label()
+            );
+            t.read_rate()?;
+            ensure!(
+                t.read_rate.is_none() || t.kind == Kind::Bulk,
+                "transfer {}: read-rate applies to bulk transfers only",
+                t.label()
+            );
             if t.kind == Kind::Requests {
                 ensure!(t.connections == 1, "requests use one connection");
                 ensure!(
@@ -1370,6 +1489,100 @@ mod tests {
             let e = r.unwrap_err();
             assert!(format!("{e:#}").contains("`kernel` feature"), "{e:#}");
         }
+    }
+
+    #[test]
+    fn buffer_arrangements() {
+        let sets = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let sc = parse(PAIR, &[]).unwrap();
+        assert_eq!(sc.tcp.buffers, Buffers::Own);
+        assert_eq!(sc.tcp.socket_buffers(20), (4 << 20, 4 << 20));
+        // A static split of the pair's budget, at least the floor.
+        let sc = parse(PAIR, &sets(&["tcp.buffers=split", "tcp.budget=32MiB"])).unwrap();
+        assert_eq!(sc.tcp.budget_floor, 4 << 10);
+        assert_eq!(sc.tcp.socket_buffers(1), (32 << 20, 32 << 20));
+        assert_eq!(sc.tcp.socket_buffers(16), (2 << 20, 2 << 20));
+        let sc = parse(PAIR, &sets(&["tcp.buffers=split", "tcp.budget=64KiB"])).unwrap();
+        assert_eq!(sc.tcp.socket_buffers(20), (4 << 10, 4 << 10));
+        // Shared: every socket has room for the whole budget.
+        let sc = parse(
+            PAIR,
+            &sets(&[
+                "tcp.buffers=\"shared-send\"",
+                "tcp.budget=8MiB",
+                "tcp.budget-floor=16KiB",
+            ]),
+        )
+        .unwrap();
+        assert!(sc.tcp.buffers.shares_send());
+        assert_eq!(sc.tcp.budget_floor, 16 << 10);
+        assert_eq!(sc.tcp.socket_buffers(20), (8 << 20, 8 << 20));
+        // The share rule.
+        assert_eq!(crate::router::share(32 << 20, 20, 4096), (32 << 20) / 20);
+        assert_eq!(crate::router::share(64 << 10, 20, 4096), 4096);
+        assert_eq!(crate::router::share(1 << 20, 0, 4096), 1 << 20);
+        // A budget is needed, the floor within it.
+        assert!(parse(PAIR, &sets(&["tcp.buffers=split"])).is_err());
+        assert!(
+            parse(
+                PAIR,
+                &sets(&[
+                    "tcp.buffers=split",
+                    "tcp.budget=1MiB",
+                    "tcp.budget-floor=2MiB"
+                ])
+            )
+            .is_err()
+        );
+        assert!(parse(PAIR, &sets(&["tcp.buffers=pooled", "tcp.budget=1MiB"])).is_err());
+        // The shared receive side needs smoltcp with the receive limit.
+        let r = parse(PAIR, &sets(&["tcp.buffers=shared", "tcp.budget=8MiB"]));
+        assert_eq!(r.is_ok(), crate::router::SMOLTCP_RECV_LIMIT);
+        if let Err(e) = r {
+            assert!(format!("{e:#}").contains("receive-limit"), "{e:#}");
+        }
+    }
+
+    #[test]
+    fn staggered_idle_and_stalled() {
+        let sets = |v: &[&str]| v.iter().map(|s| s.to_string()).collect::<Vec<_>>();
+        let sc = parse(
+            PAIR,
+            &sets(&[
+                "transfer.0.connections=4",
+                "transfer.0.stagger=\"1s\"",
+                "transfer.0.read-rate=\"0\"",
+            ]),
+        )
+        .unwrap();
+        let t = &sc.transfers[0];
+        assert_eq!(t.start_of(0), Duration::ZERO);
+        assert_eq!(t.start_of(3), Duration::from_secs(3));
+        assert_eq!(t.read_rate().unwrap(), Some(0));
+        let sc = parse(PAIR, &sets(&["transfer.0.read-rate=\"8mbit\""])).unwrap();
+        assert_eq!(sc.transfers[0].read_rate().unwrap(), Some(1_000_000));
+        // The last connection joins before the end (5 s).
+        assert!(
+            parse(
+                PAIR,
+                &sets(&["transfer.0.connections=6", "transfer.0.stagger=\"1s\""])
+            )
+            .is_err()
+        );
+        let sc = parse(
+            PAIR,
+            &sets(&["transfer.0.kind=idle", "transfer.0.connections=3"]),
+        )
+        .unwrap();
+        assert_eq!(sc.transfers[0].kind, Kind::Idle);
+        // A reader's rate is for bulk transfers.
+        assert!(
+            parse(
+                PAIR,
+                &sets(&["transfer.0.kind=idle", "transfer.0.read-rate=\"8mbit\""])
+            )
+            .is_err()
+        );
     }
 
     #[test]

@@ -47,7 +47,8 @@ use tokio::sync::{oneshot, watch};
 use crate::{
     carrier::{NodeShared, PairLink},
     link::{FlowGlance, FlowStats, Sniffer},
-    scenario::{Limit, Tcp, TcpStack},
+    residency::{self, Regions},
+    scenario::{Buffers, Limit, Tcp, TcpStack},
     spec::{self, Cc},
 };
 
@@ -70,9 +71,12 @@ pub struct ConnPlan {
     pub end: Duration,
     pub work: Work,
     /// Receiving bulk data: the most the application reads per second
-    /// (kernel nodes only).
+    /// until `end`; 0: nothing until `end`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_rate: Option<u64>,
+    /// The socket's receive and send buffer (smoltcp nodes; `tcp.buffers`).
+    #[serde(default)]
+    pub buffers: (usize, usize),
 }
 
 /// What this end of a connection does.
@@ -94,6 +98,8 @@ pub enum Work {
         request: usize,
         response: usize,
     },
+    /// Keep the connection open without data until `end`, then close.
+    Idle,
 }
 
 /// Everything a node's stack needs.
@@ -110,6 +116,9 @@ pub struct NodePlan {
     pub series: bool,
     /// Classify the TCP packets (`run.sniffer`).
     pub sniffer: bool,
+    /// Where the node records its socket buffers, for the sampler to see
+    /// how much of them is in memory.
+    pub regions: Regions,
 }
 
 /// Bytes received per connection slot, for sampling.
@@ -178,6 +187,15 @@ pub struct NodeOutcome {
     pub lanes: Vec<LaneOutcome>,
     /// Bytes of TCP socket buffers allocated.
     pub socket_buffers: u64,
+    /// Bytes of those buffers in memory right after each socket was made
+    /// (summed over the sockets), and at the end of the run (Linux
+    /// `/proc/self/pagemap`; `None` elsewhere).
+    pub buffers_resident_new: Option<u64>,
+    pub buffers_resident_end: Option<u64>,
+    /// The most data the node's sockets held at once (unacknowledged in
+    /// the send buffers plus unread in the receive buffers), checked every
+    /// round of the loop.
+    pub held_max: u64,
     pub polls: u64,
     pub waits: u64,
     /// Waits of 1 ms because smoltcp asked to be polled at once without
@@ -360,6 +378,7 @@ pub(crate) enum TcpState {
     CloseWait,
     FinWait2,
     TimeWait,
+    Listen,
     /// Any other state.
     Other,
 }
@@ -367,6 +386,9 @@ pub(crate) enum TcpState {
 /// The calls the workload makes on a TCP socket, for both versions.
 pub(crate) trait TcpOps {
     fn state(&self) -> TcpState;
+    /// Limits unread data plus the advertised window (`tcp.buffers =
+    /// "shared"`); only smoltcp 0.14 with the receive-limit patch does.
+    fn set_recv_limit(&mut self, _limit: Option<usize>) {}
     /// The remote port, once connected.
     fn remote_port(&self) -> Option<u16>;
     fn close(&mut self);
@@ -408,8 +430,14 @@ pub(crate) trait NodeStack {
     fn egress(&mut self, lane: &mut Self::Lane);
     /// How long until the lane's sockets need a poll without a packet.
     fn poll_delay(&mut self, lane: &mut Self::Lane, now: Instant) -> Option<Duration>;
-    /// A listening socket; the handle even if listening failed.
-    fn listen(&mut self, lane: &mut Self::Lane, port: u16) -> (Self::Handle, Result<(), String>);
+    /// A listening socket with receive and send buffers of `buffers`; the
+    /// handle even if listening failed.
+    fn listen(
+        &mut self,
+        lane: &mut Self::Lane,
+        port: u16,
+        buffers: (usize, usize),
+    ) -> (Self::Handle, Result<(), String>);
     /// A client socket, connecting.
     fn connect(
         &mut self,
@@ -417,7 +445,10 @@ pub(crate) trait NodeStack {
         peer: Ipv4Address,
         remote_port: u16,
         local_port: u16,
+        buffers: (usize, usize),
     ) -> Result<Self::Handle, String>;
+    /// The regions of memory of the socket buffers made so far.
+    fn regions(&self) -> &Regions;
     fn socket(lane: &mut Self::Lane, handle: Self::Handle) -> &mut Self::Socket;
     /// What the packets showed of a connection.
     fn flow(&self, lane: &Self::Lane, peer: [u8; 4], local: u16, remote: u16) -> Option<FlowStats>;
@@ -506,6 +537,7 @@ struct Smol014 {
     sniffer: Sniffer,
     clock: Instant,
     tcp: Tcp,
+    regions: Regions,
 }
 
 /// A lane of smoltcp 0.14: its sockets and its device side.
@@ -546,6 +578,7 @@ impl Smol014 {
             sniffer,
             clock,
             tcp: plan.tcp.clone(),
+            regions: plan.regions.clone(),
         }
     }
 }
@@ -609,8 +642,13 @@ impl NodeStack for Smol014 {
             .map(|d| Duration::from_micros(d.total_micros()))
     }
 
-    fn listen(&mut self, lane: &mut Lane014, port: u16) -> (SocketHandle, Result<(), String>) {
-        let mut s = new_socket(&self.tcp);
+    fn listen(
+        &mut self,
+        lane: &mut Lane014,
+        port: u16,
+        buffers: (usize, usize),
+    ) -> (SocketHandle, Result<(), String>) {
+        let mut s = new_socket(&self.tcp, buffers, &self.regions);
         let r = s.listen(port).map_err(|e| e.to_string());
         (lane.sockets.add(s), r)
     }
@@ -621,8 +659,9 @@ impl NodeStack for Smol014 {
         peer: Ipv4Address,
         remote_port: u16,
         local_port: u16,
+        buffers: (usize, usize),
     ) -> Result<SocketHandle, String> {
-        let mut s = new_socket(&self.tcp);
+        let mut s = new_socket(&self.tcp, buffers, &self.regions);
         s.connect(
             self.iface.context(),
             (IpAddress::Ipv4(peer), remote_port),
@@ -634,6 +673,10 @@ impl NodeStack for Smol014 {
 
     fn socket(lane: &mut Lane014, handle: SocketHandle) -> &mut tcp::Socket<'static> {
         lane.sockets.get_mut::<tcp::Socket>(handle)
+    }
+
+    fn regions(&self) -> &Regions {
+        &self.regions
     }
 
     fn flow(&self, _lane: &Lane014, peer: [u8; 4], local: u16, remote: u16) -> Option<FlowStats> {
@@ -652,6 +695,10 @@ impl NodeStack for Smol014 {
 }
 
 impl TcpOps for tcp::Socket<'static> {
+    fn set_recv_limit(&mut self, limit: Option<usize>) {
+        set_recv_limit(self, limit);
+    }
+
     fn state(&self) -> TcpState {
         match tcp::Socket::state(self) {
             State::Closed => TcpState::Closed,
@@ -659,6 +706,7 @@ impl TcpOps for tcp::Socket<'static> {
             State::CloseWait => TcpState::CloseWait,
             State::FinWait2 => TcpState::FinWait2,
             State::TimeWait => TcpState::TimeWait,
+            State::Listen => TcpState::Listen,
             _ => TcpState::Other,
         }
     }
@@ -729,6 +777,15 @@ struct Conn<H> {
     sent_offset: u64,
     last_progress: Option<Instant>,
     rr: Rr,
+    /// A slow reader: when it may read next.
+    next_read: Option<Instant>,
+    /// When data was last read.
+    last_read: Option<Instant>,
+    /// Under a shared send budget: the most its send buffer may hold
+    /// (`usize::MAX`: no limit).
+    send_cap: usize,
+    /// Under a shared receive budget: the receive limit set last.
+    recv_limit: Option<usize>,
     out: ConnOutcome,
 }
 
@@ -801,6 +858,10 @@ async fn run_with<S: NodeStack>(
             sent_offset: 0,
             last_progress: None,
             rr: Rr::default(),
+            next_read: None,
+            last_read: None,
+            send_cap: usize::MAX,
+            recv_limit: None,
             out: ConnOutcome {
                 slot: p.slot,
                 transfer: p.transfer,
@@ -814,8 +875,10 @@ async fn run_with<S: NodeStack>(
     // Servers listen from the start.
     for c in conns.iter_mut().filter(|c| !c.plan.client) {
         let lane = lanes.get_mut(&c.key).expect("lane");
-        let (handle, r) = stack.listen(lane, c.plan.local_port);
-        out.socket_buffers += (plan.tcp.rx() + plan.tcp.tx()) as u64;
+        let made = stack.regions().lock().expect("poisoned").len();
+        let (handle, r) = stack.listen(lane, c.plan.local_port, c.plan.buffers);
+        add_resident(&mut out.buffers_resident_new, stack.regions(), made);
+        out.socket_buffers += (c.plan.buffers.0 + c.plan.buffers.1) as u64;
         if let Err(e) = r {
             c.out.error = Some(format!("listen: {e}"));
             c.out.done = true;
@@ -824,6 +887,7 @@ async fn run_with<S: NodeStack>(
     }
 
     let poll_tick = plan.tcp.poll_tick().ok().flatten();
+    let mut peers = Vec::new();
     let mut done = Some(done);
     let mut links_seen = u64::MAX;
     let mut zero_delays = 0;
@@ -852,6 +916,9 @@ async fn run_with<S: NodeStack>(
             }
         }
         stack.begin(now);
+        out.held_max = out.held_max.max(budget_round::<S>(
+            &mut conns, &mut lanes, &plan.tcp, &mut peers, now,
+        ));
         for lane in lanes.values_mut() {
             let io = S::io(lane);
             io.blocked = false;
@@ -871,15 +938,7 @@ async fn run_with<S: NodeStack>(
         let mut progress = false;
         for i in 0..conns.len() {
             progress |= step(
-                &mut conns,
-                i,
-                &mut lanes,
-                &mut stack,
-                &plan,
-                &meter,
-                t0,
-                now,
-                &mut out.socket_buffers,
+                &mut conns, i, &mut lanes, &mut stack, &plan, &meter, t0, now, &mut out,
             );
         }
         let t_step = Instant::now();
@@ -1005,6 +1064,7 @@ async fn run_with<S: NodeStack>(
     }
     out.idle_s = secs(waited);
     out.busy_s = secs(clock.elapsed().saturating_sub(waited));
+    out.buffers_resident_end = residency::resident(&stack.regions().lock().expect("poisoned"));
     out.error = error.or_else(|| stack.error());
     for c in &mut conns {
         c.out.tcp = lanes.get(&c.key).and_then(|l| {
@@ -1035,11 +1095,29 @@ async fn run_with<S: NodeStack>(
 /// `tcp.sack-recovery` and `tcp.min-rto` without it.
 pub const SMOLTCP_PATCHED: bool = false;
 
-fn new_socket(t: &Tcp) -> tcp::Socket<'static> {
-    let mut s = tcp::Socket::new(
-        tcp::SocketBuffer::new(vec![0; t.rx()]),
-        tcp::SocketBuffer::new(vec![0; t.tx()]),
-    );
+/// Whether smoltcp 0.14 has the receive-limit patch
+/// (`patches/smoltcp-0.14.0-recv-limit.diff`), with
+/// `Socket::set_recv_limit`: false here; a measurement build sets it and
+/// makes [`set_recv_limit`] call it (`patches/add-smoltcp-settings.py
+/// --recv-limit`). The scenario refuses `tcp.buffers = "shared"` without
+/// it.
+pub const SMOLTCP_RECV_LIMIT: bool = false;
+
+/// Limits the receive window of `s` (smoltcp with the receive-limit
+/// patch; nothing here).
+#[allow(unused_variables, clippy::needless_pass_by_ref_mut)]
+fn set_recv_limit(s: &mut tcp::Socket<'static>, limit: Option<usize>) {}
+
+/// A socket with receive and send buffers of `(rx, tx)` bytes; their
+/// memory is recorded in `regions`.
+fn new_socket(t: &Tcp, (rx, tx): (usize, usize), regions: &Regions) -> tcp::Socket<'static> {
+    let rxb = vec![0; rx];
+    let txb = vec![0; tx];
+    regions
+        .lock()
+        .expect("poisoned")
+        .extend([residency::region(&rxb), residency::region(&txb)]);
+    let mut s = tcp::Socket::new(tcp::SocketBuffer::new(rxb), tcp::SocketBuffer::new(txb));
     s.set_congestion_control(match t.cc {
         Cc::None => CongestionControl::None,
         Cc::Reno => CongestionControl::Reno,
@@ -1066,7 +1144,13 @@ fn next_deadline<H>(c: &Conn<H>, t0: Instant) -> Option<Instant> {
         return None;
     }
     match c.plan.work {
-        Work::Send { .. } if !c.closed => Some(t0 + c.plan.end),
+        Work::Send { .. } | Work::Idle if !c.closed => Some(t0 + c.plan.end),
+        // A slow or stalled reader: its next read, or the end.
+        Work::Receive => match c.plan.read_rate {
+            Some(0) => Some(t0 + c.plan.end),
+            Some(_) => c.next_read.filter(|t| *t < t0 + c.plan.end),
+            None => None,
+        },
         Work::Requester { .. } if !c.closed => {
             let end = t0 + c.plan.end;
             Some(match (c.rr.outstanding, c.rr.next_at) {
@@ -1169,7 +1253,7 @@ fn step<S: NodeStack>(
     meter: &Meter,
     t0: Instant,
     now: Instant,
-    socket_buffers: &mut u64,
+    node: &mut NodeOutcome,
 ) -> bool {
     let at = |t: Instant| Some(secs(t.saturating_duration_since(t0)));
     if conns[i].out.done {
@@ -1183,13 +1267,17 @@ fn step<S: NodeStack>(
         if now < t0 + c.plan.start {
             return false;
         }
-        *socket_buffers += (plan.tcp.rx() + plan.tcp.tx()) as u64;
-        match stack.connect(
+        node.socket_buffers += (c.plan.buffers.0 + c.plan.buffers.1) as u64;
+        let made = stack.regions().lock().expect("poisoned").len();
+        let r = stack.connect(
             lane,
             c.plan.peer_addr,
             c.plan.remote_port,
             c.plan.local_port,
-        ) {
+            c.plan.buffers,
+        );
+        add_resident(&mut node.buffers_resident_new, stack.regions(), made);
+        match r {
             Err(e) => {
                 c.out.error = Some(format!("connect: {e}"));
                 c.out.done = true;
@@ -1271,8 +1359,15 @@ fn step<S: NodeStack>(
                     while s.can_send() && c.remaining > 0 {
                         let offset = c.sent_offset;
                         let remaining = c.remaining;
+                        let room = c.send_cap.saturating_sub(s.queues().0);
+                        if room == 0 {
+                            break;
+                        }
                         let n = s.send_with(|buf| {
-                            let n = buf.len().min(remaining.try_into().unwrap_or(usize::MAX));
+                            let n = buf
+                                .len()
+                                .min(room)
+                                .min(remaining.try_into().unwrap_or(usize::MAX));
                             if plan.verify {
                                 spec::fill(&mut buf[..n], offset);
                             }
@@ -1303,10 +1398,25 @@ fn step<S: NodeStack>(
             }
         }
         Work::Receive => {
-            while s.can_recv() {
+            // A slow reader (`read-rate`, until the end) reads at most
+            // 1/100 s of its rate at a time and then waits as long as those
+            // bytes take at the rate; after waiting for data it catches up
+            // by at most READ_SLACK. A stalled one (0) reads nothing.
+            let rate = c.plan.read_rate.filter(|_| now < end);
+            while s.can_recv() && rate != Some(0) {
+                let most = match rate {
+                    Some(r) => {
+                        if c.next_read.is_some_and(|t| now < t) {
+                            break;
+                        }
+                        (r / 100).clamp(1024, 256 << 10) as usize
+                    }
+                    None => usize::MAX,
+                };
                 let offset = c.out.bytes;
                 let verify = plan.verify;
                 let r = s.recv_with(|buf| {
+                    let buf = &buf[..buf.len().min(most)];
                     let bad = if verify {
                         spec::mismatch(buf, offset)
                     } else {
@@ -1324,6 +1434,12 @@ fn step<S: NodeStack>(
                     });
                 }
                 c.out.bytes += n as u64;
+                c.last_read = Some(now);
+                if let Some(r) = rate {
+                    let floor = now.checked_sub(READ_SLACK).unwrap_or(now);
+                    let from = c.next_read.map_or(now, |t| t.max(floor));
+                    c.next_read = Some(from + Duration::from_secs_f64(n as f64 / r as f64));
+                }
                 if let Some(m) = meter.get(c.plan.slot) {
                     m.fetch_add(n as u64, Ordering::Relaxed);
                 }
@@ -1367,6 +1483,7 @@ fn step<S: NodeStack>(
                     break;
                 }
                 c.out.bytes += n as u64;
+                c.last_read = Some(now);
                 progress = true;
                 if let Some((sent, got)) = &mut c.rr.outstanding {
                     *got += n;
@@ -1388,6 +1505,7 @@ fn step<S: NodeStack>(
                     && now >= next
                     && now < end
                     && s.send_room() >= request
+                    && c.send_cap.saturating_sub(s.queues().0) >= request
                 {
                     let sent = s.send_slice(&vec![0x5a; request]);
                     if sent == request {
@@ -1426,6 +1544,7 @@ fn step<S: NodeStack>(
                     break;
                 }
                 c.out.bytes += n as u64;
+                c.last_read = Some(now);
                 c.rr.request_bytes += n;
                 while c.rr.request_bytes >= request {
                     c.rr.request_bytes -= request;
@@ -1434,8 +1553,12 @@ fn step<S: NodeStack>(
                 progress = true;
             }
             while c.rr.to_send > 0 && s.can_send() {
+                let room = c.send_cap.saturating_sub(s.queues().0);
+                if room == 0 {
+                    break;
+                }
                 let n = s.send_with(|buf| {
-                    let n = buf.len().min(c.rr.to_send);
+                    let n = buf.len().min(c.rr.to_send).min(room);
                     buf[..n].fill(0xa5);
                     n
                 });
@@ -1452,6 +1575,121 @@ fn step<S: NodeStack>(
                 progress = true;
             }
         }
+        Work::Idle => {
+            if !c.closed && (now >= end || !s.may_recv()) {
+                s.close();
+                c.closed = true;
+                progress = true;
+            }
+            if c.closed && !s.may_recv() || s.state() == TcpState::Closed {
+                c.out.done = true;
+                if !c.closed {
+                    c.out.error.get_or_insert_with(|| "connection reset".into());
+                }
+                progress = true;
+            }
+        }
     }
     progress
+}
+
+/// How far a slow reader (`read-rate`) may catch up after waiting for
+/// data.
+const READ_SLACK: Duration = Duration::from_millis(10);
+
+/// How long a connection counts as receiving after it last read data
+/// (`tcp.buffers = "shared"`).
+const RECEIVING: Duration = Duration::from_millis(500);
+
+/// Adds what is in memory of the regions from `from` on to `sum`.
+fn add_resident(sum: &mut Option<u64>, regions: &Regions, from: usize) {
+    let r = regions.lock().expect("poisoned");
+    if let Some(b) = residency::resident(&r[from.min(r.len())..]) {
+        *sum = Some(sum.unwrap_or(0) + b);
+    }
+}
+
+/// The share of a budget `b` among `n` connections, at least `floor`.
+pub fn share(b: u64, n: usize, floor: u64) -> usize {
+    (b / n.max(1) as u64).max(floor) as usize
+}
+
+/// Once a round: the data the sockets hold now (returned), and under a
+/// shared budget (`tcp.buffers`) each connection's share of it, per peer.
+/// Sending, a connection counts if it has data in its send buffer or more
+/// to write (also while it connects); receiving, if it has unread data or
+/// read some within `RECEIVING`. A connection that does not count on a
+/// side gets the share it would have as one more, so it can start.
+fn budget_round<S: NodeStack>(
+    conns: &mut [Conn<S::Handle>],
+    lanes: &mut BTreeMap<(usize, u32), S::Lane>,
+    tcp: &Tcp,
+    peers: &mut Vec<(usize, usize)>,
+    now: Instant,
+) -> u64 {
+    let mut held = 0u64;
+    let shared = tcp.buffers.shares_send();
+    if shared {
+        peers.clear();
+    }
+    let mut active = Vec::with_capacity(if shared { conns.len() } else { 0 });
+    for c in conns.iter() {
+        let Some(h) = c.handle else {
+            active.push((false, false));
+            continue;
+        };
+        let lane = lanes.get_mut(&c.key).expect("lane");
+        let s = S::socket(lane, h);
+        let (sq, rq) = s.queues();
+        held += (sq + rq) as u64;
+        if !shared {
+            continue;
+        }
+        // A sender that is still connecting counts: its first write waits
+        // for the handshake (else all that connect in one round would
+        // each take the whole budget).
+        let connecting =
+            !c.established && !matches!(s.state(), TcpState::Listen | TcpState::Closed);
+        let writing = !c.out.done
+            && match c.plan.work {
+                Work::Send { amount } if connecting => amount > 0,
+                Work::Send { .. } => c.established && !c.closed && c.remaining > 0,
+                Work::Responder { .. } => c.rr.to_send > 0,
+                Work::Requester { .. } => {
+                    connecting
+                        || c.rr.outstanding.is_none() && c.rr.next_at.is_some_and(|t| now >= t)
+                }
+                _ => false,
+            };
+        let sending = sq > 0 || writing;
+        let receiving = rq > 0 || c.last_read.is_some_and(|t| now < t + RECEIVING);
+        if peers.len() <= c.plan.peer {
+            peers.resize(c.plan.peer + 1, (0, 0));
+        }
+        let p = &mut peers[c.plan.peer];
+        p.0 += usize::from(sending);
+        p.1 += usize::from(receiving);
+        active.push((sending, receiving));
+    }
+    if !shared {
+        return held;
+    }
+    let b = tcp.budget.unwrap_or(0);
+    let floor = tcp.budget_floor;
+    for (c, (sending, receiving)) in conns.iter_mut().zip(active) {
+        let (n_send, n_recv) = peers.get(c.plan.peer).copied().unwrap_or((0, 0));
+        // A connection that does not count yet would be one more.
+        c.send_cap = share(b, if sending { n_send } else { n_send + 1 }, floor);
+        if tcp.buffers != Buffers::Shared {
+            continue;
+        }
+        let Some(h) = c.handle else { continue };
+        let limit = Some(share(b, if receiving { n_recv } else { n_recv + 1 }, floor));
+        if c.recv_limit != limit {
+            c.recv_limit = limit;
+            let lane = lanes.get_mut(&c.key).expect("lane");
+            S::socket(lane, h).set_recv_limit(limit);
+        }
+    }
+    held
 }

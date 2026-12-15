@@ -1,0 +1,221 @@
+# The multi-connection measurements of docs/multi-connection.md: many TCP
+# connections inside the one QUIC connection of a pair, on the simulated
+# network of smoltcp-experiments. Started by hand only. The cells of
+# smoltcp-experiments/matrix.py are split into shards that run in parallel,
+# one run at a time on each runner, between reference runs that show how
+# fast that runner was; `collect` merges the shards and writes the tables
+# into the run's summary.
+#
+#   gh workflow run measure.yml -f tables=MC -f shards=8   # calibration
+#   gh workflow run measure.yml                             # the M tables
+name: Measure
+
+on:
+  workflow_dispatch:
+    inputs:
+      tables:
+        description: "Tables of matrix.py, comma-separated (all: M1,M1S,M2,M2I,M3R,M3S,M3B,M4K; MC: calibration)"
+        type: string
+        default: all
+      filter:
+        description: "Regular expression on the cell ids (empty: every cell of the tables)"
+        type: string
+        default: ""
+      runs:
+        description: "Runs per cell"
+        type: number
+        default: 3
+      shards:
+        description: "Shards (a cell's runs go to different shards)"
+        type: number
+        default: 20
+      max_parallel:
+        description: "Shards running at once"
+        type: number
+        default: 20
+      threads:
+        description: "run.threads of the cells (not of MC, which has 2 and 4)"
+        type: number
+        default: 2
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: measure-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # Pinned so new lints in a Rust release do not break CI unannounced.
+  RUST_TOOLCHAIN: "1.96.0"
+  TABLES: ${{ inputs.tables }}
+  FILTER: ${{ inputs.filter }}
+  RUNS: ${{ inputs.runs }}
+  SHARDS: ${{ inputs.shards }}
+  THREADS: ${{ inputs.threads }}
+
+jobs:
+  build:
+    name: Build
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - name: Build the measurement binaries
+        # Upstream smoltcp at the pinned revision and noq-proto 1.6.0 from
+        # cargo, changed with the diffs in smoltcp-experiments/patches/.
+        env:
+          BUILD_DIR: ${{ runner.temp }}/build
+        run: smoltcp-experiments/build-measurement.sh "$RUNNER_TEMP/bin"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: measure-bin
+          path: |
+            ${{ runner.temp }}/bin/patched
+            ${{ runner.temp }}/bin/patched-rl
+            ${{ runner.temp }}/bin/smol
+            ${{ runner.temp }}/bin/raw-patched
+            ${{ runner.temp }}/bin/BUILD-INFO
+            ${{ runner.temp }}/bin/Cargo.lock
+          if-no-files-found: error
+          retention-days: 7
+
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      shards: ${{ steps.plan.outputs.shards }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Cells and shards
+        id: plan
+        run: >-
+          python3 smoltcp-experiments/matrix.py plan --tables "$TABLES" --filter "$FILTER"
+          --runs "$RUNS" --shards "$SHARDS" --threads "$THREADS" --github-output "$GITHUB_OUTPUT"
+          | tee -a "$GITHUB_STEP_SUMMARY"
+
+  measure:
+    name: Shard ${{ matrix.shard }}
+    needs: [build, plan]
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      max-parallel: ${{ inputs.max_parallel }}
+      matrix:
+        shard: ${{ fromJSON(needs.plan.outputs.shards) }}
+    env:
+      SHARD: ${{ matrix.shard }}
+    steps:
+      - name: Directories
+        run: |
+          {
+            echo "OUT=$RUNNER_TEMP/out"
+            echo "BIN=$RUNNER_TEMP/bin"
+            echo "GP2PK_DIR=$RUNNER_TEMP/gp2pk"
+          } >> "$GITHUB_ENV"
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: measure-bin
+          path: ${{ runner.temp }}/bin
+      - name: Binaries
+        run: |
+          chmod +x "$BIN"/patched "$BIN"/patched-rl "$BIN"/smol "$BIN"/raw-patched
+          cat "$BIN/BUILD-INFO"
+          mkdir -p "$OUT"
+      - name: Does the shard have kernel cells
+        id: kernel
+        run: |
+          python3 smoltcp-experiments/matrix.py shard "$SHARD" "$SHARDS" --tables "$TABLES" --filter "$FILTER" \
+            --runs "$RUNS" --threads "$THREADS" --out "$OUT" --list > "$RUNNER_TEMP/runs.jsonl"
+          n=$(grep -c '"kernel": true' "$RUNNER_TEMP/runs.jsonl" || true)
+          echo "$(wc -l < "$RUNNER_TEMP/runs.jsonl") runs, $n of them with a kernel end"
+          echo "needed=$([ "$n" -gt 0 ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+      - name: Kernel preflight
+        # The kernel cells need passwordless sudo for kernel-netns.sh (network
+        # namespaces, a TUN device in each) and /dev/net/tun. Without them
+        # the shard still runs its other cells; the kernel cells fail at
+        # once ("no kernel namespaces") and collect lists them.
+        id: preflight
+        if: ${{ steps.kernel.outputs.needed == 'true' }}
+        continue-on-error: true
+        run: |
+          fail() { echo "::error::kernel preflight: $*"; exit 1; }
+          sudo -n true 2> /dev/null || fail "no passwordless sudo"
+          [ -c /dev/net/tun ] || fail "no /dev/net/tun"
+          command -v ip > /dev/null || fail "no ip (iproute2)"
+          command -v tc > /dev/null || fail "no tc (iproute2)"
+          sudo -n ip netns add gp2pkcheck || fail "cannot create a network namespace"
+          sudo -n ip netns exec gp2pkcheck ip tuntap add dev gp2pkcheck mode tun user "$(id -u)" \
+            || { sudo -n ip netns del gp2pkcheck; fail "cannot create a TUN device in a namespace"; }
+          sudo -n ip netns del gp2pkcheck
+          grep -qw cubic /proc/sys/net/ipv4/tcp_available_congestion_control || fail "no cubic"
+          echo "kernel $(uname -r); sudo, namespaces, TUN and cubic available"
+      - name: Kernel namespaces
+        if: ${{ steps.preflight.outcome == 'success' }}
+        continue-on-error: true
+        run: smoltcp-experiments/kernel-netns.sh up 2 --bin "$BIN/patched"
+      - name: Run the shard
+        run: >-
+          python3 smoltcp-experiments/matrix.py shard "$SHARD" "$SHARDS" --tables "$TABLES"
+          --filter "$FILTER" --runs "$RUNS" --threads "$THREADS" --out "$OUT"
+          --bin "patched=$BIN/patched" --bin "patched-rl=$BIN/patched-rl"
+          --bin "smol=$BIN/smol" --bin "raw-patched=$BIN/raw-patched"
+      - name: Remove the kernel namespaces
+        if: ${{ always() && steps.preflight.outcome == 'success' }}
+        run: |
+          smoltcp-experiments/kernel-netns.sh down
+          cp "$GP2PK_DIR"/*.log "$OUT/logs/" 2> /dev/null || true
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: ${{ always() }}
+        with:
+          name: measure-shard-${{ matrix.shard }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: warn
+          retention-days: 30
+
+  collect:
+    name: Collect
+    needs: [plan, measure]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: measure-shard-*
+          path: ${{ runner.temp }}/shards
+      - name: Merge and summarise
+        run: |
+          mkdir -p "$RUNNER_TEMP/merged"
+          python3 smoltcp-experiments/matrix.py collect --in "$RUNNER_TEMP/shards" --out "$RUNNER_TEMP/merged" \
+            --tables "$TABLES" --filter "$FILTER" --runs "$RUNS" --shards "$SHARDS" --threads "$THREADS" \
+            > "$RUNNER_TEMP/merged/summary.md"
+          # The step summary takes at most 1 MiB.
+          head -c 1000000 "$RUNNER_TEMP/merged/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: measure-merged
+          path: ${{ runner.temp }}/merged
+          if-no-files-found: error
+          retention-days: 30

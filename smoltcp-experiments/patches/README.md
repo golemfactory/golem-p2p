@@ -40,10 +40,29 @@ here. Nothing here is used by a normal build.
   `matrix.py` and the smoltcp ends called *chosen* in table KD use it
   (build `smol`); table `DO` the first version (build `smolorig`).
 
-* `add-smoltcp-settings.py TREE`: switches on the settings
-  `tcp.sack-recovery` and `tcp.min-rto` of the tool in the copy `TREE`
-  (they exist in every build but are refused unless the build has the
-  patched smoltcp), for the build with the patched smoltcp.
+* `smoltcp-0.14.0-recv-limit.diff`: smoltcp 0.14.0 with a limit on the
+  receive window (`Socket::set_recv_limit`): unread data plus the window
+  the socket advertises stay within the limit, as if the receive buffer had
+  that capacity, while the buffer and the window scale keep theirs; the
+  right edge of a window already advertised does not move back, so a lower
+  limit takes effect as data arrives. Without a limit nothing changes. One
+  test added; `git apply` (or `patch -p1`) on the commit the tool pins,
+  alone or after `smoltcp-0.14.0-sack-recovery-2.diff`. The tool's
+  `tcp.buffers = "shared"` needs it (`docs/multi-connection.md`).
+
+* `add-smoltcp-settings.py TREE [--recv-limit] [--no-sack]`: switches on
+  the settings `tcp.sack-recovery` and `tcp.min-rto` of the tool in the
+  copy `TREE` (they exist in every build but are refused unless the build
+  has the patched smoltcp), for the build with the patched smoltcp;
+  `--recv-limit` also `tcp.buffers = "shared"` (smoltcp with the
+  receive-limit patch), `--no-sack` without the first two (smoltcp with
+  only the receive limit).
+
+* `../build-measurement.sh OUT` makes the builds of
+  `docs/multi-connection.md` from a checkout (`patched`, `patched-rl`:
+  smoltcp with the receive limit, `smol`: SACK recovery, the receive limit
+  and 32 assembler segments, `raw-patched`), as the workflow
+  `.github/workflows/measure.yml` does.
 
 * `ya-smoltcp-0.1.0-timer-fix.diff`: `ya-smoltcp` 0.1.0 (smoltcp 0.8.1, the
   fork yagna's VPN links) with the retransmission timer kept running until

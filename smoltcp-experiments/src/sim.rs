@@ -45,6 +45,7 @@ use crate::{
     kernel::{self, KernelTcp},
     link::FlowStats,
     report::round,
+    residency::{self, Regions},
     router::{self, ConnOutcome, ConnPlan, Meter, NodeOutcome, NodePlan, Work},
     scenario::{Dir, Kind, Lanes, MtuPolicy, Oversized, Scenario, TcpStack},
 };
@@ -66,6 +67,11 @@ pub struct SimArgs {
     /// Free text copied into the JSON lines (e.g. the cell of a matrix).
     #[arg(long)]
     pub label: Option<String>,
+    /// Only check the scenario and plan its connections: print the
+    /// scenario as a run would use it (a JSON line of kind `check`), run
+    /// nothing.
+    #[arg(long)]
+    pub check: bool,
 }
 
 impl SimArgs {
@@ -78,6 +84,20 @@ impl SimArgs {
 /// complete or the simulator could not keep up.
 pub async fn run(args: &SimArgs) -> anyhow::Result<bool> {
     let (sc, base) = args.load()?;
+    if args.check {
+        let mut sc = sc.clone();
+        let topo = sc.network.topology(&base)?;
+        sc.resolve_nodes(&topo)?;
+        let (conns, _) = plan(&sc)?;
+        let check = json!({
+            "kind": "check",
+            "label": args.label,
+            "connections": conns.len(),
+            "scenario": sc,
+        });
+        println!("{check}");
+        return Ok(true);
+    }
     let mut all_ok = true;
     let mut totals = Vec::new();
     for rep in 0..args.repeat.max(1) {
@@ -147,22 +167,20 @@ fn plan(sc: &Scenario) -> anyhow::Result<(Vec<Planned>, Vec<Vec<ConnPlan>>)> {
     let mut per_node = vec![Vec::new(); sc.nodes.len()];
     let mut pair_count: HashMap<(usize, usize), u32> = HashMap::new();
     let addr = |i: usize| sc.nodes[i].addr.expect("addresses are filled in");
+    // Connections per pair, over all transfers (`tcp.buffers = "split"`).
+    let mut pair_total: HashMap<(usize, usize), usize> = HashMap::new();
+    for t in &sc.transfers {
+        let a = sc.node_index(&t.client).expect("checked");
+        let b = sc.node_index(&t.server).expect("checked");
+        *pair_total.entry((a.min(b), a.max(b))).or_default() += t.connections;
+    }
     for (ti, t) in sc.transfers.iter().enumerate() {
         let client = sc.node_index(&t.client).expect("checked");
         let server = sc.node_index(&t.server).expect("checked");
         let amount_total = t.amount.unwrap_or(u64::MAX);
-        // The receiving application's rate limit: kernel receivers only.
+        // The receiving application's rate limit.
         let read_rate = t.read_rate()?;
-        if read_rate.is_some() {
-            let receiver = match t.direction {
-                Dir::Upload => server,
-                Dir::Download => client,
-            };
-            anyhow::ensure!(
-                t.kind == Kind::Bulk && sc.tcp_of(receiver).stack == TcpStack::Kernel,
-                "transfer.{ti}.read-rate applies to bulk transfers into a kernel node only"
-            );
-        }
+        let on_pair = pair_total[&(client.min(server), client.max(server))];
         for k in 0..t.connections {
             let slot = conns.len();
             let client_port = u16::try_from(client_base + slot)
@@ -206,6 +224,7 @@ fn plan(sc: &Scenario) -> anyhow::Result<(Vec<Planned>, Vec<Vec<ConnPlan>>)> {
                         response: t.response,
                     },
                 ),
+                (Kind::Idle, _) => (Work::Idle, Work::Idle),
             };
             let base = ConnPlan {
                 slot,
@@ -217,7 +236,7 @@ fn plan(sc: &Scenario) -> anyhow::Result<(Vec<Planned>, Vec<Vec<ConnPlan>>)> {
                 client: true,
                 local_port: client_port,
                 remote_port: server_port,
-                start: t.start,
+                start: t.start_of(k),
                 end: t.start + t.duration,
                 work: cw,
                 read_rate: if t.direction == Dir::Download {
@@ -225,6 +244,7 @@ fn plan(sc: &Scenario) -> anyhow::Result<(Vec<Planned>, Vec<Vec<ConnPlan>>)> {
                 } else {
                     None
                 },
+                buffers: sc.tcp_of(client).socket_buffers(on_pair),
             };
             per_node[server].push(ConnPlan {
                 peer: client,
@@ -238,6 +258,7 @@ fn plan(sc: &Scenario) -> anyhow::Result<(Vec<Planned>, Vec<Vec<ConnPlan>>)> {
                 } else {
                     None
                 },
+                buffers: sc.tcp_of(server).socket_buffers(on_pair),
                 ..base.clone()
             });
             per_node[client].push(base);
@@ -261,6 +282,43 @@ fn plan(sc: &Scenario) -> anyhow::Result<(Vec<Planned>, Vec<Vec<ConnPlan>>)> {
 struct Timeline {
     /// Seconds since the start of the run, and the bytes of every slot.
     samples: Vec<(f64, Vec<u64>)>,
+    /// Once a second: the process and the nodes' socket buffers.
+    seconds: Vec<Second>,
+}
+
+/// The process at the end of a second of the run.
+#[derive(Debug, Default)]
+struct Second {
+    /// Seconds since the start of the run.
+    t: f64,
+    rss: u64,
+    /// Per node: bytes of its socket buffers in memory.
+    resident: Vec<Option<u64>>,
+    /// CPU seconds of each thread so far (`thread_cpu`).
+    threads: Vec<(u64, String, f64)>,
+}
+
+/// The busiest thread, second by second: cores (CPU seconds per second)
+/// and the thread's name, from one second sample to the next.
+fn busiest_per_second(seconds: &[Second]) -> Vec<(f64, String)> {
+    seconds
+        .windows(2)
+        .filter(|w| w[1].t > w[0].t)
+        .map(|w| {
+            let dt = w[1].t - w[0].t;
+            w[1].threads
+                .iter()
+                .map(|(tid, name, cpu)| {
+                    let before = w[0]
+                        .threads
+                        .iter()
+                        .find(|x| x.0 == *tid)
+                        .map_or(0.0, |x| x.2);
+                    ((cpu - before) / dt, name.clone())
+                })
+                .fold((0.0, String::new()), |a, b| if b.0 > a.0 { b } else { a })
+        })
+        .collect()
 }
 
 impl Timeline {
@@ -357,6 +415,7 @@ async fn sample(
     meter: Meter,
     nodes: Vec<SimNode>,
     agg: Arc<Mutex<HashMap<(usize, usize), QuicAgg>>>,
+    regions: Vec<Regions>,
     mut stop: watch::Receiver<bool>,
 ) -> Timeline {
     let mut tl = Timeline::default();
@@ -364,6 +423,7 @@ async fn sample(
     let start = tokio::time::Instant::from_std(t0);
     tokio::time::sleep_until(start).await;
     tl.samples.push((0.0, read(&meter)));
+    let mut next_second = 0.0;
     let mut tick = tokio::time::interval_at(start + every, every);
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     loop {
@@ -374,6 +434,30 @@ async fn sample(
         let now = Instant::now();
         let t = now.saturating_duration_since(t0).as_secs_f64();
         tl.samples.push((t, read(&meter)));
+        if t >= next_second && !*stop.borrow() {
+            // Off the runtime's workers: the page tables of large buffers
+            // take a while to read.
+            next_second += 1.0;
+            let regs: Vec<Vec<(usize, usize)>> = regions
+                .iter()
+                .map(|r| r.lock().expect("poisoned").clone())
+                .collect();
+            let (resident, threads, rss) = tokio::task::spawn_blocking(move || {
+                (
+                    regs.iter().map(|r| residency::resident(r)).collect(),
+                    thread_cpu(),
+                    Memory::now().rss,
+                )
+            })
+            .await
+            .unwrap_or_default();
+            tl.seconds.push(Second {
+                t: round(now.saturating_duration_since(t0).as_secs_f64(), 3),
+                rss,
+                resident,
+                threads,
+            });
+        }
         {
             let mut agg = agg.lock().expect("poisoned");
             for (i, n) in nodes.iter().enumerate() {
@@ -526,7 +610,85 @@ pub async fn run_once(
     let summary = SimSummary::of(&snap);
     v["valid"] = json!(summary.is_valid());
     v["simulator"] = sim_json(&summary);
+    v["host"] = host_json();
+    let reasons = cpu_limits(&v);
+    v["cpu"]["limited"] = json!(!reasons.is_empty());
+    v["cpu"]["limited_by"] = json!(reasons);
     Ok(v)
+}
+
+/// The machine: CPU model, the cores this process may use, the kernel and
+/// the runtime's worker threads.
+fn host_json() -> Value {
+    let model = std::fs::read_to_string("/proc/cpuinfo").ok().and_then(|c| {
+        c.lines()
+            .find(|l| l.starts_with("model name"))
+            .and_then(|l| l.split_once(':'))
+            .map(|x| x.1.trim().to_string())
+    });
+    let kernel = std::fs::read_to_string("/proc/sys/kernel/osrelease")
+        .ok()
+        .map(|k| k.trim().to_string());
+    json!({
+        "cpu_model": model,
+        "cores": std::thread::available_parallelism().map_or(0, usize::from),
+        "kernel": kernel,
+        "threads": crate::report::THREADS.get(),
+    })
+}
+
+/// Average load of the busiest thread from which a run counts as limited
+/// by the machine, and the same for one second.
+const BUSIEST_AVG: f64 = 0.85;
+const BUSIEST_SECOND: f64 = 0.95;
+
+/// Why the machine rather than the simulated network may have limited a
+/// run (empty: no sign of it): a thread near a full core on average or in
+/// more than a tenth of the seconds, the runtime's workers or the process
+/// near the cores they have, the simulator delivering packets late or
+/// dropping them for overload, or a node's UDP socket overflowing.
+fn cpu_limits(v: &Value) -> Vec<String> {
+    let f = |x: &Value| x.as_f64().unwrap_or(0.0);
+    let cpu = &v["cpu"];
+    let mut r = Vec::new();
+    let busiest = f(&cpu["max_thread_cores"]);
+    if busiest >= BUSIEST_AVG {
+        r.push(format!("busiest thread {busiest:.2} cores on average"));
+    }
+    if let Some(per_s) = cpu["busiest_thread_per_second"].as_array() {
+        let hot = per_s.iter().filter(|x| f(x) >= BUSIEST_SECOND).count();
+        if hot >= 2 && hot * 10 > per_s.len() {
+            r.push(format!(
+                "busiest thread at {BUSIEST_SECOND} of a core or more in {hot} of {} seconds",
+                per_s.len()
+            ));
+        }
+    }
+    let threads = v["host"]["threads"].as_f64().unwrap_or(0.0);
+    let tokio = f(&cpu["tokio_cores"]);
+    if threads > 0.0 && tokio >= 0.85 * threads {
+        r.push(format!("runtime workers {tokio:.2} of {threads} cores"));
+    }
+    let cores = f(&v["host"]["cores"]);
+    let total = f(&cpu["cores"]);
+    if cores > 0.0 && total >= 0.85 * cores {
+        r.push(format!("process {total:.2} of {cores} cores"));
+    }
+    let sim = &v["simulator"];
+    let late = f(&sim["release_error_p999_us"]);
+    if late > 1000.0 {
+        r.push(format!("simulator p99.9 release error {late:.0} us"));
+    }
+    if f(&sim["overload_drops"]) > 0.0 {
+        r.push(format!(
+            "simulator overload drops {}",
+            sim["overload_drops"]
+        ));
+    }
+    if let Some(n) = sim["host_drops"]["rx_buffer_full"].as_u64() {
+        r.push(format!("{n} datagrams dropped at full UDP receive buffers"));
+    }
+    r
 }
 
 fn sim_json(s: &SimSummary) -> Value {
@@ -699,6 +861,7 @@ async fn run_bound(
     let slots = conns.len();
     let meter: Meter = Arc::new((0..slots).map(|_| AtomicU64::new(0)).collect());
     let (stop_tx, stop_rx) = watch::channel(false);
+    let regions: Vec<Regions> = (0..shared.len()).map(|_| Regions::default()).collect();
     let plans: Vec<NodePlan> = (0..shared.len())
         .map(|i| NodePlan {
             addr: sc.nodes[i].addr.expect("filled in"),
@@ -710,6 +873,7 @@ async fn run_bound(
             seed: crate::rand_u64(),
             series: sc.run.series,
             sniffer: sc.run.sniffer,
+            regions: regions[i].clone(),
         })
         .collect();
     // Kernel nodes: their agents take the plans and open the devices
@@ -759,6 +923,7 @@ async fn run_bound(
         meter.clone(),
         nodes.clone(),
         agg.clone(),
+        regions,
         stop_rx.clone(),
     ));
     tokio::time::sleep_until(t0.into()).await;
@@ -1063,6 +1228,17 @@ struct ConnResult {
     /// From the client's connect until a 0.5 s window reached 90 % of the
     /// steady rate.
     ramp_s: Option<f64>,
+    /// Bulk: MiB/s in the first 2 s after the client's connect.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    first_2s_mib_s: Option<f64>,
+    /// Bulk: from the client's connect until a 1 s window gave the
+    /// connection half of its fair share (the bulk connections' rate in
+    /// that window divided by how many were there all of it).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    fair_share_s: Option<f64>,
+    /// Bulk: MiB/s in each second of the run.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    mib_s_per_second: Vec<f64>,
     connect_s: Option<f64>,
     last_s: Option<f64>,
     /// Receiver: the longest gap without data, and the gaps over
@@ -1157,8 +1333,13 @@ fn assemble(
         let first = rcv.and_then(|c| c.first_s);
         let last = rcv.and_then(|c| c.last_s);
         let (mut steady, mut avg, mut ramp) = (0.0, 0.0, None);
+        let (mut first_2s, mut per_second) = (None, Vec::new());
         let end = measured_end(t, last);
         if bulk && let (Some(c0), Some(l)) = (connect, end) {
+            first_2s = Some(round(mib_s(tl.rate(&[p.slot], c0, c0 + 2.0)), 3));
+            per_second = (0..(l.ceil() as usize))
+                .map(|k| round(mib_s(tl.rate(&[p.slot], k as f64, k as f64 + 1.0)), 2))
+                .collect();
             let from = c0 + f * (l - c0);
             steady = mib_s(tl.rate(&[p.slot], from, l));
             avg = mib_s(tl.at(p.slot, l) / (l - c0).max(1e-9));
@@ -1199,6 +1380,9 @@ fn assemble(
             avg_mib_s: round(avg, 3),
             ttfb_ms: ttfb,
             ramp_s: ramp,
+            first_2s_mib_s: first_2s,
+            fair_share_s: None,
+            mib_s_per_second: per_second,
             connect_s: connect,
             last_s: last,
             stall_max_ms: round(rcv.map_or(0.0, |c| c.stall_max_ms), 1),
@@ -1211,6 +1395,60 @@ fn assemble(
             receiver_kernel: rcv.and_then(|c| c.kernel.clone()),
         });
     }
+
+    // The bulk connections: slot, connect and measured end.
+    let bulk: Vec<(usize, usize, f64, f64)> = conns
+        .iter()
+        .zip(&results)
+        .enumerate()
+        .filter(|(_, (p, _))| sc.transfers[p.transfer].kind == Kind::Bulk)
+        .filter_map(|(i, (p, r))| {
+            let end = measured_end(&sc.transfers[p.transfer], r.last_s)?;
+            Some((i, p.slot, r.connect_s?, end))
+        })
+        .collect();
+    for &(i, slot, c0, _) in &bulk {
+        let step = sc.run.sample.as_secs_f64().max(0.01);
+        let mut t = c0 + 1.0;
+        let last = bulk.iter().map(|b| b.3).fold(0.0, f64::max);
+        while t <= last {
+            let there: Vec<usize> = bulk
+                .iter()
+                .filter(|b| b.2 <= t - 1.0 && b.3 >= t)
+                .map(|b| b.1)
+                .collect();
+            if !there.is_empty() {
+                let fair = tl.rate(&there, t - 1.0, t) / there.len() as f64;
+                if fair > 0.0 && tl.rate(&[slot], t - 1.0, t) >= 0.5 * fair {
+                    results[i].fair_share_s = Some(round(t - c0, 2));
+                    break;
+                }
+            }
+            t += step;
+        }
+    }
+    // The window in which every bulk connection was there: its second
+    // half (after the last one joined and had time to settle).
+    let common = {
+        let from = bulk.iter().map(|b| b.2).fold(f64::MIN, f64::max);
+        let to = bulk.iter().map(|b| b.3).fold(f64::MAX, f64::min);
+        if !bulk.is_empty() && to > from {
+            let a = from + (to - from) / 2.0;
+            let rates: Vec<f64> = bulk.iter().map(|b| mib_s(tl.rate(&[b.1], a, to))).collect();
+            let lo = rates.iter().copied().fold(f64::MAX, f64::min);
+            let hi = rates.iter().copied().fold(0.0, f64::max);
+            json!({
+                "from_s": round(a, 2),
+                "to_s": round(to, 2),
+                "mib_s": round(rates.iter().sum::<f64>(), 3),
+                "jain": round(jain(&rates), 4),
+                "min_mib_s": round(lo, 3),
+                "max_mib_s": round(hi, 3),
+            })
+        } else {
+            Value::Null
+        }
+    };
 
     // Per transfer and in total.
     let mut transfers = Vec::new();
@@ -1325,6 +1563,14 @@ fn assemble(
                 "addr": n.addr,
                 "tcp_stack": sc.tcp_of(i).stack.name(),
                 "socket_buffers": o.socket_buffers,
+                "buffers_resident_new": o.buffers_resident_new,
+                "buffers_resident_max": tl
+                    .seconds
+                    .iter()
+                    .filter_map(|x| x.resident.get(i).copied().flatten())
+                    .max(),
+                "buffers_resident_end": o.buffers_resident_end,
+                "held_max": o.held_max,
                 "busy_s": o.busy_s,
                 "idle_s": o.idle_s,
                 "polls": o.polls,
@@ -1342,6 +1588,7 @@ fn assemble(
             v
         })
         .collect();
+    let busiest = busiest_per_second(&tl.seconds);
     // The kernel nodes' agents run the workload in processes of their own.
     let agents_cpu_s: Option<f64> = outcomes
         .iter()
@@ -1367,6 +1614,7 @@ fn assemble(
             "avg_mib_s": round(if a.wall > 0.0 { mib_s(total_bytes as f64 / a.wall) } else { 0.0 }, 3),
             "jain_connections": round(jain(&steady_all), 4),
             "jain_transfers": round(jain(&steady_transfers), 4),
+            "common": common,
         },
         "cpu": {
             "cores": round(a.cpu.cores, 3),
@@ -1380,11 +1628,17 @@ fn assemble(
                 Some(c) if gib > 0.0 => json!(round((cpu_s + c) / gib, 3)),
                 _ => Value::Null,
             },
+            "busiest_thread_per_second": busiest.iter().map(|b| round(b.0, 3)).collect::<Vec<_>>(),
+            "busiest_thread_name": busiest
+                .iter()
+                .max_by(|a, b| a.0.total_cmp(&b.0))
+                .map(|b| b.1.clone()),
         },
         "memory": {
             "rss_before": a.mem_before.rss,
             "rss_end": a.mem.rss,
             "peak_rss": a.mem.peak_rss,
+            "rss_per_second": tl.seconds.iter().map(|x| x.rss).collect::<Vec<_>>(),
         },
         "transfers": transfers,
         "connections": results,
@@ -1865,6 +2119,7 @@ mod tests {
     fn timeline_interpolates() {
         let tl = Timeline {
             samples: vec![(0.0, vec![0]), (1.0, vec![100]), (2.0, vec![300])],
+            seconds: Vec::new(),
         };
         assert_eq!(tl.at(0, 0.5), 50.0);
         assert_eq!(tl.at(0, 1.5), 200.0);
@@ -1893,24 +2148,139 @@ mod tests {
 
     #[test]
     fn read_rate_goes_to_the_receiver() {
-        let set = |extra: &[&str]| {
+        let sets = |extra: &[&str]| {
             let mut s = vec![
                 "transfer.0.read-rate=200mbit".to_string(),
-                "transfer.1.read-rate=8mbit".to_string(),
+                "transfer.1.read-rate=\"0\"".to_string(),
             ];
             s.extend(extra.iter().map(|x| x.to_string()));
-            parse(BOTH_WAYS, &s).unwrap()
+            s
         };
-        // A smoltcp receiver has no slow application.
-        let err = plan(&set(&[])).unwrap_err().to_string();
-        assert!(err.contains("read-rate"), "{err}");
+        let mut stacks = vec![vec![]];
         if crate::kernel::AVAILABLE {
-            let (_, per_node) = plan(&set(&["tcp.stack=\"kernel\""])).unwrap();
-            // Upload: b receives; download: a receives.
+            stacks.push(vec!["tcp.stack=\"kernel\""]);
+        }
+        for extra in stacks {
+            let (_, per_node) = plan(&parse(BOTH_WAYS, &sets(&extra)).unwrap()).unwrap();
+            // Upload: b receives; download: a receives (and stalls).
             assert_eq!(per_node[1][0].read_rate, Some(25_000_000));
             assert_eq!(per_node[0][0].read_rate, None);
-            assert_eq!(per_node[0][1].read_rate, Some(1_000_000));
+            assert_eq!(per_node[0][1].read_rate, Some(0));
             assert_eq!(per_node[1][1].read_rate, None);
+        }
+    }
+
+    #[test]
+    fn plans_buffers_stagger_and_idle() {
+        let mut sc = parse(
+            BOTH_WAYS,
+            &[
+                "tcp.buffers=split".into(),
+                "tcp.budget=1MiB".into(),
+                "transfer.0.connections=3".into(),
+                "transfer.0.stagger=\"2s\"".into(),
+                "transfer.1.kind=idle".into(),
+            ],
+        )
+        .unwrap();
+        let topo = sc.network.topology(Path::new(".")).unwrap();
+        sc.resolve_nodes(&topo).unwrap();
+        let (conns, per_node) = plan(&sc).unwrap();
+        assert_eq!(conns.len(), 4);
+        // The split counts the pair's connections of all transfers.
+        for p in per_node.iter().flatten() {
+            assert_eq!(p.buffers, (256 << 10, 256 << 10));
+        }
+        let starts: Vec<u64> = per_node[0].iter().map(|p| p.start.as_secs()).collect();
+        assert_eq!(starts, [0, 2, 4, 0]);
+        assert!(per_node[0].iter().all(|p| p.end == Duration::from_secs(60)));
+        assert!(matches!(per_node[0][3].work, Work::Idle));
+        assert!(matches!(per_node[1][3].work, Work::Idle));
+    }
+
+    /// Two staggered uploads and an idle connection under a shared send
+    /// budget, the second upload's reader stalled until the end.
+    const BUDGET: &str = r#"
+        [network]
+        topology = "pair"
+        delay = "5ms"
+        rate = "100mbit"
+        queue = "1000p"
+
+        [tcp]
+        buffer = "1MiB"
+        buffers = "shared-send"
+        budget = "256KiB"
+
+        [run]
+        verify = true
+        grace = "30s"
+
+        [[node]]
+        name = "a"
+
+        [[node]]
+        name = "b"
+
+        [[transfer]]
+        name = "bulk"
+        client = "a"
+        server = "b"
+        connections = 2
+        stagger = "500ms"
+        duration = "2s"
+
+        [[transfer]]
+        name = "stalled"
+        client = "a"
+        server = "b"
+        read-rate = "0"
+        duration = "2s"
+
+        [[transfer]]
+        name = "idle"
+        kind = "idle"
+        client = "a"
+        server = "b"
+        duration = "2s"
+    "#;
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn shared_send_budget() {
+        let sc = parse(BUDGET, &["carrier.kind=\"datagram\"".into()]).unwrap();
+        let v = run_once(&sc, Path::new("."), 0, None).await.unwrap();
+        assert_eq!(v["complete"], json!(true), "{}", human(&v));
+        for c in v["connections"].as_array().unwrap() {
+            assert_eq!(c["bytes_sent"], c["bytes_received"], "{c}");
+            assert!(c["error"].is_null(), "{c}");
+        }
+        let a = &v["nodes"][0];
+        // Each socket has the budget. Together they hold about the budget
+        // (a node sending only), but a share that shrinks when a
+        // connection joins does not take back what the others hold
+        // already: the two connecting at once get half each, the one
+        // joining later a third (B/2 + B/2 + B/3 while the first drains;
+        // the stalled one never does).
+        assert_eq!(a["socket_buffers"], json!(4 * 2 * (256 << 10)), "{a}");
+        let held = a["held_max"].as_u64().unwrap();
+        assert!(held > 0 && held <= 3 * (256 << 10) / 2, "{a}");
+        let c = v["connections"].as_array().unwrap();
+        assert_eq!(c.len(), 4);
+        // Staggered: the second bulk connection connects 0.5 s later.
+        let c1 = c[1]["connect_s"].as_f64().unwrap();
+        assert!((0.5..0.7).contains(&c1), "{}", c[1]);
+        assert!(!c[0]["mib_s_per_second"].as_array().unwrap().is_empty());
+        // The stalled reader got its first byte at the end.
+        let first = c[2]["ttfb_ms"].as_f64().unwrap();
+        assert!(first >= 1900.0, "{}", c[2]);
+        assert_eq!(c[3]["bytes_received"], json!(0));
+        let common = &v["total"]["common"];
+        assert!(common["jain"].as_f64().unwrap() > 0.0, "{common}");
+        assert!(v["cpu"]["limited_by"].is_array(), "{}", v["cpu"]);
+        assert!(v["host"]["cores"].as_u64().unwrap() > 0);
+        if cfg!(target_os = "linux") {
+            assert!(a["buffers_resident_end"].as_u64().is_some(), "{a}");
+            assert!(!v["memory"]["rss_per_second"].as_array().unwrap().is_empty());
         }
     }
 

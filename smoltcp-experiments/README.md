@@ -422,6 +422,16 @@ ack-delay = "10ms"    # or "off"
 checksums = true
 # sack-recovery = true  # the patched build only (patches/); kernel nodes ignore it
 # min-rto = "200ms"     # the patched build only: smoltcp's minimum RTO (ditto)
+buffers = "own"       # smoltcp nodes: how the sockets to one peer share memory:
+                      # "own" (each its buffer), "split" (budget / connections
+                      # of the pair), "shared-send" (each socket keeps at most
+                      # max(budget-floor, budget / n) unacknowledged, n the
+                      # connections with data to send), "shared" (also the
+                      # receive window: unread data plus the window within
+                      # the share of the receiving connections; smoltcp with
+                      # the receive-limit patch, patches/)
+# budget = "8MiB"     # per pair and node, for every arrangement but "own"
+budget-floor = "4KiB" # the least share
 
 [carrier]
 kind = "stream"       # "stream", "stream-drop", "datagram", "datagram-drop"
@@ -467,17 +477,19 @@ tcp-cc = "none"                      # over tcp.cc for this node
 name = "upload"       # default "client->server"
 client = "requestor"  # connects
 server = "p1"         # listens
-kind = "bulk"         # or "requests"
+kind = "bulk"         # or "requests", or "idle" (open, no data, closed at the end)
 direction = "upload"  # bulk: "upload" (the client sends) or "download"
 connections = 1       # parallel TCP connections
 start = "0s"          # when the client connects
+stagger = "0s"        # connection k connects k * stagger after start
 duration = "10s"      # how long data is sent or requests are made
 amount = "256MiB"     # bulk: stop earlier after this much (all connections)
 every = "200ms"       # requests: one request every ...
 request = 100         # ... of this many bytes, answered with
 response = 100        # this many bytes
-# read-rate = "200mbit" # bulk into a kernel node: the receiving application
-                        # reads no faster (a slow reader; TCP's flow control)
+# read-rate = "200mbit" # bulk: the receiving application reads no faster
+                        # until the end (a slow reader; TCP's flow control);
+                        # "0": it reads nothing until the end (stalled)
 ```
 
 `scenarios/` has examples: `pair.toml` (one upload over one link; its nodes
@@ -497,7 +509,8 @@ taken as a string), e.g.
         --repeat 3 --label datagram-loss
 
 `--repeat N` runs the scenario N times, each on a new simulated network;
-`--label` is copied into the output.
+`--label` is copied into the output. `--check` only checks the scenario and
+the settings and prints it as a run would use it.
 
 ### Output
 
@@ -510,7 +523,10 @@ main fields:
   `valid` (the simulator kept up: no overload drops), `mtu`, `datagram` (the
   datagram size per pair);
 * `total`: all bulk transfers, steady and average MiB/s, Jain's index over
-  connections and over transfers;
+  connections and over transfers, and `common`: the second half of the time
+  in which every bulk connection was there (after the last one joined), the
+  MiB/s of all of them then, Jain's index of their rates and the lowest and
+  highest rate;
 * `transfers`: per transfer, bytes, steady and average MiB/s, Jain's index of
   its connections, retransmissions, timeouts, stalls, MiB/s in each second;
   for requests, the answer time percentiles;
@@ -524,7 +540,11 @@ main fields:
   that never came (`fast_retransmits_missed`), retransmission timeouts,
   out-of-order and duplicate segments received, zero windows,
   largest data in flight (overall and per second), round-trip times of the
-  data, and smoltcp's RTO as it computes it;
+  data, and smoltcp's RTO as it computes it; for bulk connections also the
+  MiB/s in the first 2 s after the connect, in each second of the run, and
+  the time from the connect until a 1 s window gave the connection half of
+  its fair share (`fair_share_s`: the bulk connections' rate in that window
+  over the number that were there all of it);
 * `pairs`: per node and peer, QUIC's view of the connection (RTT, congestion
   window, packets sent and lost; RTT and window sampled during the run),
   DATAGRAM frames sent and received, the datagrams dropped (`unsent`: QUIC's
@@ -540,9 +560,13 @@ main fields:
   millisecond; also the most and mean packets QUIC held unsent and the
   least room it reported);
 * `nodes`: per node, its smoltcp version (`tcp_stack`), socket buffer
-  bytes, the poll loop's busy and idle time (busy includes the time the
-  task waited for a worker thread), and per lane the packets, refused
-  transmit tokens and drops;
+  bytes allocated and how much of them was in memory (Linux
+  `/proc/self/pagemap`): right after each socket was made (summed), the
+  most in any second and at the end (`buffers_resident_*`), the most data
+  the sockets held at once (`held_max`: unacknowledged plus unread, every
+  round of the loop), the poll loop's busy and idle time (busy includes the
+  time the task waited for a worker thread), and per lane the packets,
+  refused transmit tokens and drops;
 * `series` (with `run.series`): the run at the end of every second. Per
   node (`nodes[].series`): the loop's rounds and waits, the time it spent
   in its rounds and in their parts (packets in, the workload, packets
@@ -556,10 +580,17 @@ main fields:
   carrier the queues now; per simulated link direction its queue and
   bytes in propagation now, deliveries and drops; the host drops; and the
   CPU seconds of every thread. Counters are totals from the start;
-* `cpu` (process, simulator and tokio threads, busiest thread, CPU seconds
-  per GiB delivered), `memory` (resident set size before, at the end and the
-  peak of the run), `simulator` (link counters, drops, timing error) and the
-  `scenario` as run.
+* `cpu` (process, simulator and tokio threads, busiest thread over the run
+  and in each second, CPU seconds per GiB delivered, and `limited_by`: why
+  the machine rather than the simulated network may have limited the run;
+  empty if nothing shows it: the busiest thread at 0.85 of a core or more
+  on average or at 0.95 or more in over a tenth of the seconds, the
+  runtime's workers or the whole process at 0.85 of the cores they have,
+  the simulator late by over 1 ms at the 99.9th percentile or dropping for
+  overload, a node's UDP receive buffer overflowing), `memory` (resident
+  set size before, at the end, the peak, and in each second), `host` (CPU
+  model, cores, kernel, runtime threads), `simulator` (link counters,
+  drops, timing error) and the `scenario` as run.
 
 Rates of a transfer with a `duration` are measured up to its end: data that
 the sender's TCP buffer still held then arrives later and is not counted (it
@@ -598,7 +629,9 @@ congestion window.
 `cargo test -p smoltcp-experiments` runs, besides the `local` transfers,
 three nodes on a star with transfers in both directions and two parallel
 connections, every byte checked, over each carrier (and over two lanes), and
-a transfer over a link with 1 % loss over each carrier; the three nodes
+a transfer over a link with 1 % loss over each carrier; two staggered
+uploads beside a stalled reader and an idle connection under a shared send
+budget; the three nodes
 again on smoltcp 0.8.1 over each carrier, the lossy transfer on 0.8.1 over
 the stream and datagram carriers, and a 0.8.1 node and a 0.14 node sending
 to each other, over the stream carrier and over a lossy datagram carrier.
@@ -670,3 +703,24 @@ before each cell; `shipped` and `patched` have to be built with
 
 The agents should run from a copy of the binary that is not rebuilt while
 they run.
+
+`docs/multi-connection.md` has 1 to 20 TCP connections inside the QUIC
+connection of one pair (tables `MC` for calibration, `M1` to `M4K`; `REF`
+the reference runs). They run on GitHub's runners,
+`.github/workflows/measure.yml`, started by hand: `build-measurement.sh OUT`
+builds `patched`, `patched-rl`, `smol` and `raw-patched` from the checkout
+and the diffs in `patches/`; `matrix.py plan` splits the cells into shards,
+`matrix.py shard I N` runs one (each run in its own process, reference runs
+at its start and end), and `matrix.py collect` merges the shards and prints
+the tables as Markdown, with the missing and failed runs, the shards whose
+reference runs deviate and the runs the runner limited (`cpu.limited_by`
+not empty, or for a run without TCP its busiest thread at 0.85 of a core
+or the runtime's workers at 0.85 of theirs); the figures in the tables are the median and range
+of the other runs. The same commands work locally:
+
+    smoltcp-experiments/build-measurement.sh $OUT/bin
+    python3 smoltcp-experiments/matrix.py shard 0 1 --tables MC --runs 3 \
+        --out $OUT/mc --bin patched=$OUT/bin/patched --bin patched-rl=$OUT/bin/patched-rl \
+        --bin smol=$OUT/bin/smol --bin raw-patched=$OUT/bin/raw-patched
+    python3 smoltcp-experiments/matrix.py collect --tables MC --runs 3 --shards 1 \
+        --in $OUT/mc --out $OUT/mc-merged

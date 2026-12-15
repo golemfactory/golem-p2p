@@ -769,26 +769,34 @@ async fn work(
             out.done = true;
         }
         Work::Receive => {
-            // A slow reader reads at most `read_rate` bytes a second, in
-            // reads of at most 1/100 s of it: after each read it waits as
-            // long as the bytes take at that rate. A reader that waited for
-            // data catches up by at most READ_SLACK, so it never reads
-            // faster than the rate for longer than that.
+            // A slow reader reads at most `read_rate` bytes a second until
+            // the end, in reads of at most 1/100 s of it: after each read
+            // it waits as long as the bytes take at that rate. A reader
+            // that waited for data catches up by at most READ_SLACK, so it
+            // never reads faster than the rate for longer than that. A
+            // stalled one (0) reads nothing until the end.
             let rate = p.read_rate;
-            let chunk = rate.map_or(CHUNK, |r| (r / 100).clamp(1024, CHUNK as u64) as usize);
-            let mut buf = vec![0u8; chunk];
+            if rate == Some(0) {
+                tokio::time::sleep_until(end.into()).await;
+            }
+            let chunk = rate
+                .filter(|r| *r > 0)
+                .map_or(CHUNK, |r| (r / 100).clamp(1024, CHUNK as u64) as usize);
+            let mut buf = vec![0u8; CHUNK];
             let mut last: Option<Instant> = None;
             let mut next_read: Option<Instant> = None;
             loop {
-                if let Some(t) = next_read {
+                if let Some(t) = next_read.filter(|t| *t < end) {
                     tokio::time::sleep_until(t.into()).await;
                 }
-                let n = s.read(&mut buf).await.map_err(|e| io_error(&e))?;
+                let limited = Instant::now() < end && rate.is_some_and(|r| r > 0);
+                let most = if limited { chunk } else { CHUNK };
+                let n = s.read(&mut buf[..most]).await.map_err(|e| io_error(&e))?;
                 let now = Instant::now();
                 if n == 0 {
                     break;
                 }
-                if let Some(r) = rate {
+                if let Some(r) = rate.filter(|r| *r > 0 && limited) {
                     let floor = now.checked_sub(READ_SLACK).unwrap_or(now);
                     let from = next_read.map_or(now, |t| t.max(floor));
                     next_read = Some(from + Duration::from_secs_f64(n as f64 / r as f64));
@@ -882,6 +890,14 @@ async fn work(
             }
             sh.look(&mut diag, i, true);
             s.shutdown().await.map_err(|e| io_error(&e))?;
+            out.done = true;
+        }
+        Work::Idle => {
+            tokio::time::sleep_until(end.into()).await;
+            s.shutdown().await.map_err(|e| io_error(&e))?;
+            let mut buf = [0u8; 1024];
+            while s.read(&mut buf).await.map_err(|e| io_error(&e))? > 0 {}
+            wait_fin_acked(sh, &mut diag, i).await?;
             out.done = true;
         }
     }

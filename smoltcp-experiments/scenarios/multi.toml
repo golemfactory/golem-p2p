@@ -1,0 +1,38 @@
+# Two transfers between two nodes on one link (500 Mbit/s, 45 ms each way,
+# 90 ms round trip, a 2 MiB drop-tail queue): the multi-connection
+# measurements (docs/multi-connection.md, matrix.py) set their connections,
+# kind, direction and reading application with `--set`, e.g. one upload of
+# 19 connections beside a stalled reader, idle connections or requests.
+description = "two transfers on one pair"
+
+[network]
+topology = "pair"
+delay = "45ms"
+rate = "500mbit"
+queue = "2MiB"
+
+[tcp]
+mtu = 1500
+buffer = "7680KiB"
+
+[carrier]
+kind = "stream"
+
+[[node]]
+name = "a"
+
+[[node]]
+name = "b"
+
+[[transfer]]
+name = "bulk"
+client = "a"
+server = "b"
+duration = "20s"
+
+[[transfer]]
+name = "other"
+client = "a"
+server = "b"
+direction = "download"
+duration = "20s"

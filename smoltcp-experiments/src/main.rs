@@ -19,6 +19,7 @@ mod local;
 mod node;
 mod raw;
 mod report;
+mod residency;
 mod router;
 mod router081;
 mod scenario;

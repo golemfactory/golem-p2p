@@ -16,6 +16,34 @@ docs/smoltcp-versions.md.
     matrix.py summary RESULTS [--prefix ID] [COLUMN ...]
         per cell the median of its runs and the range, as a Markdown table
 
+The tables of docs/multi-connection.md (MC, REF, M1 to M4K) run on GitHub's
+runners (.github/workflows/measure.yml), split into shards:
+
+    matrix.py cells-json [--tables T,...] [--filter REGEX] [--threads N]
+        the cells as JSON (id, table, build, arguments, namespace
+        settings, estimated seconds per run)
+    matrix.py plan [--tables ...] [--filter ...] [--runs R] --shards N
+        [--github-output FILE]
+        the shards that have work (`shards=[...]` to FILE) and a Markdown
+        overview (cells, runs, runner minutes per table and shard)
+    matrix.py shard I N --out DIR --bin BUILD=PATH ... [--tables ...]
+        [--filter ...] [--runs R] [--threads N] [--no-ref] [--list]
+        runs shard I of N, one run per process and one at a time, between
+        reference runs (table REF) at its start and end: DIR/results.jsonl
+        (one JSON line per run, with its cell, repetition and shard),
+        DIR/runner.json, DIR/logs/. Repetition k of a cell goes to shard
+        (crc32(id) + k * max(1, N // R)) mod N: the same for a given N
+        whatever the filter, the repetitions of a cell on different shards.
+        Kernel cells need the namespaces (kernel-netns.sh up 2, GP2PK_DIR);
+        their settings are set before each cell, every one of them.
+    matrix.py collect --in DIR --out DIR [--tables ...] [--filter ...]
+        [--runs R] [--shards N]
+        merges the shards' results (DIR/*/results.jsonl) into
+        OUT/merged.jsonl (without the per-second series, which stay in the
+        shards' files), prints the tables as Markdown with the missing and
+        failed runs, shards whose reference runs deviate and runs limited by
+        the runner's CPU
+
 Builds: `shipped` and `patched` are smoltcp-experiments built from this
 repository and with large-window QUIC (docs/simulated-network.md, section
 5); `asm32` and `smol` are the patched build with smoltcp variants (32
@@ -38,12 +66,17 @@ before each kernel cell `run` sets the namespaces through kernel-netns.sh
 (root)."""
 
 import argparse
+import glob
 import json
 import os
+import platform
+import re
 import shlex
 import statistics
 import subprocess
 import sys
+import time
+import zlib
 from collections import OrderedDict
 
 SC = 'smoltcp-experiments/scenarios'
@@ -838,6 +871,228 @@ def table_dy():
     return out
 
 
+# docs/multi-connection.md: 1 to 20 TCP connections inside the one QUIC
+# connection of a pair, measured on GitHub's runners
+# (.github/workflows/measure.yml; the subcommands cells-json, plan, shard and
+# collect). Two configurations: `stream`, smoltcp 0.14 as pinned with one QUIC
+# stream per TCP connection and the carrier waiting (build `patched`;
+# `patched-rl`, the same with smoltcp's receive limit, where the receive side
+# shares a budget), and `chosen`, the datagram carrier with back-pressure,
+# smoltcp without congestion control, 32 assembler segments, SACK recovery
+# and the receive limit (build `smol`; IP MTU 1161). QUIC's Cubic, a clean
+# path.
+#
+# Sizes follow the link rate R (s = R / 1 Gbit/s), so that every rate has
+# the same queueing time and the same buffers relative to its path:
+#   link queue                 4 MiB x s (34 ms at any rate)
+#   path P                     R x RTT / 8 + the queue, rounded up to 256 KiB
+#   QUIC stream window         32 MiB x s, send window four times that
+#   QUIC datagram send buffer  1 MiB x s, carrier queue 256 KiB x s
+# (the last three rounded up to a power of two). Buffers and budgets are
+# given in units of P.
+MRATES = [50, 100, 200, 500]
+MSECS = 20
+MCONFS = ['stream', 'chosen']
+MCONF = {'stream': '--set carrier.lanes=per-connection',
+         'chosen': '--set carrier.kind=datagram --set tcp.sack-recovery=true'}
+# One transfer (pair.toml) or two (multi.toml); all their settings below.
+MPAIR = f'sim --scenario {SC}/pair.toml --set run.grace=10s'
+MTWO = f'sim --scenario {SC}/multi.toml --set run.grace=10s'
+# run.threads of the M tables other than MC (`--threads`).
+MTHREADS = [2]
+# The namespaces of a kernel end like the provider's VM (docs/kernel-tcp-over-quic.md,
+# section 3): Cubic, pfifo_fast, the kernel's buffer maxima (tcp_wmem 4 MiB,
+# tcp_rmem 32 MiB); a TUN queue of 10000 packets. Every setting given, none
+# taken from the machine.
+MKERNEL = ('mtu=1500 txqueuelen=10000 qdisc=pfifo_fast cc=cubic '
+           'rmem=4096,131072,33554432 wmem=4096,16384,4194304')
+
+
+def _pow2(x):
+    p = 1
+    while p < x:
+        p *= 2
+    return p
+
+
+def msizes(rate, rtt):
+    """KiB: link queue, path P, QUIC stream window, datagram send buffer,
+    carrier queue at `rate` Mbit/s and a round trip of `rtt` ms."""
+    s = rate / 1000
+    queue = round(4096 * s)
+    path = rate * 1e6 * int(rtt) / 1e3 / 8 / 1024 + queue
+    return {'queue': queue, 'path': -(-int(path) // 256) * 256, 'sw': _pow2(32768 * s),
+            'dsb': _pow2(1024 * s), 'cq': _pow2(256 * s)}
+
+
+def mnet(rate, rtt, threads=None):
+    z = msizes(rate, rtt)
+    return j(f'--set network.rate={rate}mbit', f'--set network.queue={z["queue"]}KiB',
+             f'--set network.delay={DDELAY[rtt]}', f'--set quic.stream-window={z["sw"]}KiB',
+             f'--set quic.send-window={4 * z["sw"]}KiB', f'--set quic.datagram-send-buffer={z["dsb"]}KiB',
+             f'--set carrier.queue={z["cq"]}KiB', f'--set run.threads={threads or MTHREADS[0]}')
+
+
+def mbuf(arr, kib):
+    """Buffers: `own` (each socket `kib`), `split`, `shared-send` or
+    `shared` (a budget of `kib` per pair and node)."""
+    if arr == 'own':
+        return f'--set tcp.buffer={kib}KiB'
+    return f'--set tcp.buffers=\\"{arr}\\" --set tcp.budget={kib}KiB'
+
+
+def mcell(cid, conf, rate, rtt, *extra, arr='own', units=1.0, n=1, secs=MSECS, threads=None, series=True,
+          two=False):
+    """A cell of the M tables: `n` connections of the first transfer for
+    `secs`, buffers `arr` of `units` times the path; `two`: with the second
+    transfer of multi.toml (set up by `extra`)."""
+    kib = max(64, int(msizes(rate, rtt)['path'] * units) // 64 * 64)
+    build = 'smol' if conf == 'chosen' else ('patched-rl' if arr == 'shared' else 'patched')
+    t = threads or MTHREADS[0]
+    cid = cid if t == 2 or cid.startswith('MC-') else f'{cid}-t{t}'
+    return (cid, build, j(MTWO if two else MPAIR, mnet(rate, rtt, t), MCONF[conf], mbuf(arr, kib),
+                          f'--set transfer.0.connections={n}', f'--set transfer.0.duration={secs}s',
+                          '--set run.series=true' if series else '', *extra))
+
+
+def table_mc():
+    """Calibration: one connection, both configurations, 50 to 500 Mbit/s,
+    36 and 90 ms, 2 and 4 runtime threads; plain QUIC streams for
+    comparison. Shows where the runner, not the path, limits."""
+    out = []
+    for rate in MRATES:
+        for rtt in ['36', '90']:
+            for t in [2, 4]:
+                for conf in MCONFS:
+                    out.append(mcell(f'MC-{conf}-{rate}m-r{rtt}-t{t}', conf, rate, rtt, threads=t, series=False))
+                z = msizes(rate, rtt)
+                out.append((f'MC-raw-{rate}m-r{rtt}-t{t}', 'raw-patched',
+                            f'--delay-ms {DDELAY[rtt][:-2]} --rate {rate}mbit --queue {z["queue"]}KiB '
+                            f'--secs {MSECS} --threads {t} --sim-spin-us 0 '
+                            f'--stream-window {z["sw"]}KiB --send-window {4 * z["sw"]}KiB'))
+    return out
+
+
+def table_ref():
+    """The reference runs at the start and end of every shard: fixed
+    settings (500 Mbit/s, 90 ms, 2 threads, 15 s), plain QUIC streams and
+    one TCP connection of each configuration."""
+    z = msizes(500, '90')
+    out = [(f'REF-raw', 'raw-patched',
+            f'--delay-ms 45 --rate 500mbit --queue {z["queue"]}KiB --secs 15 --threads 2 --sim-spin-us 0 '
+            f'--stream-window {z["sw"]}KiB --send-window {4 * z["sw"]}KiB')]
+    for conf in MCONFS:
+        out.append(mcell(f'REF-{conf}', conf, 500, '90', secs=15, threads=2, series=False))
+    return out
+
+
+MNS = [1, 2, 4, 8, 16, 20]
+# The main link rate of the M tables and the slower one, Mbit/s (the cell
+# ids carry them).
+MMAIN = 500
+MSLOW = 100
+
+
+def table_m1():
+    """Scaling: 1 to 20 connections starting together, each with its own
+    buffer of the path's size; the main and the slower rate, 36 and 90 ms."""
+    return [mcell(f'M1-{conf}-n{n}-{rate}m-r{rtt}', conf, rate, rtt, n=n)
+            for rate in [MMAIN, MSLOW] for rtt in ['36', '90'] for n in MNS for conf in MCONFS]
+
+
+def table_m1s():
+    """Staggered joins: connections joining one after another over 20 s
+    (stagger 20 s / n), then 20 s all together; own buffers of the path's
+    size."""
+    out = []
+    for rate, rtts, ns in [(MMAIN, ['36', '90'], [4, 8, 20]), (MSLOW, ['90'], [20])]:
+        for rtt in rtts:
+            for n in ns:
+                for conf in MCONFS:
+                    out.append(mcell(f'M1S-{conf}-n{n}-{rate}m-r{rtt}', conf, rate, rtt,
+                                     f'--set transfer.0.stagger={20000 // n}ms', n=n, secs=40))
+    return out
+
+
+def table_m2():
+    """Buffer arrangements: own buffers, a static split of a budget B per
+    pair, the send side shared (smoltcp as it is), both sides shared (the
+    receive limit); B of half, one and two paths; 1 and 20 connections."""
+    out = []
+    units = {'p05': 0.5, 'p1': 1.0, 'p2': 2.0}
+    for rtt in ['36', '90']:
+        for u, x in units.items():
+            for conf in MCONFS:
+                out.append(mcell(f'M2-{conf}-own-{u}-n1-{MMAIN}m-r{rtt}', conf, MMAIN, rtt, units=x))
+                for arr in ['split', 'shared-send', 'shared']:
+                    out.append(mcell(f'M2-{conf}-{arr}-{u}-n20-{MMAIN}m-r{rtt}', conf, MMAIN, rtt,
+                                     arr=arr, units=x, n=20))
+        for conf in MCONFS:
+            out.append(mcell(f'M2-{conf}-own-p2-n20-{MMAIN}m-r{rtt}', conf, MMAIN, rtt, units=2.0, n=20))
+    for arr in ['split', 'shared-send', 'shared']:
+        for conf in MCONFS:
+            out.append(mcell(f'M2-{conf}-{arr}-p1-n20-{MSLOW}m-r90', conf, MSLOW, '90', arr=arr, n=20))
+    return out
+
+
+def table_m2i():
+    """One busy connection beside 19 idle ones, under each arrangement
+    (budget of one path)."""
+    return [mcell(f'M2I-{conf}-{arr}-{MMAIN}m-r90', conf, MMAIN, '90', '--set transfer.1.kind=idle',
+                  '--set transfer.1.connections=19', '--set transfer.1.direction=upload', arr=arr, two=True)
+            for arr in ['own', 'split', 'shared-send', 'shared'] for conf in MCONFS]
+
+
+def table_m3r():
+    """A request connection (100 bytes answered with 1000, every 50 ms)
+    beside 1, 4 and 19 bulk connections of the same pair."""
+    req = j('--set transfer.1.kind=requests', '--set transfer.1.direction=upload', '--set transfer.1.every=50ms',
+            '--set transfer.1.request=100', '--set transfer.1.response=1000', '--set transfer.1.start=2s',
+            '--set transfer.1.duration=17s')
+    return [mcell(f'M3R-{conf}-{arr}-n{n}-{MMAIN}m-r{rtt}', conf, MMAIN, rtt, req, arr=arr, n=n, two=True)
+            for rtt in ['36', '90'] for n in [1, 4, 19] for arr in ['own', 'shared'] for conf in MCONFS]
+
+
+def table_m3s():
+    """One slow (8 Mbit/s) or stalled (reads nothing until the end) reader
+    beside 3 or 19 other connections of the same pair."""
+    out = []
+    for n in [4, 20]:
+        for reader, rate in [('slow', '8mbit'), ('stalled', '0')]:
+            for arr in ['own', 'shared']:
+                for conf in MCONFS:
+                    out.append(mcell(f'M3S-{conf}-{arr}-{reader}-n{n}-{MMAIN}m-r90', conf, MMAIN, '90',
+                                     '--set transfer.1.direction=upload',
+                                     f'--set transfer.1.read-rate=\\"{rate}\\"', arr=arr, n=n - 1, two=True))
+    return out
+
+
+def table_m3b():
+    """Uploads and downloads at once: 1, 4 and 10 connections each way."""
+    return [mcell(f'M3B-{conf}-n{n}x2-{MMAIN}m-r{rtt}', conf, MMAIN, rtt, f'--set transfer.1.connections={n}',
+                  '--set transfer.1.duration=20s', n=n, two=True)
+            for rtt in ['36', '90'] for n in [1, 4, 10] for conf in MCONFS]
+
+
+def table_m4k():
+    """A kernel at one end (node b, like the provider's VM, MKERNEL): 1, 4
+    and 20 connections, the kernel receiving (upload) or sending
+    (download), 36 and 90 ms, 30 s."""
+    out = []
+    for rtt in ['36', '90']:
+        for n in [1, 4, 20]:
+            for d in ['upload', 'download']:
+                for conf in MCONFS:
+                    cid, build, cell = mcell(f'M4K-{conf}-{d}-n{n}-{MMAIN}m-r{rtt}', conf, MMAIN, rtt,
+                                             f'--set transfer.0.direction={d}', '--set node.1.tcp-stack=kernel',
+                                             n=n, secs=30)
+                    out.append((cid, build, cell, MKERNEL))
+    return out
+
+
+MTABLES = ['M1', 'M1S', 'M2', 'M2I', 'M3R', 'M3S', 'M3B', 'M4K']
+
+
 TABLES = {'A': table_a, 'B': table_b, 'Bs': table_bs, 'C': table_c, 'D': table_d, 'E': table_e, 'F': table_f,
           'G': table_g, 'VA': table_va, 'VB': table_vb, 'VC': table_vc, 'VD': table_vd, 'VE': table_ve,
           'VF': table_vf, 'VG': table_vg, 'VM': table_vm, 'VS': table_vs, 'VT': table_vt,
@@ -846,7 +1101,9 @@ TABLES = {'A': table_a, 'B': table_b, 'Bs': table_bs, 'C': table_c, 'D': table_d
           'K5': table_k5, 'K6': table_k6, 'K7': table_k7, 'K8': table_k8, 'KD': table_kd,
           'K5X': table_k5x, 'KS': table_ks,
           'DR': table_dr, 'DW': table_dw, 'DM': table_dm, 'DT': table_dt, 'DB': table_db, 'DL': table_dl,
-          'DX': table_dx, 'DS': table_ds, 'DA': table_da, 'DZ': table_dz, 'DO': table_do, 'DY': table_dy}
+          'DX': table_dx, 'DS': table_ds, 'DA': table_da, 'DZ': table_dz, 'DO': table_do, 'DY': table_dy,
+          'MC': table_mc, 'REF': table_ref, 'M1': table_m1, 'M1S': table_m1s, 'M2': table_m2, 'M2I': table_m2i,
+          'M3R': table_m3r, 'M3S': table_m3s, 'M3B': table_m3b, 'M4K': table_m4k}
 NETNS = 'smoltcp-experiments/kernel-netns.sh'
 
 
@@ -1177,7 +1434,7 @@ def cell_text(runs, col):
             vals.append(float(x))
     if not vals:
         return '-'
-    if col in ('valid', 'complete'):
+    if col in ('valid', 'complete', 'limited'):
         return f'{int(sum(vals))}/{len(vals)}'
     med, lo, hi = statistics.median(vals), min(vals), max(vals)
     return fmt(med) if lo == hi else f'{fmt(med)} ({fmt(lo)}-{fmt(hi)})'
@@ -1191,6 +1448,391 @@ def summary(args):
         if args.prefix and not cid.startswith(args.prefix):
             continue
         print(f'| {cid} | {len(rs)} | ' + ' | '.join(cell_text(rs, c) for c in cols) + ' |')
+
+
+# --- The shards of the M tables (GitHub Actions) -------------------------
+
+ALL_M = ['MC'] + MTABLES
+
+
+def _tables(arg):
+    names = MTABLES if arg in (None, '', 'all') else [t.strip() for t in arg.split(',') if t.strip()]
+    unknown = [t for t in names if t not in TABLES]
+    if unknown:
+        sys.exit(f'unknown tables {unknown}; known: {", ".join(TABLES)}')
+    return names
+
+
+def selected(tables, filt):
+    """(table, cell) of the tables, the cells whose id matches `filt`."""
+    rx = re.compile(filt) if filt else None
+    out = []
+    for t in tables:
+        for cell in TABLES[t]():
+            if rx is None or rx.search(cell[0]):
+                out.append((t, cell))
+    return out
+
+
+def run_secs(cell):
+    """Estimated wall time of one run of a cell, s: the transfer and about
+    5 s for the process, the simulator and endpoints before it and the last
+    data after it (measured: 0.3 to 1.8 s on a fast machine); a kernel cell
+    also its namespace settings."""
+    cid, build, args, *ns = cell
+    if build.startswith('raw'):
+        return int(re.search(r'--secs (\d+)', args).group(1)) + 5
+    d = [int(x) for x in re.findall(r'transfer\.\d\.duration=(\d+)s', args)]
+    return max(d or [15]) + 5 + (3 if ns else 0)
+
+
+def shard_of(cid, rep, n, runs):
+    return (zlib.crc32(cid.encode()) + rep * max(1, n // max(1, runs))) % n
+
+
+def work(tables, filt, runs, n):
+    """Every run: (shard, table, cell, repetition)."""
+    return [(shard_of(c[0], k, n, runs), t, c, k) for t, c in selected(tables, filt) for k in range(runs)]
+
+
+def cells_json(args):
+    print(json.dumps([{'id': c[0], 'table': t, 'build': c[1], 'args': c[2], 'namespaces': c[3] if len(c) > 3 else None,
+                       'secs': run_secs(c)} for t, c in selected(_tables(args.tables), args.filter)], indent=1))
+
+
+REF_SECS = sum(run_secs(c) for c in TABLES['REF']())
+# A shard's checkout, download of the binaries and namespaces, s.
+SETUP_SECS = 120
+
+
+def plan(args):
+    tables = _tables(args.tables)
+    w = work(tables, args.filter, args.runs, args.shards)
+    if not w:
+        sys.exit('no cell matches')
+    per = [0] * args.shards
+    for s_, t, c, k in w:
+        per[s_] += run_secs(c)
+    busy = [i for i in range(args.shards) if per[i]]
+    if args.github_output:
+        with open(args.github_output, 'a') as f:
+            f.write(f'shards={json.dumps(busy)}\n')
+    print(f'### Plan: {len(w)} runs of {len(w) // max(1, args.runs)} cells, {args.runs} per cell, '
+          f'{len(busy)} of {args.shards} shards\n')
+    print('| table | cells | runs | runner minutes |')
+    print('|---|---|---|---|')
+    for t in tables:
+        tw = [x for x in w if x[1] == t]
+        if tw:
+            print(f'| {t} | {len({x[2][0] for x in tw})} | {len(tw)} | {sum(run_secs(x[2]) for x in tw) / 60:.0f} |')
+    extra = 2 * REF_SECS + SETUP_SECS
+    total = sum(per) + extra * len(busy)
+    print(f'\nEstimated: {total / 60:.0f} runner minutes, of them {sum(per) / 60:.0f} for the cells and '
+          f'{extra / 60:.1f} per shard for the reference runs and the setup; a shard takes '
+          f'{(min(per[i] for i in busy) + extra) / 60:.0f} to {(max(per) + extra) / 60:.0f} minutes, '
+          f'the build before them about 10.')
+
+
+def host_info():
+    model = None
+    try:
+        for line in open('/proc/cpuinfo'):
+            if line.startswith('model name'):
+                model = line.split(':', 1)[1].strip()
+                break
+    except OSError:
+        pass
+    mem = None
+    try:
+        for line in open('/proc/meminfo'):
+            if line.startswith('MemTotal'):
+                mem = int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    return {'cpu_model': model, 'cpus': os.cpu_count(),
+            'usable_cpus': len(os.sched_getaffinity(0)) if hasattr(os, 'sched_getaffinity') else None,
+            'memory': mem, 'kernel': platform.release(), 'python': platform.python_version()}
+
+
+def _gp2pk_up():
+    d = os.environ.get('GP2PK_DIR')
+    return bool(d) and all(os.path.exists(os.path.join(d, f'gp2pk{k}.sock')) for k in (0, 1))
+
+
+def run_one(cell, bins, out_dir, extra, timeout_factor=3):
+    """Runs one repetition of a cell in its own process; the JSON line of
+    the run with `extra` added, or a line of kind `failed`."""
+    cid, build, args, *ns = cell
+    base = {'label': cid, **extra}
+    if build not in bins:
+        return {'kind': 'failed', **base, 'error': f'no binary for build {build}'}
+    if ns:
+        if not _gp2pk_up():
+            return {'kind': 'failed', **base, 'error': 'no kernel namespaces (kernel-netns.sh up 2, GP2PK_DIR)'}
+        r = subprocess.run([NETNS, 'set', 'all'] + ns[0].split(), capture_output=True, text=True)
+        if r.returncode != 0:
+            return {'kind': 'failed', **base, 'error': f'kernel-netns.sh set: {r.stderr.strip()[-500:]}'}
+    cmd = [bins[build]] + shlex.split(args) + ['--repeat', '1', '--label', cid]
+    log = os.path.join(out_dir, 'logs', f'{cid}-r{extra.get("rep", 0)}-{extra.get("phase", "cell")}.log')
+    t0 = time.time()
+    try:
+        with open(log, 'w') as err:
+            r = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=err, text=True,
+                               timeout=run_secs(cell) * timeout_factor + 60)
+        code, stdout = r.returncode, r.stdout
+    except subprocess.TimeoutExpired as e:
+        code, stdout = 'timeout', (e.stdout or b'').decode() if isinstance(e.stdout, bytes) else (e.stdout or '')
+    elapsed = round(time.time() - t0, 1)
+    runs = [json.loads(x) for x in stdout.splitlines() if x.startswith('{')]
+    runs = [v for v in runs if v.get('kind') in (None, 'run')]
+    if not runs:
+        return {'kind': 'failed', **base, 'exit': code, 'elapsed_s': elapsed,
+                'error': f'no result (exit {code}); see logs/{os.path.basename(log)}'}
+    v = runs[-1]
+    v.update(extra)
+    v['exit'] = code
+    v['elapsed_s'] = elapsed
+    v['runner_limited'] = runner_limits(v)
+    return v
+
+
+def runner_limits(v):
+    """Why the runner's CPU, not the simulated path, may have limited a
+    run: the tool's own verdict (`cpu.limited_by`), for plain QUIC streams
+    the busiest thread and the runtime's workers."""
+    if 'limited_by' in v.get('cpu', {}):
+        return v['cpu']['limited_by']
+    c, r = v.get('cpu', {}), []
+    if c.get('max_thread_cores', 0) >= 0.85:
+        r.append(f'busiest thread {c["max_thread_cores"]:.2f} cores on average')
+    threads = v.get('threads') or 0
+    if threads and c.get('tokio_cores', 0) >= 0.85 * threads:
+        r.append(f'runtime workers {c["tokio_cores"]:.2f} of {threads} cores')
+    return r
+
+
+def shard(args):
+    tables = _tables(args.tables)
+    bins = dict(b.split('=', 1) for b in args.bin)
+    os.makedirs(os.path.join(args.out, 'logs'), exist_ok=True)
+    mine = [x for x in work(tables, args.filter, args.runs, args.n) if x[0] == args.i]
+    # Kernel cells last; otherwise in table order, by id and repetition.
+    order = {t: k for k, t in enumerate(tables)}
+    mine.sort(key=lambda x: (len(x[2]) > 3, order[x[1]], x[2][0], x[3]))
+    if args.list:
+        for _, t, c, rep in mine:
+            print(json.dumps({'cell': c[0], 'table': t, 'rep': rep, 'kernel': len(c) > 3, 'secs': run_secs(c)}))
+        return
+    info = {'kind': 'runner', 'shard': args.i, 'shards': args.n, 'runs': args.runs, 'tables': tables,
+            'filter': args.filter, 'cells': len(mine), 'started': time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime()),
+            'run_id': os.environ.get('GITHUB_RUN_ID'), 'run_attempt': os.environ.get('GITHUB_RUN_ATTEMPT'),
+            **host_info()}
+    res = os.path.join(args.out, 'results.jsonl')
+    failed = 0
+
+    def put(v):
+        with open(res, 'a') as f:
+            f.write(json.dumps(v) + '\n')
+
+    def refs(phase):
+        for c in ([] if args.no_ref else TABLES['REF']()):
+            put(run_one(c, bins, args.out, {'kind': 'ref', 'phase': phase, 'shard': args.i, 'rep': 0}))
+
+    put(info)
+    refs('start')
+    for k, (_, t, c, rep) in enumerate(mine):
+        print(f'[{k + 1}/{len(mine)}] {c[0]} run {rep + 1}', file=sys.stderr, flush=True)
+        v = run_one(c, bins, args.out, {'cell': c[0], 'table': t, 'rep': rep, 'shard': args.i, 'shards': args.n})
+        failed += v.get('kind') == 'failed'
+        put(v)
+    refs('end')
+    info['finished'] = time.strftime('%Y-%m-%dT%H:%M:%SZ', time.gmtime())
+    with open(os.path.join(args.out, 'runner.json'), 'w') as f:
+        json.dump(info, f, indent=1)
+    print(f'shard {args.i}/{args.n}: {len(mine)} runs, {failed} without a result', file=sys.stderr)
+    sys.exit(1 if failed else 0)
+
+
+# Columns of the M tables (summary and collect).
+def _common(v, key):
+    return ((v.get('total') or {}).get('common') or {}).get(key)
+
+
+def _nodes_sum(v, key, agg=sum):
+    vals = [n.get(key) for n in v.get('nodes', []) if n.get(key) is not None]
+    return agg(vals) if vals else None
+
+
+def _transfer(v, i, key):
+    ts = v.get('transfers', [])
+    return ts[i].get(key) if len(ts) > i else None
+
+
+def _bulk0(v):
+    t0 = (v.get('transfers') or [{}])[0].get('name')
+    return [c for c in _conns(v) if c.get('transfer') == t0]
+
+
+def _first2(v):
+    xs = [c['first_2s_mib_s'] for c in _bulk0(v) if c.get('first_2s_mib_s') is not None]
+    return min(xs) / max(xs) if len(xs) > 1 and max(xs) > 0 else None
+
+
+COLUMNS.update([
+    ('common', lambda v: _common(v, 'mib_s')),
+    ('cjain', lambda v: _common(v, 'jain')),
+    ('cmin', lambda v: _common(v, 'min_mib_s')),
+    ('cmax', lambda v: _common(v, 'max_mib_s')),
+    ('t0_steady', lambda v: _transfer(v, 0, 'steady_mib_s')),
+    ('t1_steady', lambda v: _transfer(v, 1, 'steady_mib_s')),
+    ('fair_s', lambda v: max([c['fair_share_s'] for c in _conns(v) if c.get('fair_share_s') is not None] or [None])),
+    ('first2_minmax', _first2),
+    ('busiest', lambda v: v['cpu']['max_thread_cores']),
+    ('busiest_s', lambda v: max(v['cpu'].get('busiest_thread_per_second') or [None])),
+    ('limited', lambda v: int(bool(v.get('runner_limited', v['cpu'].get('limited_by'))))),
+    ('alloc_mib', lambda v: _nodes_sum(v, 'socket_buffers') / 2**20),
+    ('res_new_mib', lambda v: _nodes_sum(v, 'buffers_resident_new') / 2**20),
+    ('res_mib', lambda v: _nodes_sum(v, 'buffers_resident_max') / 2**20),
+    ('res_end_mib', lambda v: _nodes_sum(v, 'buffers_resident_end') / 2**20),
+    ('held_mib', lambda v: _nodes_sum(v, 'held_max', max) / 2**20),
+    ('rss_mib', lambda v: max(v['memory'].get('rss_per_second') or [v['memory']['peak_rss']]) / 2**20),
+])
+MCOLS = ['steady', 'common', 'cjain', 'cmin', 'rto', 'retx_mib', 'rtt50', 'cpu_s_gib', 'busiest', 'limited',
+         'complete']
+MEXTRA = {'MC': ['steady', 'avg', 'rtt50', 'cores', 'cpu_s_gib', 'busiest', 'busiest_s', 'limited', 'complete'],
+          'M1S': MCOLS + ['fair_s'],
+          'M1': MCOLS + ['first2_minmax', 'peak_rss_mib'],
+          'M2': MCOLS + ['alloc_mib', 'res_new_mib', 'res_mib', 'held_mib', 'peak_rss_mib'],
+          'M2I': MCOLS + ['alloc_mib', 'res_new_mib', 'res_mib', 'held_mib', 'peak_rss_mib'],
+          'M3R': MCOLS + ['req_p50', 'req_p99', 'req_max'],
+          'M3S': MCOLS + ['t0_steady', 't1_steady', 'held_mib', 'res_mib'],
+          'M3B': MCOLS + ['t0_steady', 't1_steady'],
+          # The kernel sending (download) and receiving (upload).
+          'M4K': MCOLS + ['k_retx', 'k_rto', 'k_rwnd_lim_s', 'k_sndbuf_lim_s', 'k_rcvwnd_mib', 'k_rmem_mib']}
+# A shard's reference runs deviate when a figure is this far from the
+# median of all shards.
+REF_TOLERANCE = {'steady': 0.10, 'cpu_s_gib': 0.20}
+
+
+def _strip(v):
+    v = dict(v)
+    v.pop('series', None)
+    if 'nodes' in v:
+        v['nodes'] = [{k: x for k, x in n.items() if k != 'series'} for n in v['nodes']]
+    return v
+
+
+def collect(args):
+    tables = _tables(args.tables)
+    files = sorted(glob.glob(os.path.join(args.indir, '**', 'results.jsonl'), recursive=True))
+    runs, refs, runners = [], [], []
+    for f in files:
+        for line in open(f):
+            if not line.startswith('{'):
+                continue
+            v = json.loads(line)
+            k = v.get('kind')
+            if k == 'runner':
+                runners.append(v)
+            elif k == 'ref' or v.get('phase'):
+                refs.append(v)
+            else:
+                runs.append(v)
+    os.makedirs(args.out, exist_ok=True)
+    with open(os.path.join(args.out, 'merged.jsonl'), 'w') as f:
+        for v in runners + refs + runs:
+            f.write(json.dumps(_strip(v)) + '\n')
+
+    p = print
+    p(f'## Measurements: {len(runs)} runs from {len(runners)} shards\n')
+    models = OrderedDict()
+    for r in runners:
+        models.setdefault((r.get('cpu_model'), r.get('cpus')), []).append(r['shard'])
+    p('| CPU | cpus | shards |')
+    p('|---|---|---|')
+    for (m, c), sh in models.items():
+        p(f'| {m} | {c} | {", ".join(str(x) for x in sorted(sh))} |')
+
+    # Missing and failed runs against the plan.
+    want = {(c[0], k) for _, _, c, k in work(tables, args.filter, args.runs, args.shards)} if args.shards else set()
+    got = {(v.get('cell') or v.get('label'), v.get('rep', 0)) for v in runs}
+    missing = sorted(want - got)
+    failed = [v for v in runs if v.get('kind') == 'failed']
+    incomplete = [v for v in runs if v.get('kind') != 'failed' and not (v.get('complete', v.get('valid')))]
+    limited = [v for v in runs if v.get('kind') != 'failed' and v.get('runner_limited')]
+    planned = len(want) if args.shards else 'not known (no --shards)'
+    p(f'\nRuns planned {planned}, with a result {len(runs) - len(failed)}, without one {len(failed)}, '
+      f'missing {len(missing)}, not complete or not valid {len(incomplete)}, limited by the runner {len(limited)}.\n')
+    if missing:
+        p('Missing: ' + ', '.join(f'{c} (run {k + 1}, shard {shard_of(c, k, args.shards, args.runs)})'
+                                  for c, k in missing[:200]) + '\n')
+    for title, vs in [('Without a result', failed), ('Not complete or not valid', incomplete)]:
+        if vs:
+            p(f'{title}: ' + ', '.join(f'{v.get("cell") or v.get("label")} (run {v.get("rep", 0) + 1}, shard '
+                                       f'{v.get("shard")}{": " + v["error"] if v.get("error") else ""})'
+                                       for v in vs[:200]) + '\n')
+
+    # The reference runs: per shard against the median of all.
+    if refs:
+        p('### Reference runs (start / end of each shard)\n')
+        p('| shard | ' + ' | '.join(f'{c[0]} MiB/s' for c in TABLES['REF']())
+          + ' | cpu s/GiB (TCP) | busiest thread, cores | deviates |')
+        p('|---|' + '---|' * (len(TABLES['REF']()) + 3))
+        med = {}
+        for c in TABLES['REF']():
+            for col in REF_TOLERANCE:
+                xs = [_col(v, col) for v in refs if v.get('label') == c[0]]
+                xs = [x for x in xs if x is not None]
+                med[(c[0], col)] = statistics.median(xs) if xs else None
+        for sh in sorted({v.get('shard') for v in refs}, key=lambda x: (x is None, x)):
+            mine = [v for v in refs if v.get('shard') == sh]
+            bad, cells = [], []
+            for c in TABLES['REF']():
+                vs = [v for v in mine if v.get('label') == c[0]]
+                cells.append(' / '.join(fmt(_col(v, 'steady') or 0) for v in vs) or '-')
+                for v in vs:
+                    for col, tol in REF_TOLERANCE.items():
+                        x, m = _col(v, col), med[(c[0], col)]
+                        if x is not None and m and abs(x / m - 1) > tol:
+                            bad.append(f'{c[0]} {col} {x / m - 1:+.0%} ({v.get("phase")})')
+            cpu = ' / '.join(fmt(_col(v, 'cpu_s_gib') or 0) for v in mine if v.get('label') != 'REF-raw')
+            busiest = ' / '.join(fmt(_col(v, 'busiest') or 0) for v in mine)
+            p(f'| {sh} | ' + ' | '.join(cells) + f' | {cpu} | {busiest} | {"; ".join(bad) or "no"} |')
+        p('')
+
+    by_table = OrderedDict()
+    for v in runs:
+        if v.get('kind') != 'failed':
+            by_table.setdefault(v.get('table'), OrderedDict()).setdefault(v.get('cell') or v['label'], []).append(v)
+    for t in tables:
+        cells = by_table.get(t)
+        if not cells:
+            continue
+        cols = MEXTRA.get(t, MCOLS)
+        p(f'### {t}\n')
+        p('Median and range of the runs the runner did not limit (`runs`: those of all); '
+          '`limited` and `complete` count all runs.\n')
+        p('| cell | runs | ' + ' | '.join(cols) + ' |')
+        p('|---|---|' + '---|' * len(cols))
+        order = {c[0]: k for k, c in enumerate(TABLES[t]())}
+        for cid in sorted(cells, key=lambda x: order.get(x, 1 << 30)):
+            rs = cells[cid]
+            ok = [v for v in rs if not v.get('runner_limited')]
+            p(f'| {cid} | {len(ok)}/{len(rs)} | '
+              + ' | '.join(cell_text(rs if c in ('limited', 'complete') else ok, c) for c in cols) + ' |')
+        p('')
+    if limited:
+        p('### Runs limited by the runner\n')
+        for v in limited[:100]:
+            p(f'* {v.get("cell")} run {v.get("rep", 0) + 1} (shard {v.get("shard")}): '
+              + '; '.join(v['runner_limited']))
+
+
+def _col(v, col):
+    try:
+        return COLUMNS[col](v)
+    except (KeyError, IndexError, TypeError, ZeroDivisionError, ValueError):
+        return None
 
 
 def main():
@@ -1209,8 +1851,42 @@ def main():
     s.add_argument('results')
     s.add_argument('--prefix')
     s.add_argument('columns', nargs='*', metavar='COLUMN', help=', '.join(COLUMNS))
+
+    def common(q, runs=True):
+        q.add_argument('--tables', default='all', help=f'comma-separated (all: {",".join(MTABLES)})')
+        q.add_argument('--filter', default='', help='regular expression on the cell ids')
+        q.add_argument('--threads', type=int, help='run.threads of the M tables but MC (default 2)')
+        if runs:
+            q.add_argument('--runs', type=int, default=3)
+    q = sub.add_parser('cells-json')
+    common(q, runs=False)
+    q = sub.add_parser('plan')
+    common(q)
+    q.add_argument('--shards', type=int, required=True)
+    q.add_argument('--github-output')
+    q = sub.add_parser('shard')
+    q.add_argument('i', type=int)
+    q.add_argument('n', type=int)
+    common(q)
+    q.add_argument('--out', required=True)
+    q.add_argument('--bin', action='append', default=[], metavar='BUILD=PATH')
+    q.add_argument('--no-ref', action='store_true', help='without the reference runs')
+    q.add_argument('--list', action='store_true', help='only list the runs of the shard (JSON lines)')
+    q = sub.add_parser('collect')
+    common(q)
+    q.add_argument('--shards', type=int)
+    q.add_argument('--in', dest='indir', required=True)
+    q.add_argument('--out', required=True)
     args = p.parse_args()
-    if args.cmd == 'cells':
+    if getattr(args, 'threads', None):
+        if args.threads not in (1, 2, 3, 4, 6, 8):
+            p.error('--threads: 1 to 8')
+        MTHREADS[0] = args.threads
+    if args.cmd in ('cells-json', 'plan', 'shard', 'collect'):
+        if args.cmd == 'shard' and not 0 <= args.i < args.n:
+            p.error('shard: 0 <= I < N')
+        {'cells-json': cells_json, 'plan': plan, 'shard': shard, 'collect': collect}[args.cmd](args)
+    elif args.cmd == 'cells':
         for cid, build, cell, *ns in TABLES[args.table]():
             print(f'{cid}|{build}|{cell}' + (f'|{ns[0]}' if ns else ''))
     elif args.cmd == 'run':
