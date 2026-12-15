@@ -14,7 +14,7 @@ on:
   workflow_dispatch:
     inputs:
       tables:
-        description: "Tables of matrix.py, comma-separated (all: M1,M1S,M2,M2I,M3R,M3S,M3B,M4K; MC: calibration)"
+        description: "Tables of matrix.py, comma-separated (all: M1,M1S,M2,M2I,M3R,M3S,M3B,M4K,M4KS; MC: calibration)"
         type: string
         default: all
       filter:

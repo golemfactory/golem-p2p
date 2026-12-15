@@ -16,7 +16,7 @@ docs/smoltcp-versions.md.
     matrix.py summary RESULTS [--prefix ID] [COLUMN ...]
         per cell the median of its runs and the range, as a Markdown table
 
-The tables of docs/multi-connection.md (MC, REF, M1 to M4K) run on GitHub's
+The tables of docs/multi-connection.md (MC, REF, M1 to M4KS) run on GitHub's
 runners (.github/workflows/measure.yml), split into shards:
 
     matrix.py cells-json [--tables T,...] [--filter REGEX] [--threads N]
@@ -1074,23 +1074,38 @@ def table_m3b():
             for rtt in ['36', '90'] for n in [1, 4, 10] for conf in MCONFS]
 
 
-def table_m4k():
-    """A kernel at one end (node b, like the provider's VM, MKERNEL): 1, 4
-    and 20 connections, the kernel receiving (upload) or sending
-    (download), 36 and 90 ms, 30 s."""
+def _m4k(table, ns, arr='own'):
+    """The kernel cells of `table`: `ns` connections, buffers `arr` of one
+    path on the smoltcp node (named in the id unless `own`)."""
+    tag = '' if arr == 'own' else f'{arr}-'
     out = []
     for rtt in ['36', '90']:
-        for n in [1, 4, 20]:
+        for n in ns:
             for d in ['upload', 'download']:
                 for conf in MCONFS:
-                    cid, build, cell = mcell(f'M4K-{conf}-{d}-n{n}-{MMAIN}m-r{rtt}', conf, MMAIN, rtt,
+                    cid, build, cell = mcell(f'{table}-{conf}-{tag}{d}-n{n}-{MMAIN}m-r{rtt}', conf, MMAIN, rtt,
                                              f'--set transfer.0.direction={d}', '--set node.1.tcp-stack=kernel',
-                                             n=n, secs=30)
+                                             arr=arr, n=n, secs=30)
                     out.append((cid, build, cell, MKERNEL))
     return out
 
 
-MTABLES = ['M1', 'M1S', 'M2', 'M2I', 'M3R', 'M3S', 'M3B', 'M4K']
+def table_m4k():
+    """A kernel at one end (node b, like the provider's VM, MKERNEL): 1, 4
+    and 20 connections, the kernel receiving (upload) or sending
+    (download), 36 and 90 ms, 30 s; the smoltcp node with buffers of one
+    path per connection."""
+    return _m4k('M4K', [1, 4, 20])
+
+
+def table_m4ks():
+    """As M4K, with the smoltcp node on a budget of one path per pair shared
+    on both sides (`tcp.buffers = "shared"`): 4 and 20 connections (one
+    connection has the whole budget, which is M4K's own buffer)."""
+    return _m4k('M4KS', [4, 20], arr='shared')
+
+
+MTABLES = ['M1', 'M1S', 'M2', 'M2I', 'M3R', 'M3S', 'M3B', 'M4K', 'M4KS']
 
 
 TABLES = {'A': table_a, 'B': table_b, 'Bs': table_bs, 'C': table_c, 'D': table_d, 'E': table_e, 'F': table_f,
@@ -1103,7 +1118,8 @@ TABLES = {'A': table_a, 'B': table_b, 'Bs': table_bs, 'C': table_c, 'D': table_d
           'DR': table_dr, 'DW': table_dw, 'DM': table_dm, 'DT': table_dt, 'DB': table_db, 'DL': table_dl,
           'DX': table_dx, 'DS': table_ds, 'DA': table_da, 'DZ': table_dz, 'DO': table_do, 'DY': table_dy,
           'MC': table_mc, 'REF': table_ref, 'M1': table_m1, 'M1S': table_m1s, 'M2': table_m2, 'M2I': table_m2i,
-          'M3R': table_m3r, 'M3S': table_m3s, 'M3B': table_m3b, 'M4K': table_m4k}
+          'M3R': table_m3r, 'M3S': table_m3s, 'M3B': table_m3b, 'M4K': table_m4k,
+          'M4KS': table_m4ks}
 NETNS = 'smoltcp-experiments/kernel-netns.sh'
 
 
@@ -1708,7 +1724,9 @@ MEXTRA = {'MC': ['steady', 'avg', 'rtt50', 'cores', 'cpu_s_gib', 'busiest', 'bus
           'M3S': MCOLS + ['t0_steady', 't1_steady', 'held_mib', 'res_mib'],
           'M3B': MCOLS + ['t0_steady', 't1_steady'],
           # The kernel sending (download) and receiving (upload).
-          'M4K': MCOLS + ['k_retx', 'k_rto', 'k_rwnd_lim_s', 'k_sndbuf_lim_s', 'k_rcvwnd_mib', 'k_rmem_mib']}
+          'M4K': MCOLS + ['k_retx', 'k_rto', 'sim_qfull', 'tun_drops', 'ooo_unans', 'k_rwnd_lim_s', 'k_sndbuf_lim_s',
+                          'k_rcvwnd_mib', 'k_rmem_mib']}
+MEXTRA['M4KS'] = MEXTRA['M4K'] + ['held_mib', 'res_mib']
 # A shard's reference runs deviate when a figure is this far from the
 # median of all shards.
 REF_TOLERANCE = {'steady': 0.10, 'cpu_s_gib': 0.20}

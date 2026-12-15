@@ -705,7 +705,7 @@ The agents should run from a copy of the binary that is not rebuilt while
 they run.
 
 `docs/multi-connection.md` has 1 to 20 TCP connections inside the QUIC
-connection of one pair (tables `MC` for calibration, `M1` to `M4K`; `REF`
+connection of one pair (tables `MC` for calibration, `M1` to `M4KS`; `REF`
 the reference runs). They run on GitHub's runners,
 `.github/workflows/measure.yml`, started by hand: `build-measurement.sh OUT`
 builds `patched`, `patched-rl`, `smol` and `raw-patched` from the checkout
