@@ -125,9 +125,12 @@ connection, section 5.1; split was not measured with requests.)
   budget the budget (7.5 MiB). The receiving node holds about one path
   for a reader that never reads, in both arrangements.
 * **Both directions at once carry the link both ways** (measured): 101 to
-  107 MiB/s in total at the median, Jain's index 1.00. One datagram run of three with one
-  connection each way lost 7 s in one direction to three successive
-  timeouts; five local runs did not repeat it (section 5.3).
+  107 MiB/s in total at the median, Jain's index 1.00. With one datagram
+  connection each way, 2 of 13 runs at 36 ms collapsed in the middle of
+  the run, to 63.7 and 76.5 MiB/s in total, when one direction lost 3 to
+  7 s to successive timeouts; the cause is not found. At 90 ms every one of
+  13 runs lost one direction for 1.1 s to a timeout at the start
+  (section 5.3).
 * **With the kernel at one end** (measured, section 6): one kernel sender at
   90 ms is held to 30 to 35 MiB/s by its 4 MiB send buffer on either
   carrier; four or twenty kernel senders reach the link. Twenty kernel
@@ -137,9 +140,15 @@ connection, section 5.1; split was not measured with requests.)
   contradicts, for 20 connections, the proposal's finding that nothing was
   dropped at the kernel's device. In datagrams the kernel resends 2 300
   to 13 000 segments per run with 4 or 20 connections, and 20 kernel
-  senders share with Jain's index 0.82 to 0.93 at 90 ms. A first local run
-  with a shared budget on the smoltcp end removed the TUN drops on both
-  carriers (one run per cell; the full table is prepared, section 8).
+  senders share with Jain's index 0.82 to 0.93 at 90 ms. A shared budget
+  on the smoltcp end (table M4KS, three runs per cell) removed the TUN
+  drops in every run, the kernel's retransmissions and the long round trip
+  on the stream (137 ms instead of 839 at 90 ms), and the uneven sharing in
+  datagrams (0.99 to 1.00). It did not hold the first burst of 20 kernel
+  senders in datagrams: at 90 ms they still resend about 9 800 segments
+  per run, nearly all in the first three seconds, about as many as with
+  own buffers. The likely cause is how the tool's share rule counts
+  receiving connections at the start (inferred, section 6.3).
 * **The condition "several TCP connections on one pair are measured" of
   the proposal is met in the simulator, with caveats** (section 7.3): in
   datagrams it needs a budget per pair, not per connection, and the
@@ -155,8 +164,9 @@ of 36 or 90 ms, no random loss and no reordering. Node a runs smoltcp, node
 b runs smoltcp or (tables M4K and M4KS) the Linux kernel in a network
 namespace behind a TUN device. The connections of a table start together
 unless stated otherwise; bulk transfers last 20 s (M1, M2, M2I, M3R, M3S,
-M3B), 30 s (M4K, M4KS) or 40 s (M1S). Each cell ran three times; tables give
-the median and, where the runs differ, the range in brackets.
+M3B), 30 s (M4K, M4KS) or 40 s (M1S). Each cell ran three times (one cell
+of M3B ten times more, section 5.3); tables give the median and, where the
+runs differ, the range in brackets.
 
 ### 2.2 Sizes per rate
 
@@ -211,9 +221,10 @@ answer time is from the request's write to the answer's last byte.
 ### 2.5 Measuring on GitHub's runners
 
 The tables ran on GitHub's hosted runners (workflow
-`.github/workflows/measure.yml`, started by hand): 20 shards of 30 to 31
-runs each, one run at a time per runner, 612 runs in all, each shard 10 to
-16.5 minutes after a 5.7-minute build. A runner has 4 virtual CPUs; the
+`.github/workflows/measure.yml`, started by hand; workflow run
+49540265424): 20 shards of 30 to 31 runs each, one run at a time per
+runner, 612 runs in all, each shard 10 to 16.5 minutes after a 5.7-minute
+build. A runner has 4 virtual CPUs; the
 shards drew six CPU models (Intel Xeon 6975P-C, Platinum 8573C and 8370C;
 AMD EPYC 9V74, 9V45 and 7763).
 
@@ -227,18 +238,19 @@ larger machine and are not repeated here.
 
 **Calibration.** Before the tables, one connection of each configuration
 and plain QUIC streams ran at 50, 100, 200 and 500 Mbit/s, 36 and 90 ms,
-with 2 and 4 runtime threads, three times each, on the runners (144 runs)
-and on the local machine (8 CPUs reserved). The share of the link's rate
-was the same on both: 0.95 to 0.96 for plain QUIC, 0.92 to 0.93 for the
-stream, 0.90 to 0.92 for chosen. The runners spent more CPU: at 500 Mbit/s
-with 4 threads 37 to 41 CPU seconds per GiB for TCP against 25 to 32
-locally, and with 2 threads the busiest thread was at 0.63 to 0.80 of a
-core on average and up to 0.94 in single seconds (locally 0.45 to 0.48).
-All tables therefore run with 4 threads, where the busiest thread was at
-0.47 to 0.53 of a core on the runners. Two calibration runs were limited:
-one at 50 Mbit/s and 36 ms with 4 threads by a timing error of 1.9 ms, one
-at 500 Mbit/s and 36 ms with 2 threads by its busiest thread (0.87 of a
-core) and its workers; none at 500 Mbit/s with 4 threads.
+with 2 and 4 runtime threads, three times each, on the runners (144 runs,
+workflow run 49536230367) and on the local machine (8 CPUs reserved). The
+share of the link's rate was the same on both: 0.95 to 0.96 for plain
+QUIC, 0.92 to 0.93 for the stream, 0.90 to 0.92 for chosen. The runners
+spent more CPU: at 500 Mbit/s with 4 threads 37 to 41 CPU seconds per GiB
+for TCP against 25 to 32 locally, and with 2 threads the busiest thread
+was at 0.63 to 0.80 of a core on average and up to 0.94 in single seconds
+(locally 0.45 to 0.48). All tables therefore run with 4 threads, where the
+busiest thread was at 0.47 to 0.53 of a core on the runners. Two
+calibration runs were limited: one at 50 Mbit/s and 36 ms with 4 threads
+by a timing error of 1.9 ms, one at 500 Mbit/s and 36 ms with 2 threads by
+its busiest thread (0.87 of a core) and its workers; none at 500 Mbit/s
+with 4 threads.
 
 **Reference runs.** Every shard ran plain QUIC, the stream and chosen at
 500 Mbit/s and 90 ms (2 threads, 15 s) at its start and its end. Their
@@ -264,6 +276,19 @@ packet was dropped for overload or at a node's receive buffer. Outside the
 kernel cells the simulator's timing error at the 99.9th percentile was 84
 to 144 µs at the median of each table.
 
+**Two runs after the tables.** Table M4KS (section 6.3; workflow run
+49550450833): 48 runs in six shards, all with a result, one limited by the
+simulator's timing (section 8). The datagram cell of M3B with one
+connection each way, ten runs per round trip (section 5.3; workflow run
+49550501209): 20 runs in four shards, all with a result, none limited.
+Their shards drew the models above and a Xeon 6973P-C; the reference runs
+gave 57.1, 55.4 and 54.6 MiB/s on every shard, as before. In both runs the
+busiest thread stayed at or below 0.60 of a core on average and 0.62 in
+any second, the process used at most 2.5 of its 4 CPUs, and no packet was
+dropped for overload or at a node's receive buffer. The simulator's
+timing error at the 99.9th percentile was 80 to 981 µs in M4KS (median
+466), raised as in M4K, and 83 to 196 µs in M3B.
+
 **How the tool was ruled out.** For every finding below: the busiest
 thread and the process stayed under the limits above; the nodes' loops
 were busy at most 49 % of the time (median 7 to 20 % per table; a kernel
@@ -285,7 +310,7 @@ and the rules of the runners, one run at a time on 8 reserved CPUs:
   trip), since the runners' timing error was raised there (median 649 µs);
 * one run per carrier of the kernel sending to a smoltcp node with a
   shared budget (table M4KS), to check that the cells work before a run on
-  the runners;
+  the runners (whose runs section 6.3 uses);
 * five runs of the datagram cell with one connection each way at 36 ms,
   for its outlier (section 5.3).
 
@@ -652,17 +677,64 @@ round trip that grows with N.
 One run of three in the datagram cell with one connection each way at
 36 ms collapsed: 10 s into the run both directions stalled; one recovered
 after about 2 s, the other after about 7 s and three timeouts in a row of
-1, 2 and 4 s, with 24 MiB resent; its total was 63.7 MiB/s. The run was
-not limited (busiest thread 0.50, timing error 157 µs); it ran on an EPYC
-7763. In it
-the senders missed 3 and 2 fast retransmits (a fast retransmit that the
-device refuses because the carrier's queue is full is dropped by smoltcp
-0.14, README), against 0 or 1 in the other two runs, and the receivers
-left 14 065 and 16 570 out-of-order segments unanswered for want of free
-ranges, against 0 to 6 888. Five local runs of the cell did not
-repeat it (106 MiB/s, 0 or 1 timeout each). The cause is not found; the
-counters point to the missed fast retransmits that `datagram-carrier.md`
-describes (inferred).
+1, 2 and 4 s, with 24 MiB resent; its total was 63.7 MiB/s. Five local
+runs of the cell did not repeat it (106 MiB/s, 0 or 1 timeout each). The
+cell therefore ran ten more times per round trip on the runners
+(section 8), with nodes a and b as in 2.1:
+
+| round trip | total MiB/s | timeouts per run | when, which direction | MiB resent per run |
+|---|---|---|---|---|
+| 36 ms | 106 (76.5–107) | none in 4 runs, one in 5, three in 1 | the single ones at 1.9 to 2.1 s, b to a, 1.0 s each | 8.3 (0–26.6) |
+| 90 ms | 102 (99.0–106) | one in every run | 2.9 to 3.3 s, a to b in 9 runs, 1.1 s each | 23.8 (18.1–27.0) |
+
+Measured: the collapse repeated once, at 36 ms (76.5 MiB/s). Over both
+matrices 2 of 13 runs at 36 ms collapsed, none of 13 at 90 ms and none of
+5 local runs; the other runs at 36 ms carried 104.7 to 107.8 MiB/s in
+total. At 90 ms a timeout at the start is the rule: every one of the 13
+runs lost one direction for 1.1 s at 2.9 to 3.3 s, and carried 99.0 to
+106 MiB/s in total.
+
+What the two slow runs have that the others do not (measured, from the
+per-second rates and the counters):
+
+* No sign of a loss at the start: both directions at 53 MiB/s from the
+  second second on, as in the runs that lost nothing at all. Of the other
+  eleven runs at 36 ms, eight lost data in their first seconds (six of
+  them with a timeout at about 2 s, from b to a), and three lost nothing
+  in 20 s.
+* Then, 9 to 11 s into the run, both directions fell in the same second,
+  with 3 872 and 2 503 datagrams dropped at the link's queue (5 888 and
+  4 423 in the first slow run), against at most 1 021 per direction in
+  any other run at 36 ms. Until then the per-second rates show both
+  directions at 50 to 53 MiB/s.
+* Then timeouts in a row from a to b, of 1 and 2 s (1, 2 and 4 s in the
+  first slow run), and one of 1 s from b to a (two in the first); 13.2
+  and 13.5 MiB resent. The direction from a to b lost about 3 s (7 s in
+  the first slow run).
+* Both had the highest timing error among the runs of the cell in their
+  matrix (196 and 157 µs at the 99.9th percentile, against 83 to 158 µs
+  in the other 24 runs), far below the 1 ms limit, with the busiest
+  thread at 0.44 and 0.50 of a core. They ran on a Xeon 8370C and an
+  EPYC 7763; the same 8370C runner ran another run at 36 ms without any
+  loss (105.6 MiB/s).
+
+What does not set them apart: every timeout in all 26 runs, slow or not,
+followed a third duplicate ACK that brought no fast retransmit (the
+tool's count of missed fast retransmits equals the timeouts in every
+direction of every run), and the receivers' unanswered out-of-order
+segments, 8 475 to 16 570 per direction in the slow runs, reach 12 284 in
+ordinary runs at 90 ms. The missed fast retransmits therefore do not
+explain the slow runs; they are how every timeout here begins.
+
+Inferred, not checked: with own buffers of one path each way only TCP's
+windows limit the data in flight (QUIC's congestion window ended at 20 to
+51 MB in the three runs without a loss, the senders kept their whole
+4.25 MiB in flight), and the link's queues stay close to full (maxima of
+1.3 to 2.0 MiB of 2 MiB in those three runs). A run that passes the start
+without a loss runs at that edge, and in 2 of 5 such runs both directions
+then overflowed at once. What set this off the records do not show: they
+hold no per-second drops and no QUIC state over time. Both directions
+were measured with own buffers only.
 
 ### 5.4 Egress order and the starting burst with 20 connections
 
@@ -726,9 +798,9 @@ What it says:
 
 * **One kernel sender at 90 ms is held by its send buffer** (measured):
   30 to 35 MiB/s on either carrier, the limit of a send buffer of at most
-  4 MiB; the proposal (section 3.5) found the same limit at 1 Gbit/s. With 4 or 20
-  connections each has its own send buffer, and together they reach the
-  link.
+  4 MiB; the proposal (section 3.5) found the same limit at 1 Gbit/s.
+  With 4 or 20 connections each has its own send buffer, and together
+  they reach the link.
 * **Twenty kernel senders overflow the TUN device's queue of 10 000
   packets** (measured). On the stream at 90 ms: 21 077 to 26 730 drops per
   run locally, 14 227 to 29 159 in the runners' limited runs; the kernel
@@ -756,26 +828,99 @@ What it says:
   the runners' timing error was raised in these cells (median 649 µs
   against 84 to 144 elsewhere), so no conclusion is drawn for 36 ms.
 
-### 6.3 A first look at a shared budget against the kernel
+### 6.3 A shared budget against the kernel
 
-One local run per cell, 20 kernel senders at 90 ms, the smoltcp node with
-a shared budget of P (table M4KS, which has 4 and 20 connections, both
-directions and both round trips, and is prepared for the runners):
+Table M4KS repeats the cells of M4K with 4 and 20 connections, with the
+smoltcp node on a shared budget of P instead of own buffers; the kernel
+end is unchanged. Three runs per cell on the runners (section 2.5). The
+kernel sending (download to smoltcp), the rows "own" from 6.2 (the
+stream's from the local runs):
 
 | cell | MiB/s | fairness | kernel retransmissions | TUN drops | TCP round trip, median, ms |
 |---|---|---|---|---|---|
-| stream, own P each (6.2) | 55.0 | 1.00 | 25 309 | 23 904 | 839 |
-| stream, shared P | 55.3 | 1.00 | 0 | 0 | 137 |
-| chosen, own P each (6.2, local) | 54.3 | 0.89 | 10 452 | 663 | 117 |
-| chosen, shared P | 54.6 | 0.99 | 11 038 | 0 | 115 |
+| 36 ms, 4, own | 55.4 / 54.6 | 1.00 / 0.99 | 0 / 6 741 | 0 / 0 | 238 / 70 |
+| 4, shared | 55.4 / 54.5 | 1.00 / 0.97 (0.96–1.00) | 0 / 97 (32–926) | 0 / 0 | 77 / 70 |
+| 20, own | 55.1 / 54.6 | 1.00 / 0.74; local 0.99 | 0 / 2 323 | 0 / 1 221 | 806 / 71 |
+| 20, shared | 55.4 / 54.6 | 1.00 / 1.00 | 0 / 1 146 (1 013–1 618) | 0 / 0 | 77 / 71 |
+| 90 ms, 4, own | 55.3 / 54.4 | 1.00 / 0.98 | 0 / 13 051 | 0 / 0 | 306 / 127 |
+| 4, shared | 55.4 / 54.0 | 1.00 / 0.97 (0.96–0.97) | 0 / 182 (151–658) | 0 / 0 | 137 / 117 |
+| 20, own | 55.0 / 54.6 | 1.00 / 0.84; local 0.89 | 25 309 / 9 568 | 23 904 / 780 | 839 / 117 |
+| 20, shared | 55.3 / 54.6 | 1.00 / 0.99 (0.99–1.00) | 0 / 9 778 (9 142–9 888) | 0 / 0 | 137 / 115 |
 
-Measured once: the receive limit holds the kernel senders to one path in
-total, which removes the TUN drops on both carriers and the stream's
-delay, and evens out the datagram connections. The kernel's
-retransmissions in datagrams remain; they come from losses at the link and
-the receiver's out-of-order ranges, which the budget does not change
-(inferred). Unmodified smoltcp (shared-send) would behave like own buffers
-here, since it cannot limit what the kernel sends (inferred, section 4.4).
+What it says:
+
+* **No TUN drops** (measured): none in any of the 48 runs, against about
+  24 000 per run on the stream and 646 to 1 568 in datagrams with 20
+  connections and own buffers. The receive limit held the kernel senders
+  back on every connection: they were limited by the offered window for
+  56 to 115 s in total with 4 connections and 384 to 587 s with 20, in
+  runs of 30 s (with own buffers 0 to 5 s). From the fifth second on, the
+  kernel senders together never had more than one path unacknowledged
+  (at most 1.00 P in any sample; in datagrams with own buffers up to 1.7
+  to 5.7 P), and no connection much more than its share (from the
+  kernel's own counts of unacknowledged segments, sampled every 100 ms).
+* **On the stream the kernel resent nothing, and TCP's round trip is that
+  of one connection** (measured): 77 and 137 ms against 238 to 839 ms
+  with own buffers. These cells also stayed within the runners' limits,
+  11 of 12 runs (timing error 269 to 981 µs at the 99.9th percentile,
+  against 1.2 to 2.1 ms with own buffers), so they are the runners'
+  figures; they agree with the local check of 2.6.
+* **The datagram connections share evenly with 20** (measured): 0.99 to
+  1.00 against 0.82 to 0.86 (locally 0.85 to 0.93) at 90 ms with own
+  buffers. With 4 the index is 0.97, the slowest connection at 9.4 and
+  10.9 MiB/s of an even 13.5 to 13.6, slightly below own buffers (0.98
+  to 0.99).
+* **With 4 kernel senders the budget also holds the start** (measured):
+  in datagrams 97 and 182 retransmissions per run at the median, against
+  6 741 and 13 051 with own buffers. In the first five seconds the kernel
+  senders together had at most 0.74 to 1.00 P unacknowledged (own buffers
+  1.16 to 1.38 P).
+* **With 20 kernel senders in datagrams it does not hold the start**
+  (measured). At 90 ms the kernel still resends 9 142 to 9 888 segments
+  per run (10.5 MiB), about as many as with own buffers (8 405 to 9 775).
+  They are lost in two places: 5 683 to 5 929 datagrams at the link's
+  queue in the direction of the data, and 3 315 to 4 096 segments that
+  the smoltcp receiver left unanswered while all its 32 out-of-order
+  ranges were in use; the two add up to the kernel's count within two
+  segments in every run, and nothing is lost at the TUN device. 98.7 to
+  99.8 % of the retransmissions fall in the first three seconds, 10 to 29
+  per run later: it is the starting burst, not a continuous loss. With
+  own buffers at 90 ms 90 to 93 % fell in the first three seconds; the
+  rest, about as many as the TUN drops, is what the budget removed. At
+  36 ms the same holds with fewer losses (1 013 to 1 618 per run, about
+  99 % at the start). In the first five seconds the kernel senders
+  together had up to 1.44 to 1.67 P unacknowledged, as with own buffers
+  (1.29 to 1.65 P), and in the first three 15 to 18 of the 20 connections
+  had more than their share, up to three times as much. The local run of
+  2.6, on a machine with a timing error of tens of µs, gave the same
+  (11 038 retransmissions).
+
+Read from source (the tool's share rule, 2.3): a connection counts as
+receiving only once it has unread data or has read within 500 ms; until
+then it gets the share it would have as one more, which is the whole
+budget while none counts, and the receive-limit patch never takes back a
+window it has advertised. Inferred: when 20 connections start together,
+the windows advertised before all of them count add up to more than the
+budget, and the kernel's slow start fills them, as the sending side did
+before the fix in 2.7. Counting a receiving connection from its
+handshake, as a sender counts from its SYN, would hold that burst too
+(not measured). On the stream the first burst (up to 1.8 P
+unacknowledged) cost the kernel no retransmission (measured); QUIC's
+buffers held it (inferred).
+
+The kernel receiving (upload from smoltcp; compare 6.1), measured: the
+link's rate on both carriers, fairness 0.99 to 1.00, no timeouts (with
+own buffers 4 and 15 to 20 per run in datagrams), 0.48 to 1.50 MiB resent
+per run in datagrams at the median (own buffers 9.4 to 28 MiB), and TCP's
+round trip of one connection, 70 to 77 ms at 36 ms and 117 to 137 ms at
+90 ms (own buffers on the stream 309 to 1 210 ms). The smoltcp node
+received no data there, so this is the send-side share alone, which
+unmodified smoltcp can do (shared-send, 4.4).
+
+Resident socket buffers stay N × P with the budget (85 and 150 MiB for 20
+connections at 36 and 90 ms), as with own buffers (4.3). Unmodified
+smoltcp (shared-send) would behave like own buffers when the kernel
+sends, since it cannot limit what the kernel sends (inferred, 4.4).
 
 ## 7. What follows for the proposal
 
@@ -793,9 +938,15 @@ same provider among them; memory matters.
 * The receive limit (the smoltcp patch, arrangement shared) where
   downloads come from a kernel, which is every requestor-to-VM connection:
   without it nothing on the requestor limits what 20 kernel senders put
-  in flight (6.3). Send-side sharing alone (shared-send) needs no change
-  to smoltcp and should be enough for uploads, where the requestor sends
-  (inferred from 4.4; table M4KS measures it against the kernel).
+  in flight (6.2); with it no device dropped anything and the kernel
+  senders kept to one path after the start (6.3). Its share has to count
+  a receiving connection from the handshake, as the send side counts a
+  sender from its SYN (2.7): counted only once data has arrived, 20 kernel
+  senders that start together still overrun the path in datagrams
+  (measured, 6.3; the cause inferred). Send-side sharing alone
+  (shared-send) needs no change to smoltcp and is enough for uploads,
+  where the requestor sends: against a kernel receiver it gave no
+  timeouts and the round trip of one connection (6.3).
 * Memory is set by the ring per connection, not by the budget: one ring
   per direction in which a connection has carried more than a ring's
   worth, resident from then until the socket closes (the send ring of the
@@ -817,9 +968,9 @@ the VM's kernel; memory matters little.
   limited by it.
 * The TUN device's queue of 10 000 packets is not enough for 20 kernel
   senders: on the stream at 90 ms they overflowed it by about 24 000
-  packets per run, in datagrams by 650 to 1 600. The remedy seen in one
-  local run per carrier is a receive budget on the requestor's end (6.3);
-  a larger queue was not measured.
+  packets per run, in datagrams by 650 to 1 600. A receive budget on the
+  requestor's end removed the drops in every run of table M4KS (6.3); a
+  larger queue was not measured.
 * Where a node runs smoltcp with one or a few connections, own buffers of
   one path each are right for one connection. For two to four, a shared
   budget of one path avoids one timeout per connection at the start in
@@ -831,8 +982,10 @@ the VM's kernel; memory matters little.
 
 What a shared budget does, measured: it controls the bytes in flight per
 pair, the starting burst, TCP's delay on the stream, what a node holds
-for slow and stalled readers, and what kernel senders may send; and it
-lets one busy connection use the whole budget. What it does not do: save
+for slow and stalled readers, and what kernel senders may send once their
+connections count (not, with the tool's share rule, the first burst of 20
+kernel senders in datagrams, 6.3); and it lets one busy connection use
+the whole budget. What it does not do: save
 memory. smoltcp gives every socket its own ring, and a ring that has
 carried more than its size is resident in full; under a budget of P, 20
 busy connections keep 300 MiB resident at 500 Mbit/s and 90 ms, as own
@@ -889,13 +1042,18 @@ Caveats:
   of a pair (3.3). A fair order needs either a change to smoltcp (start
   each pass at a different socket) or a lane per connection with a fair
   scheduler in the carrier.
-* Kernel senders: 20 of them overflow the TUN device's queue, heavily on
-  the stream at 90 ms and slightly in datagrams; in datagrams they also
-  resend much and share unevenly (6.2). The shared budget on the smoltcp
-  end helped in one local run per cell; table M4KS is prepared for the
-  runners.
-* Three runs per cell of 20 to 40 s; one unexplained outlier among the
-  datagram runs both ways (5.3).
+* Kernel senders: with own buffers 20 of them overflow the TUN device's
+  queue, heavily on the stream at 90 ms and slightly in datagrams; in
+  datagrams they also resend much and share unevenly (6.2). A shared
+  budget on the smoltcp end removed the drops, the stream's delay and the
+  uneven sharing in every run of table M4KS. In datagrams 20 kernel
+  senders that start together still lose about 9 800 segments per run at
+  90 ms in their first three seconds; the share rule has to count
+  receiving connections from the handshake (6.3, inferred).
+* Three runs per cell of 20 to 40 s. With one datagram connection each
+  way, 2 of 13 runs at 36 ms collapsed for a few seconds in the middle of
+  the run for a cause not found, and at 90 ms every run lost one
+  direction for 1.1 s at the start (5.3).
 * Not measured: several pairs with several connections each, rates above
   500 Mbit/s, longer paths, random loss, a real network (section 10).
 
@@ -909,30 +1067,35 @@ Cells that lost runs to the limited flag (section 2.5):
 | the same, 4 and 20 connections at 36 ms, 1, 4 and 20 at 90 ms | 0 of 3 | figures from two local runs each, not limited; the runners' limited runs agree with them (for example 55.41 MiB/s with 4 at 36 ms, 29.6 to 29.7 with 1 at 90 ms) |
 | M4K, chosen, kernel sending, 1 connection, 90 ms | 2 of 3 | the two runs differ (29.9 and 35.0 MiB/s), as do the stream's local ones; both lie at the kernel's send-buffer limit |
 | M2I, split, both carriers | 2 of 3 | the runs left agree to 0.01 MiB/s |
+| M4KS, stream, shared, kernel sending, 20 connections, 36 ms | 2 of 3 | the limited run (timing error 1 159 µs) agrees with the two left: 55.4 MiB/s, no drops, no retransmissions |
 
 One cell kept its runs but is not used for a conclusion: the kernel
 sending in datagrams with 20 connections at 36 ms, whose fairness was 0.69
 to 0.99 on the runners (timing error raised, median 649 µs) and 0.98 to
 0.99 in two local runs.
 
-No conclusion rests on a cell with fewer than two unlimited runs. The kernel-sending
-stream cells are limited on the runners by the simulator's timing (1.1 to
-2.1 ms at the 99.9th percentile) in every round, so a re-run there would
-likely be limited again; the local runs answer the question, and no
-re-run of them is proposed.
+No conclusion rests on a cell with fewer than two unlimited runs. The
+kernel-sending stream cells with own buffers are limited on the runners by
+the simulator's timing (1.1 to 2.1 ms at the 99.9th percentile) in every
+round, so a re-run there would likely be limited again; the local runs
+answer the question, and no re-run of them is proposed. With a shared
+budget the same cells kept within the limits (table M4KS, 11 of 12 runs).
 
-Runs prepared (table M4KS in `smoltcp-experiments/matrix.py`):
+Runs after the tables (section 2.5):
 
-* **Table M4KS** (new): the cells of M4K with 4 and 20 connections and the
-  smoltcp node on a shared budget of P; 16 cells, 48 runs, about 54
-  runner minutes in six shards of about 9 minutes, after the build:
+* **Table M4KS** (workflow run 49550450833): the cells of M4K with 4 and
+  20 connections and the smoltcp node on a shared budget of P; 16 cells,
+  48 runs in six shards, all with a result, one limited (the row above).
+  Started with:
 
       gh workflow run measure.yml -f tables=M4KS -f shards=6 -f max_parallel=6 \
           -f threads=4
 
-* **Optional, M3B datagrams with one connection each way** (the outlier of
-  5.3), ten runs per round trip, to tell how rare it is; 20 runs, about 24
-  runner minutes in four shards:
+* **M3B, datagrams with one connection each way** (workflow run
+  49550501209), ten runs per round trip, to tell how rare the outlier of
+  5.3 is; 20 runs in four shards, all with a result, none limited. The
+  collapse repeated in 1 of the 10 runs at 36 ms (76.5 MiB/s); 5.3 has
+  the figures. Started with:
 
       gh workflow run measure.yml -f tables=M3B -f filter='^M3B-chosen-n1x2-' \
           -f runs=10 -f shards=4 -f max_parallel=4 -f threads=4
@@ -945,8 +1108,11 @@ Runs prepared (table M4KS in `smoltcp-experiments/matrix.py`):
 * The rates are 500 and 100 Mbit/s and the round trips 36 and 90 ms.
   Sizes scale with the rate, so the comparisons carry over to other rates
   where the machine keeps up; the absolute figures do not.
-* Three runs per cell, 20 to 40 s each. The starting burst weighs more in
-  the rate from the start than it would in longer transfers.
+* Three runs per cell, 20 to 40 s each; thirteen for the datagram cell
+  with one connection each way, where 2 of 13 runs at 36 ms collapsed
+  (5.3), so rarer events in other cells may have been missed. The
+  starting burst weighs more in the rate from the start than it would in
+  longer transfers.
 * Residency was read with the system allocator, which maps large zeroed
   buffers fresh. Another allocator could touch or keep pages differently.
   Peak memory is that of the whole process: both nodes, the simulator and
@@ -955,8 +1121,9 @@ Runs prepared (table M4KS in `smoltcp-experiments/matrix.py`):
   over 500 ms). Other rules were not measured.
 * The kernel end is a network namespace on the same machine, not a VM;
   its settings are those of `kernel-tcp-over-quic.md`.
-* On the runners the kernel-sending cells strained the simulator's timing
-  (section 8); their figures come from the local machine.
+* On the runners the kernel-sending stream cells with own buffers
+  strained the simulator's timing (section 8); their figures come from
+  the local machine. With a shared budget they did not (6.3).
 
 ## 10. Not measured
 
@@ -968,6 +1135,9 @@ Runs prepared (table M4KS in `smoltcp-experiments/matrix.py`):
   the time, and connections that are idle for long and then busy.
 * The kernel at both ends with several connections.
 * Several slow or stalled readers at once under a shared budget.
-* Table M4KS on the runners (prepared, section 8).
+* Both directions at once under a budget per pair (M3B ran with own
+  buffers), and what sets off the collapse of 5.3: the records hold no
+  per-second drops and no QUIC state over time.
 * Rings that grow, pools, returning idle rings, a fair order of sending in
-  datagrams, and a share rule by demand (section 7).
+  datagrams, a share rule by demand (section 7), and a receive share that
+  counts a connection from its handshake (6.3).

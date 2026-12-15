@@ -679,18 +679,30 @@ datagrams:
 * **A reader that is slow or has stopped** does not slow the other
   connections (53.3 to 55.4 MiB/s). With own buffers the sending node
   holds a path for each connection, with a shared budget one path.
-* **Both directions at once** carry the link both ways (101 to 107 MiB/s
-  in total). One datagram run of three lost 7 s to three timeouts in a
-  row; five local runs did not repeat it, and the cause is not found.
+* **Both directions at once** carry the link both ways (99 to 107 MiB/s
+  in total). In datagrams, with a buffer of one path for each direction,
+  every run at 90 ms loses one direction for about a second to a timeout
+  at the start, and 2 of 13 runs at 36 ms collapsed for some seconds in
+  the middle of the transfer, with timeouts in a row (76.5 MiB/s in the
+  slower one). Both were runs that had started without a loss; the cause
+  is not found. Both directions under one budget per pair are not
+  measured.
 * **With a kernel at one end**: one kernel sender at 90 ms is held to 30
   to 35 MiB/s by its 4 MiB send buffer, 4 or 20 reach the link. 20 kernel
   senders overflow the device queue of 10 000 packets: about 24 000
   packets dropped per run on the stream at 90 ms, 650 to 1 600 in
   datagrams. In datagrams 20 kernel senders also share less evenly (0.82
-  to 0.93). In one local run per carrier a shared budget on the smoltcp
-  end, which then also limits the window it offers, removed these drops.
-  That needs a small change to smoltcp (a limit on the window a socket
-  advertises; a patch of that kind was used for the measurement).
+  to 0.93). A shared budget on the smoltcp end, which then also limits
+  the window it offers, removes this (three runs per cell): no drops at
+  the device in any run, nothing resent on the stream, TCP's round trip
+  that of one connection, and 20 kernel senders in datagrams share at
+  0.99 to 1.00. What it does not hold is the first burst of 20 kernel
+  senders in datagrams at 90 ms: about 9 800 packets (10.5 MiB) are
+  still resent in the first 3 s, because the tool counts a receiving
+  connection only once its data arrives (inferred; counting from the
+  handshake is not measured). The limit needs a small change to smoltcp
+  (a limit on the window a socket advertises; a patch of that kind was
+  used for the measurement).
 
 ### 3.7 Two real machines
 
@@ -899,7 +911,8 @@ choice of carrier. Items 5 to 9 follow from it.
    packets dropped nothing in datagrams (section 3.5). That was one
    connection. 20 kernel senders overflow 10 000 packets as well, heavily
    on the stream; what holds them is a limit on the window our end offers
-   to all of them together (item 2 and section 3.6).
+   to all of them together (item 2 and section 3.6). With it the device
+   dropped nothing with 4 or 20 kernel senders.
 
 2. **Size windows by role.** The exe unit gets large windows by default,
    because it has one or a few connections. The requestor gets them
@@ -937,7 +950,9 @@ choice of carrier. Items 5 to 9 follow from it.
    The receive side, which is what limits kernel senders in the VM, needs
    a limit on the window a socket offers. The rule that divides the budget
    has to count connections by their demand, so that a connection with a
-   few requests does not take half from a bulk transfer.
+   few requests does not take half from a bulk transfer, and a receiving
+   connection from its handshake, so that the first windows offered do
+   not add up to more than the budget.
 
    **Memory is set per connection, not by the budget.** QUIC windows are
    ceilings and cost nothing while unused, and a TCP buffer that was never
