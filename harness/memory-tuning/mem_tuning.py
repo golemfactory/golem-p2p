@@ -116,9 +116,12 @@ def own(rx, tx, q):
             "rx": rx, "tx": tx, "quic": q}
 
 
-LADDER = [("1seg", MSS), ("2seg", 2 * MSS), ("16k", 16 * KiB), ("32k", 32 * KiB),
-          ("64k", 64 * KiB), ("128k", 128 * KiB), ("256k", 256 * KiB),
-          ("1m", MiB), ("4m", 4 * MiB)]
+LADDER = [("1seg", MSS), ("2seg", 2 * MSS), ("8k", 8 * KiB), ("16k", 16 * KiB),
+          ("32k", 32 * KiB), ("64k", 64 * KiB), ("128k", 128 * KiB),
+          ("256k", 256 * KiB), ("512k", 512 * KiB), ("1024k", MiB), ("4m", 4 * MiB)]
+# The grid's rungs: 8 KiB to 1 MiB for each of a socket's two buffers
+# (16 KiB to 2 MiB a connection).
+GRID = ["8k", "16k", "32k", "64k", "128k", "256k", "512k", "1024k"]
 
 SETTINGS = {name: own(r, r, matched(r)) for name, r in LADDER}
 # yagna's buffer sizes on the datagram carrier: 4 MiB receive buffers, a
@@ -148,9 +151,9 @@ PRESETS = {
     "smoke": {"settings": ["2seg", "yagna"],
               "nets": ["100mbit/5ms/0%", "100mbit/150ms/0%"],
               "bulk_s": 5, "job_per_net": False},
-    # The grid: the ladder and yagna's sizes on six round trips at
-    # 100 Mbit/s, one job per network, 30 s each way.
-    "grid": {"settings": LADDER_NAMES, "nets": NETS, "bulk_s": 30, "job_per_net": True},
+    # The grid: its rungs on six round trips at 100 Mbit/s, one job per
+    # network, 30 s each way.
+    "grid": {"settings": GRID, "nets": NETS, "bulk_s": 30, "job_per_net": True},
 }
 
 # The run around the transfers: idle, requests only, upload, gap,

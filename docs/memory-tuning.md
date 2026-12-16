@@ -121,7 +121,8 @@ about 1.04 R in datagrams), and a full one drops what arrives (*source*:
 | name | R |
 |---|---|
 | 1seg, 2seg | 1121, 2242 bytes (one and two segments) |
-| 16k, 32k, 64k, 128k, 256k, 1m, 4m | 16 KiB to 4 MiB |
+| 8k, 16k, 32k, 64k, 128k, 256k, 512k, 1024k | 8 KiB to 1 MiB: a connection's two buffers together 16 KiB to 2 MiB (the grid's rungs) |
+| 4m | 4 MiB |
 | yagna | yagna's sizes: 4 MiB receive buffers, a 512 KiB send budget per peer (`shared-send`: every socket's send buffer that size, their data together within it), QUIC and the carrier at their defaults |
 
 Knobs, each one change from 256k, in no preset (input `settings`):
@@ -167,7 +168,7 @@ median) does not apply.
 | preset | jobs | networks | settings | transfers | runs |
 |---|---|---|---|---|---|
 | `smoke` | 1 | 100 Mbit/s at 5 and 150 ms | 2seg, yagna | 5 s each way | 4 (at most 8) |
-| `grid` | 6, one per network | 100 Mbit/s at 5, 20, 36, 90, 150, 300 ms | the ladder and yagna (10) | 30 s each way | 60 (at most 120) |
+| `grid` | 6, one per network | 100 Mbit/s at 5, 20, 36, 90, 150, 300 ms | 8k to 1024k (8) | 30 s each way | 48 (at most 96) |
 
 `mem_tuning.py plan` prints each job's runs and minutes. Inputs
 `settings`, `nets` and `duration` replace the preset's; `nets` takes any
