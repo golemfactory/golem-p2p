@@ -177,6 +177,9 @@ def run_seconds(key, secs, rate):
     group, row, d, n = key
     if group == "bulk":
         extra = 1.5 if row.startswith("transfer") else 0.6
+    elif row == "old-frag":
+        # And the wait for its fragments to expire (one_run), at most.
+        extra = 4.9 + FRAG_WAIT_S
     elif row.startswith("old"):
         extra = 4.9
     else:
@@ -448,6 +451,39 @@ def run_job(a):
     (out / "show-after.txt").write_text(netns("show", check=False).stdout)
 
 
+# Linux's ipfrag_time for a new namespace (seconds), and a margin.
+FRAG_WAIT_S = 32
+
+
+def fragments_held(a):
+    """Bytes of IP fragments the two nodes' kernels hold for reassembly
+    (/proc/net/sockstat, which shows the reading process's namespace); None
+    if it cannot be read."""
+    held = 0
+    for role in ("dialer", "listener"):
+        cmd = [*getattr(a, f"wrap_{role}").split(), "cat", "/proc/net/sockstat"]
+        r = subprocess.run(cmd, capture_output=True, text=True, check=False)
+        m = re.search(r"^FRAG: inuse \d+ memory (\d+)", r.stdout, re.M)
+        if not m:
+            return None
+        held += int(m[1])
+    return held
+
+
+def drain_fragments(a):
+    """Wait until neither node holds fragments, at most FRAG_WAIT_S: what
+    a run of row old-frag leaves behind times out (ipfrag_time) in its own
+    counters, not in the next run's, and the next run starts with the
+    reassembly memory empty. The seconds waited, and the bytes still held
+    at the end (None if unreadable)."""
+    t0 = time.time()
+    while True:
+        held = fragments_held(a)
+        if not held or time.time() - t0 >= FRAG_WAIT_S:
+            return round(time.time() - t0, 1), held
+        time.sleep(1)
+
+
 def one_run(a, key, i, net, rf):
     group, row, d, n = key
     rate, rtt, loss = net
@@ -464,6 +500,9 @@ def one_run(a, key, i, net, rf):
             v = vc.run_new(a, row, d, n, work)
     except Exception as e:  # noqa: BLE001 - a failed run is a result
         v = {"complete": False, "error": f"driver: {e}"}
+    if row == "old-frag":
+        waited, held = drain_fragments(a)
+        v["fragments_drained"] = {"waited_s": waited, "bytes_left": held}
     after = net_stats(work / "net-after.txt")
     (work / "net-before.json").write_text(json.dumps(before))
     (work / "net-after.json").write_text(json.dumps(after))
@@ -894,7 +933,9 @@ def reassembly_table(vs):
         return []
     out = ["IP fragments per run (a real VM's frames are one IP packet each; "
            "in row old-frag, frames of 1400 bytes travel as two fragments; a "
-           "node keeps at most 4 MiB of fragments, each for at most 30 s):", "",
+           "node keeps at most 4 MiB of fragments, each for at most 30 s; a "
+           "run of old-frag ends when neither node holds any, at most 32 s "
+           "after its traffic, so that its time-outs are its own):", "",
            "| row | direction | N | fragments made at listener / dialer | "
            "reassembled | failed, not timed out | timed out |",
            "|---|---|---|---|---|---|---|"]
