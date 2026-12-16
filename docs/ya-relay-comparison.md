@@ -5,12 +5,12 @@ ships, carries traffic; a tool that measures it the way
 `smoltcp-experiments` measures golem-p2p; the first figures of both on one
 machine over loopback; parallel TCP connections of yagna's VPN inside one
 direct connection, old and new (section 11); and both on the same shaped
-network (section 10: two full runs, the second with a real VM's frames in
-every VPN row; the first run's old VPN rows stand for paths with a smaller
-MTU; in both the VM was a stand-in, and Linux as the VM is built, its
-runs pending). Every statement is marked *source* (read from the code at
-the revisions below, with file and line), *measured* (the runs of
-sections 9, 10 and 11), *simulated* (section 10.2: the old stack's own
+network (section 10: three full runs, the second with a real VM's frames in
+every VPN row and a VM stand-in, the third with Linux's TCP as the VM; the
+first run's old VPN rows stand for paths with a smaller MTU). Every
+statement is marked *source* (read from the code at the revisions below,
+with file and line), *measured* (the runs of sections 9, 10 and 11),
+*simulated* (section 10.2: the old stack's own
 code on a simulated line, `vpn-download-sim/`) or *inferred* (explained
 from the code, not tested by a run of its own).
 
@@ -58,91 +58,161 @@ punching. The whole stack runs on one thread.
 | request p50 alone, direct / relayed, ms | 0.62 / 1.14 | 0.70 / 1.08 |
 | request p50 beside bulk, direct / relayed, ms | 1.19 / 1.30 | 0.64 / 3.46 |
 
-**VPN connections on a shaped line** (measured, section 10, the second
-run: the old stack's requestor and golem-p2p's, each against the same VM
-stand-in with a real VM's interface). Uploads, MiB/s over 30 s, medians
-of 3 runs: the total, the slowest connection and the longest time any
-connection got nothing (s). A line written `100 × 36` is 100 Mbit/s with
-a round trip of 36 ms; * marks runs that do not count (a thread above
-0.9 of a core):
+**VPN connections on a shaped line** (measured, section 10.5, the third
+run: the old stack's requestor and golem-p2p's, each against Linux's TCP
+as the VM behind a real VM's interface). MiB/s over 30 s, medians of 3
+runs (4 where a row ran once more): the total, the slowest connection and
+the longest time any connection got nothing (s). A line written
+`100 × 36` is 100 Mbit/s with a round trip of 36 ms. * marks a row whose
+runs do not count (a thread above 0.9 of a core in every run), (*) one
+whose runs count but one of three. The question that started this
+comparison, five TCP connections at once inside one direct connection,
+is row N = 5. Uploads, the requestor sends and Linux receives:
 
 | line | N | old | shipped | proposed |
 |---|---|---|---|---|
-| 20 × 36 | 1 | 1.87 / 1.87 / 0.11 | 2.17 / 2.17 / 0.07 | 2.13 / 2.13 / 0.08 |
-| 20 × 36 | 5 | 1.12 / 0.075 / 10 | 2.17 / 0.43 / 0.11 | 2.13 / 0.42 / 0.12 |
-| 20 × 36 | 20 | 1.25 / 0.0067 / 11 | 2.17 / 0.11 / 0.13 | 2.13 / 0.10 / 0.16 |
-| 100 × 36 | 1 | 3.38 / 3.38 / 0.11 | 10.6 / 10.6 / 0.07 | 10.6 / 10.6 / 0.08 |
-| 100 × 36 | 2 | 6.84 / 3.41 / 0.12 | 10.6 / 5.28 / 0.07 | 10.7 / 5.32 / 0.08 |
-| 100 × 36 | 5 | 9.36 / 1.87 / 0.14 | 10.6 / 2.11 / 0.08 | 10.7 / 2.13 / 0.10 |
-| 100 × 36 | 10 | 5.70 / 0.13 / 20 | 10.6 / 1.06 / 0.10 | 10.7 / 1.06 / 0.10 |
-| 100 × 36 | 20 | 5.72 / 0.058 / 10 | 10.6 / 0.53 / 0.13 | 10.6 / 0.53 / 0.13 |
-| 500 × 36 | 1 | 3.40 / 3.40 / 0.11 | 13.7 / 13.7 / 0.07 | 52.4* / 52.4 / 0.08 |
-| 500 × 36 | 5 | 15.1 / 3.0 / 0.12 | 13.5 / 2.71 / 0.09 | 51.8* / 10.2 / 1.0 |
-| 500 × 36 | 20 | 27.2* / 1.35 / 0.19 | 13.5 / 0.67 / 0.13 | 53.0* / 2.62 / 0.13 |
-| 100 × 90 | 1 | 1.36 / 1.36 / 0.27 | 5.43 / 5.43 / 0.18 | 10.3 / 10.3 / 0.20 |
-| 100 × 90 | 5 | 6.84 / 1.36 / 0.30 | 5.38 / 1.08 / 0.22 | 10.4 / 2.08 / 0.21 |
-| 100 × 90 | 20 | 5.68 / 0.061 / 10 | 5.38 / 0.27 / 0.31 | 10.5 / 0.52 / 0.30 |
-| 100 × 150 | 1 | 0.82 / 0.82 / 0.45 | 3.22 / 3.22 / 0.30 | 9.53 / 9.53 / 1.2 |
-| 100 × 150 | 5 | 4.09 / 0.82 / 0.48 | 3.19 / 0.64 / 0.34 | 10.1 / 2.02 / 0.34 |
-| 100 × 150 | 20 | 9.23 / 0.46 / 0.58 | 3.19 / 0.16 / 0.50 | 10.2 / 0.51 / 0.49 |
-| 100 × 36, 0.1 % loss | 1 | 2.05 / 2.05 / 0.11 | 1.40 / 1.40 / 0.07 | 1.44 / 1.44 / 1.2 |
-| 100 × 36, 0.1 % loss | 5 | 4.34 / 0.43 / 12 | 1.57 / 0.31 / 0.09 | 1.22 / 0.23 / 1.5 |
-| 100 × 36, 0.1 % loss | 20 | 4.66 / 0.031 / 20 | 1.52 / 0.076 / 0.27 | 1.32 / 0.062 / 1.6 |
-| 100 × 90, 0.1 % loss | 1 | 0.94 / 0.94 / 0.27 | 0.89 / 0.89 / 0.18 | 0.82 / 0.82 / 3.2 |
-| 100 × 90, 0.1 % loss | 5 | 3.30 / 0.46 / 10 | 0.71 / 0.14 / 0.22 | 0.71 / 0.14 / 3.5 |
-| 100 × 90, 0.1 % loss | 20 | 4.91 / 0.072 / 10 | 0.92 / 0.046 / 0.35 | 0.62 / 0.029 / 3.8 |
+| 20 × 36 | 1 | 1.84 / 1.84 / 0.11 | 2.17 / 2.17 / 0.074 | 2.05 / 2.05 / 1.0 |
+| 20 × 36 | 5 | 1.41 / 0.15 / 10 | 2.17 / 0.43 / 0.085 | 2.13 / 0.41 / 1.1 |
+| 20 × 36 | 20 | 1.32 / 0.017 / 10 | 2.17 / 0.11 / 0.13 | 2.13 / 0.10 / 1.1 |
+| 100 × 36 | 1 | 3.42 / 3.42 / 0.11 | 10.5 / 10.5 / 0.073 | 10.6 / 10.6 / 0.080 |
+| 100 × 36 | 2 | 6.84 / 3.42 / 0.11 | 10.6 / 5.28 / 0.073 | 10.6 / 5.32 / 0.080 |
+| 100 × 36 | 5 | 9.24 / 1.85 / 0.14 | 10.6 / 2.11 / 0.089 | 10.3 / 2.06 / 1.0 |
+| 100 × 36 | 10 | 5.55 / 0.11 / 10 | 10.6 / 1.06 / 0.096 | 10.3 / 1.03 / 1.1 |
+| 100 × 36 | 20 | 5.19 / 0.056 / 20 | 10.5 / 0.53 / 0.13 | 10.3 / 0.51 / 1.1 |
+| 500 × 36 | 1 | 3.40 / 3.40 / 0.11 | 13.6 / 13.6 / 0.073 | 51.1* / 51.1 / 1.0 |
+| 500 × 36 | 5 | 17.0 / 3.39 / 0.12 | 13.4 / 2.69 / 0.090 | 52.9* / 10.3 / 0.086 |
+| 500 × 36 | 20 | 23.7* / 1.15 / 0.94 | 13.3 / 0.66 / 0.13 | 47.5(*) / 2.32 / 1.1 |
+| 100 × 90 | 1 | 1.36 / 1.36 / 0.27 | 5.42 / 5.42 / 0.18 | 10.3 / 10.3 / 0.23 |
+| 100 × 90 | 5 | 6.80 / 1.36 / 0.30 | 5.36 / 1.07 / 0.22 | 10.4 / 2.08 / 0.21 |
+| 100 × 90 | 20 | 4.03 / 0.042 / 20 | 5.36 / 0.27 / 0.31 | 10.1 / 0.48 / 1.2 |
+| 100 × 150 | 1 | 0.813 / 0.813 / 0.45 | 3.22 / 3.22 / 0.30 | 9.99 / 9.99 / 0.33 |
+| 100 × 150 | 5 | 4.07 / 0.81 / 0.48 | 3.18 / 0.64 / 0.35 | 10.2 / 2.03 / 0.34 |
+| 100 × 150 | 20 | 9.13 / 0.46 / 0.58 | 3.18 / 0.16 / 0.49 | 9.90 / 0.48 / 1.3 |
+| 100 × 36, 0.1 % loss | 1 | 2.02 / 2.02 / 0.11 | 1.55 / 1.55 / 0.073 | 1.37 / 1.37 / 1.1 |
+| 100 × 36, 0.1 % loss | 5 | 2.32 / 0.11 / 20 | 1.49 / 0.30 / 0.089 | 1.33 / 0.24 / 1.5 |
+| 100 × 36, 0.1 % loss | 20 | 2.23 / 0.0084 / 28 | 1.64 / 0.081 / 0.19 | 1.40 / 0.061 / 2.5 |
+| 100 × 90, 0.1 % loss | 1 | 0.914 / 0.914 / 0.27 | 0.847 / 0.847 / 0.18 | 0.768 / 0.768 / 3.6 |
+| 100 × 90, 0.1 % loss | 5 | 2.34 / 0.18 / 20 | 0.860 / 0.17 / 0.22 | 0.651 / 0.10 / 6.6 |
+| 100 × 90, 0.1 % loss | 20 | 2.28 / 0.018 / 25 | 0.737 / 0.037 / 0.33 | 0.598 / 0.022 / 7.8 |
 
-* **Old uploads: the window, until the windows overrun the line's
-  queue.** One connection carries its send buffer, 128 KiB, per round
-  trip and no more: 3.4, 1.36 and 0.82 MiB/s at 36, 90 and 150 ms, on
-  every line rate, a fixed ceiling of the stack (source, section 3). More
+Downloads, Linux sends and the requestor's TCP receives:
+
+| line | N | old | shipped | proposed |
+|---|---|---|---|---|
+| 20 × 36 | 1 | 0.563 / 0.563 / 2.2 | 1.84 / 1.84 / 2.0 | 2.13 / 2.13 / 0.079 |
+| 20 × 36 | 5 | 0.982 / 0.13 / 9.2 | 1.78 / 0.25 / 2.2 | 2.14 / 0.42 / 0.15 |
+| 20 × 36 | 20 | 1.54 / 0.025 / 9.2 | 2.05 / 0.012 / 11 | 2.14 / 0.11 / 0.31 |
+| 100 × 36 | 1 | 2.04 / 2.04 / 4.6 | 6.51 / 6.51 / 0.80 | 10.6 / 10.6 / 0.073 |
+| 100 × 36 | 2 | 1.89 / 0.023 / 11 | 6.95 / 3.43 / 0.81 | 10.6 / 5.00 / 0.090 |
+| 100 × 36 | 5 | 3.05 / 0.019 / 11 | 9.49 / 1.00 / 1.5 | 10.7 / 1.94 / 0.15 |
+| 100 × 36 | 10 | 5.38 / 0.18 / 9.2 | 10.3 / 0.25 / 1.6 | 10.7 / 1.04 / 0.19 |
+| 100 × 36 | 20 | 6.05 / 0.054 / 9.2 | 10.5 / 0.18 / 3.0 | 10.7 / 0.51 / 0.23 |
+| 500 × 36 | 1 | 33.2 / 33.2 / 0.72 | 9.37 / 9.37 / 0.62 | 49.8 / 49.8 / 0.11 |
+| 500 × 36 | 5 | 37.8(*) / 2.23 / 3.1 | 16.8 / 2.46 / 1.1 | 53.1* / 7.62 / 0.15 |
+| 500 × 36 | 20 | 38.8* / 0.65 / 5.9 | 24.8 / 0.46 / 4.2 | 53.1* / 2.31 / 0.23 |
+| 100 × 90 | 1 | 0.452 / 0.452 / 27 | 3.80 / 3.80 / 0.85 | 10.3 / 10.3 / 0.18 |
+| 100 × 90 | 5 | 2.43 / 0.035 / 29 | 5.87 / 0.57 / 1.5 | 10.5 / 1.34 / 0.40 |
+| 100 × 90 | 20 | 5.61 / 0.070 / 11 | 8.56 / 0.13 / 3.0 | 10.5 / 0.48 / 0.58 |
+| 100 × 150 | 1 | 0.611 / 0.611 / 27 | 2.48 / 2.48 / 1.1 | 9.76 / 9.76 / 0.30 |
+| 100 × 150 | 5 | 1.57 / 0.045 / 18 | 4.40 / 0.39 / 1.6 | 10.2 / 1.13 / 0.67 |
+| 100 × 150 | 20 | 5.69 / 0.020 / 9.2 | 4.84 / 0.065 / 2.9 | 10.3 / 0.44 / 0.95 |
+| 100 × 36, 0.1 % loss | 1 | 1.19 / 1.19 / 2.2 | 1.77 / 1.77 / 3.5 | 1.30 / 1.30 / 0.073 |
+| 100 × 36, 0.1 % loss | 5 | 3.24 / 0.018 / 11 | 1.55 / 0.12 / 12 | 1.41 / 0.23 / 0.87 |
+| 100 × 36, 0.1 % loss | 20 | 6.52 / 0.088 / 9.2 | 1.53 / 0.013 / 15 | 1.58 / 0.067 / 3.0 |
+| 100 × 90, 0.1 % loss | 1 | 0.422 / 0.422 / 12 | 0.609 / 0.609 / 8.1 | 0.868 / 0.868 / 0.18 |
+| 100 × 90, 0.1 % loss | 5 | 3.30 / 0.14 / 19 | 0.752 / 0.061 / 14 | 0.754 / 0.079 / 4.1 |
+| 100 × 90, 0.1 % loss | 20 | 6.78 / 0.012 / 29 | 0.585 / 0.0046 / 44 | 0.746 / 0.019 / 20 |
+
+* **Old uploads: the window, until the windows overrun the line's queue.**
+  One connection carries its send buffer, 128 KiB, per round trip and no
+  more: 3.42, 1.36 and 0.81 MiB/s at 36, 90 and 150 ms at 100 Mbit/s, 3.40
+  at 500, a fixed ceiling of the stack (source, section 3); at 20 Mbit/s
+  the line (1.84, of the frames' 1.88; in one run of four the bottleneck
+  dropped 36 795 packets from the third second on, and it got 1.39). More
   connections add windows as long as they fit the line and its queue
-  (11.8). Beyond that the bottleneck drops tens of thousands of packets
-  per run, smoltcp 0.8.1 resends everything from the first lost byte
-  (go-back-N: 187 000 segments, 208 MiB, per run with 10 connections at
-  100 × 36), and a connection that gets no answer waits out timeouts of
-  up to 10 s: slowdown and stalls (9.36 MiB/s with 5 connections at
-  100 × 36, 5.70 with 10, the slowest of them at 0.13 and gaps of 20 s;
-  1.12 with 5 at 20 × 36). No IP fragment is made.
+  (11.8): 9.24 MiB/s with 5 at 100 × 36. Beyond that the bottleneck drops
+  (147 345 and 194 471 packets per run with 10 and 20 connections at
+  100 × 36), smoltcp 0.8.1 resends everything from the first lost byte
+  (go-back-N), and a connection that gets no answer waits out timeouts of
+  up to 10 s: slowdown and stalls (5.55 and 5.19 MiB/s with 10 and 20
+  connections at 100 × 36, the slowest connection at 0.11 and 0.056, gaps
+  of 10 and 20 s; 1.41 with 5 at 20 × 36, 4.03 with 20 at 100 × 90). No IP
+  fragment is made. Linux as the receiver changed little against the
+  stand-in (10.5).
 * **Where the old library wins in uploads.** *Random loss*: with no
   congestion control each connection keeps its window, while golem-p2p's
   rows carry all connections in one QUIC connection whose one Cubic backs
-  off at every loss: 2.05 to 4.66 MiB/s at 100 × 36 with 0.1 % loss
-  against 1.2 to 1.6, and 3.3 and 4.9 with 5 and 20 connections at 90 ms
-  against 0.6 to 0.9; but from 5 connections up the old row's
-  connections stall for 10 to 20 s at a time. *Many connections on long
+  off at every loss: 2.02 to 2.32 MiB/s at 100 × 36 with 0.1 % loss
+  against 1.33 to 1.64, and 2.34 and 2.28 with 5 and 20 connections at
+  90 ms against 0.60 to 0.86; but from 5 connections up the old row's
+  connections stall for 20 to 28 s at a time. *Many connections on long
   or fast lines, against shipped's send budget* of 512 KiB per peer and
-  round trip (13.9 MiB/s at 36 ms, 5.6 at 90 ms, 3.3 at 150 ms): 6.84
-  against 5.38 with 5 connections at 100 × 90, 4.09 and 9.23 against 3.19
-  with 5 and 20 at 100 × 150, 15.1 against 13.5 with 5 at 500 × 36 (27.2
-  with 20, with the requestor's thread at 0.94 of a core: those runs do
+  round trip (13.9 MiB/s at 36 ms, 5.6 at 90 ms, 3.3 at 150 ms): 6.80
+  against 5.36 with 5 connections at 100 × 90, 4.07 and 9.13 against 3.18
+  with 5 and 20 at 100 × 150, 17.0 against 13.4 with 5 at 500 × 36 (23.7
+  with 20, with the requestor's thread above 0.9 of a core: those runs do
   not count). The proposed configuration, whose budget is the path's
-  bytes, carries 10.1 to 10.5 MiB/s on those lines at 100 Mbit/s.
-* **Old downloads: defects of the old requestor's TCP, not its download
-  rate** (source and simulated, section 10.2). One connection got
-  0.05 MiB/s at 100 × 36 and 0.01 at 20 × 36: 1.6 and 0.3 MiB in its
-  first second, then nothing to the end. smoltcp 0.8.1, the TCP of yagna's
-  VPN, has three defects in its receiving code that later smoltcp
-  releases fixed: with its 32 ranges of out-of-order data in use it drops
-  even the next expected segment, unanswered; it refuses a resent segment
-  that overlaps data it already has; and removing a range from a full set
-  corrupts the set. A simulation of the line with that code stalls as CI
-  did, and with the three fixes the same sender never stalls (none of 130
-  runs, against 21 of 130). How often a real VM's TCP sets them off is not
-  measured yet: the stand-in's sender (no SACK, go-back-N, a segment of
-  166 bytes after each timeout) makes it likelier. So the old download
-  rows are a finding about the old stack, not figures for yagna's
-  downloads; the kernel's TCP as the VM (section 10, built, its runs
-  pending) measures those.
-* **golem-p2p's downloads** have the same stand-in as sender. With one
-  connection at 100 × 36 shipped gets 8.31 MiB/s and proposed 3.1:
-  shipped's stream-drop queue in front of QUIC hides the line's queue from
-  the VM's Cubic, while in the proposed row the VM's Cubic meets it, times
-  out twice per run and climbs back from a window of 11 to 15 KiB for
-  about 13 s each time. From 5 connections up proposed gets 9.3 to
-  10 MiB/s at 100 × 36 and 45 with 20 at 500 × 36, shipped 7.6 to 9.3 and
-  21, with gaps of up to 12 s at 100 × 36 and 17 s at 20 × 36 with 20
-  connections (10.2).
+  bytes, carries 9.9 to 10.4 MiB/s on those lines at 100 Mbit/s.
+* **Old downloads: a fifth of the line with one connection, stalls with
+  more, and silence at long round trips** (measured; the cause from the
+  source and the VM's counters, 10.5). One connection got 2.04 MiB/s at
+  100 × 36 (shipped 6.51, proposed 10.6), 0.56 at 20 × 36, and 0.45 and
+  0.61 at 90 and 150 ms, where it got nothing after its first seconds
+  (gaps of 27 s). With 2 to 20 connections at 100 × 36 the total was 1.89
+  to 6.05 MiB/s, the slowest connection 0.02 to 0.18, gaps of 9 to 11 s.
+  The cause is the requestor's TCP, smoltcp 0.8.1 in yagna's VPN: it
+  offers SACK in its SYN but, as the side that opens the connection, never
+  notes the VM's answer, and so sends no SACK block (source; a fourth
+  defect beside the three of 10.2). Linux, which agreed to SACK, then
+  repaired its losses by tail loss probes and timeouts alone, with no fast
+  recovery in 76 of the row's 78 runs (measured; one each in the other
+  two, both with 0.1 % loss). Each timeout repairs one hole and the next
+  hole waits for the next timeout, which doubles (0.6, 1.2, 2.3, 4.6,
+  9.2 s, measured), because without TCP timestamps, which 0.8.1 does not
+  offer, an acknowledged retransmission gives Linux no round trip to reset
+  it with (inferred). Where the receiver already holds 32 ranges of data
+  out of order, the first of the three defects refuses the retransmission
+  itself and the connection stays silent to the end of the run (inferred:
+  at 90 and 150 ms with one connection in every run, and one connection of
+  one run with 2 connections at 100 × 36). At 500 × 36 the old row does
+  better: 33.2 MiB/s with one connection (shipped 9.37, proposed 49.8),
+  because the requestor's receive window, 4 MiB, holds Linux's flight to
+  about what the line and its queue take, and the bottleneck dropped 0 to
+  231 packets per run.
+* **golem-p2p's downloads.** Shipped's requestor runs the same smoltcp
+  0.8.1 and sends no SACK block either: Linux repairs its losses by probes
+  and timeouts alone (12 timeouts per run with one connection at 100 × 36,
+  18 at 500 × 36). Its losses are those of the stream-drop queue in front
+  of QUIC (639 per run with one connection at 100 × 36), and between its
+  timeouts QUIC keeps the line full (10.6 to 10.8 MiB/s in the best ten
+  seconds with one connection at 100 × 36), but with one connection the
+  line idles while it waits: 6.51 MiB/s there, 9.5 to 10.5 from 5
+  connections up, 3.8 and 2.48 with one at 90 and 150 ms, 9.37 at
+  500 × 36, with gaps of 0.8 to 3 s at 100 × 36 and 11 s with 20
+  connections at 20 × 36. The proposed configuration (smoltcp 0.14, which
+  sends SACK blocks) got 10.6 to 10.7 MiB/s at 100 × 36 for every N, 10.3
+  and 9.76 with one connection at 90 and 150 ms and 49.8 at 500 × 36, with
+  SACK recoveries, no timeout and no gap over 0.23 s at 100 × 36 (10.5).
+* **The proposed configuration's blemish: one timeout per connection at
+  the start of uploads to Linux.** From 5 connections up at 100 × 36 one
+  retransmission timeout of 1 s per connection in its first two seconds
+  (5, 9 to 10 and 18 to 20 per run with 5, 10 and 20 connections); the
+  same with one connection at 20 × 36, with 20 at 90 and 150 ms, and 0 or
+  1 per run at 500 × 36 (measured). QUIC's start overruns the line's queue
+  (28 to 95 drops per run at 100 × 36, as many with the stand-in), and the
+  sender's SACK recovery starts only at the third duplicate ACK, which
+  Linux, merging its ACKs and raising its window, does not always send
+  (inferred, 10.5). It costs about 3 % of the total (10.3 MiB/s against
+  10.6 with 1 and 2 connections and against 10.7 with the stand-in as the
+  VM, which causes none) and a gap of 1 s.
+* **With the VM stand-in instead of Linux** (smoltcp 0.14 with Cubic and
+  no SACK: sections 10.1 to 10.4, and beside these rows at 100 × 36 in
+  the third run) uploads come within about 1 % of the figures above but
+  for the proposed row's timeout at the start (above) and the old row
+  with 20 connections (5.80 against 5.19 MiB/s at 100 × 36), while
+  downloads measure the stand-in's sender: with one connection at
+  100 × 36 0.86, 8.26 and 3.04 MiB/s for old, shipped and proposed against
+  Linux's 2.04, 6.51 and 10.6 (10.5).
 
 Bulk transfers and requests beside them do not involve the VPN (sections
 10.3 and 10.4).
@@ -160,13 +230,16 @@ Bulk transfers and requests beside them do not involve the VPN (sections
   9 to 13 with 2 to 20, of 62 to 78 sent), unevenly between connections:
   nothing slows the sender down, the requestor's one thread is
   saturated, and the rest waits in its memory (up to 2.3 GiB).
-* **VPN connections on a shaped line** (measured, section 10): one
+* **VPN connections on a shaped line** (measured, section 10.5): one
   connection's upload is held to 128 KiB per round trip (3.4 MiB/s at
-  36 ms, 0.82 at 150 ms, whatever the line); more connections than the
-  line and its queue hold bring slowdown and stalls (5.70 MiB/s with 10
-  connections at 100 Mbit/s and 36 ms, against 9.36 with 5; gaps of 10 to
-  20 s); and downloads stall on three defects of the receiving TCP
-  (source and simulated, section 10.2).
+  36 ms, 0.81 at 150 ms, whatever the line's rate); more connections than
+  the line and its queue hold bring slowdown and stalls (5.55 MiB/s with
+  10 connections at 100 Mbit/s and 36 ms, against 9.24 with 5; gaps of 10
+  to 20 s); and downloads from a Linux VM get 2.04 MiB/s with one
+  connection at 100 × 36, 0.45 and 0.61 at 90 and 150 ms, and connections
+  silent for 9 to 29 s with more, because the requestor's TCP sends no
+  SACK block and has three defects in its receiving code (source, measured
+  and simulated, sections 10.2 and 10.5).
 * **Slower and dearer per byte**: on loopback, one ya-relay connection
   carries a tenth of a golem-p2p stream and costs eight to ten times the
   CPU per GiB at each end (measured; section 9, table A). The limit is one
@@ -222,12 +295,32 @@ Bulk transfers and requests beside them do not involve the VPN (sections
   stack's upload holds 128 to 153 MiB/s for 1 to 20 connections, evenly
   shared (section 11).
 * **VPN uploads under random loss, and with many connections against
-  shipped's send budget** (measured, sections 10.1 and 10.4): 2.05 to
-  4.66 MiB/s at 100 Mbit/s, 36 ms and 0.1 % loss against 1.2 to 1.6 for
-  golem-p2p's rows, though with stalls of 10 to 20 s from 5 connections
-  up; 6.84 against 5.38 MiB/s with 5 connections at 100 Mbit/s and 90 ms,
-  9.23 against 3.19 with 20 at 150 ms. The proposed configuration gets
-  10.1 to 10.5 there.
+  shipped's send budget** (measured, section 10.5, Linux as the VM; the
+  stand-in's rows of 10.1 and 10.4 point the same way, with higher old
+  totals under loss): 2.02 to 2.32 MiB/s at 100 Mbit/s, 36 ms and 0.1 %
+  loss against 1.33 to 1.64 for golem-p2p's rows (0.91 to 2.34 against
+  0.60 to 0.86 at 90 ms), the old row ahead with one connection too,
+  though with stalls of 20 to 28 s from 5 connections up; 6.80 against
+  5.36 MiB/s with 5 connections at 100 Mbit/s and 90 ms, 4.07 and 9.13
+  against 3.18 with 5 and 20 at 150 ms, 17.0 against 13.4 with 5 at
+  500 Mbit/s and 36 ms. The proposed configuration gets 9.9 to 10.4 at
+  100 Mbit/s there.
+* **VPN downloads at 500 Mbit/s, against shipped** (measured, section
+  10.5): 33.2 MiB/s with one connection at 500 Mbit/s and 36 ms against
+  shipped's 9.37, and 37.8 with 5 against 16.8 (one of the three old runs
+  had a thread above 0.9 of a core); the proposed configuration gets 49.8
+  with one connection (53.1 with 5, with a thread at its limit in every
+  run). The old row's 38.8 with 20 connections had the listener's thread
+  at its limit in every run and does not count.
+* **VPN downloads under random loss, in total** (measured, section 10.5):
+  with 5 and 20 connections at 100 Mbit/s and 0.1 % loss, 3.24 and
+  6.52 MiB/s at 36 ms against 1.41 to 1.58 for golem-p2p's rows, 3.30 and
+  6.78 at 90 ms against 0.59 to 0.75 (kernel TCP, one connection each
+  way: 1.8 to 2.0 and 0.8 to 1.0): each Linux sender backs off at its own
+  losses only, while golem-p2p carries all connections under one Cubic
+  (inferred). But single connections wait 9 to 29 s at a time (the
+  slowest at 0.012 to 0.14 MiB/s), and with one connection the old row is
+  the slowest (1.19 and 0.42 against 1.30 to 1.77 and 0.61 to 0.87).
 * **Bulk under random loss** (measured, section 10.4): the transfer
   channel, which has no congestion control, keeps its window: 2.88 MiB/s
   at 100 Mbit/s, 36 ms and 0.1 % loss, against 1.29 for a golem-p2p
@@ -239,24 +332,29 @@ Bulk transfers and requests beside them do not involve the VPN (sections
   (measured, section 10.3).
 
 **golem-p2p's VPN as shipped degrades too** (measured, section 11): in
-downloads its rate falls with the number of connections, from 784 MiB/s with
-one to 339 and 456 with 10 and 20, as the VM's windows overrun its
-stream-drop queue and the VM waits out timeouts of 1 s; in uploads it holds.
-On the shaped line (section 10, the second run) its send budget of 512 KiB
-per round trip, a limit in bytes, caps its uploads at the budget's rate
-whatever the line: 13.5 to 13.7 MiB/s at 500 Mbit/s and 36 ms, 5.4 at
-90 ms and 3.2 at 150 ms; at 20 Mbit/s it adds about 190 ms of queue to
-every connection (round trips of 229 to 234 ms at the median against the
-path's 36). In downloads its stream-drop queue drops what the VM's windows
-overrun: 13 to 21 MiB/s at 500 Mbit/s, and with 20 connections gaps of up
-to 17 s. The configuration proposed for it holds in both directions on
-loopback and on the shaped line without loss (89 to 91 % of the line at 20
-and 100 Mbit/s and every round trip, every connection served evenly); its
-weak points there are random loss (one congestion controller for all
-connections; the connections' round trips grow to 0.5 to 0.7 s at 36 ms
-and up to 2.7 s at 90 ms while their data waits for it), CPU (one thread
-at 52 to 53 MiB/s on a four-core runner) and one connection's download
-behind the stand-in's Cubic (3.1 MiB/s at 100 × 36, 2.7 at 90 ms).
+downloads its rate falls with the number of connections, from 784 MiB/s
+with one to 339 and 456 with 10 and 20, as the VM's windows overrun its
+stream-drop queue and the VM waits out timeouts of 1 s; in uploads it
+holds. On the shaped line (section 10.5, the third run, Linux as the VM)
+its send budget of 512 KiB per round trip, a limit in bytes, caps its
+uploads at the budget's rate whatever the line: 13.3 to 13.6 MiB/s at
+500 Mbit/s and 36 ms, 5.4 at 90 ms and 3.2 at 150 ms; at 20 Mbit/s it adds
+about 190 ms of queue to every connection (round trips of 229 to 234 ms at
+the median against the path's 36; the second run, 10.1). Its downloads
+have the old requestor's TCP, smoltcp 0.8.1, which sends Linux no SACK
+block: Linux repairs the losses at its stream-drop queue by probes and
+timeouts alone, and it gets 6.51 MiB/s with one connection at 100 Mbit/s
+and 36 ms, 3.8 and 2.48 at 90 and 150 ms, 9.37 to 24.8 at 500 Mbit/s;
+without loss its gaps reach 11 s (20 connections at 20 Mbit/s), with 0.1 %
+loss 44 s. The configuration proposed for it holds in both directions on
+loopback and on the shaped line without loss (82 to 90 % of the line at 20
+and 100 Mbit/s and every round trip, every connection served about
+evenly); its weak points there are random loss (one congestion controller
+for all connections; the connections' round trips grow to 0.5 to 0.7 s at
+36 ms and up to 2.7 s at 90 ms while their data waits for it, in the
+second run), CPU (one thread at 47 to 53 MiB/s on a four-core runner) and,
+in uploads to a Linux VM, a timeout of 1 s per connection at the start
+from 5 connections up (above).
 
 ## 2. Channels and the wire
 
@@ -702,7 +800,10 @@ check valid on every network) gives the VPN results of sections 10.1,
 10.2 and 10.4 and the bulk cells of the five networks whose check failed
 in the first; the first run's other bulk cells stand (10.3, 10.4), and
 its fragmenting rows are compared with the second run's `old-frag`
-(10.1). Direct paths only: no relay carries data.
+(10.1). The third full run (preset `third`, 493 runs in 7 jobs, the check
+valid on every network) has Linux's TCP as the VM in every VPN row and
+the stand-in's three rows beside them at 100 Mbit/s and 36 ms: section
+10.5 and the summary. Direct paths only: no relay carries data.
 
 **Network** (one runner, five namespaces, all addresses private to it):
 
@@ -1026,8 +1127,10 @@ runner minutes (at most 454), its longest job at 90. `third` is estimated
 at about 300 runner minutes (at most 393), its longest job (100 Mbit/s,
 36 ms, 144 runs) at 88 (at most 116); `smoke` at 28 (at most 41). The
 estimates take a run of Linux as the VM to last as long as the
-stand-in's (inferred). Standard GitHub-hosted runners are not billed for
-a public repository.
+stand-in's (inferred). The third run's 493 runs (25 of them added by rule
+5) took 286 minutes of runs in 7 jobs, its longest job (100 Mbit/s,
+36 ms, 148 runs) 81 (measured). Standard GitHub-hosted runners are not
+billed for a public repository.
 
 **Changed from the proposal of phase 1**: direct paths only (no NAT
 namespaces, no relayed cells and no iroh-relay; `ya-relay-measure nat`
@@ -1042,7 +1145,7 @@ links, none on the nodes' (above). That run also corrected this
 section's earlier claim, inferred from the source, that with checksum
 offload off the kernel refuses QUIC's batches.
 
-**The kernel's TCP as the VM** (built; its runs pending). In `first` and
+**The kernel's TCP as the VM** (the third run, 10.5). In `first` and
 `second` the VM of the VPN cells was a stand-in, smoltcp 0.14 with Cubic
 in the listener's process (section 11.2), not Linux, and in downloads its
 sender decides much of the result (10.2). Now rows `old`, `old-tx`,
@@ -1050,10 +1153,11 @@ sender decides much of the result (10.2). Now rows `old`, `old-tx`,
 stand-in stays as rows `old-standin`, `shipped-standin` and
 `proposed-standin`, and in `old-frag`, whose VM has the requestor's MTU
 (1386), which the VM's device (1220) cannot carry. The tables of 10.1 to
-10.4 and of the summary are the stand-in's: the rows they call old,
+10.4 are the stand-in's (the second run): the rows they call old,
 shipped and proposed are now named `old-standin`, `shipped-standin` and
 `proposed-standin`, and presets `first` and `second` run them under those
-names. As built (source, unless marked):
+names. The tables of 10.5 and of the summary are Linux's (the third run).
+As built (source, unless marked):
 
 * *The VM.* `netns.sh up` makes a fifth namespace, `rc-v`, with no link
   to the others and a TAP device, `vm0`, owned by the runner's user: IP
@@ -1144,63 +1248,64 @@ helper, `nsenter --net`, does not. So the agent saw the root namespace's
 devices there and no `vm0` (inferred; `kernel-netns.sh`, which starts the
 agent through `ip netns exec`, never met it). The fix: the agent no
 longer reads sysfs (above), and the checks before any measuring (above)
-stop a job whose VM cannot run. Its next test is the next smoke run.
+stop a job whose VM cannot run. The third full run tested it: every run
+of every row with Linux as the VM (438 of its 493) completed, the device
+dropped no frame either way, and the agent's busiest thread used at most
+0.23 of a core (measured).
 
-Not covered by a run yet: the agent's opening of the device in its
-namespace and everything after it. This machine cannot make the
-namespaces, so the smoke run is the first test of the device, the agent
-in its namespace and Linux's part. Here the agent's start without its
-device (it exits, naming its namespace), the driver's stop before
-measuring and its probe against an agent that refuses have run
-(measured). On loopback
-(`RC_LOOPBACK=1`), `ya-relay-measure fake-vm-agent` stands in for the
-agent: it speaks the agent's protocol and passes one end of a socket pair
-(a frame per datagram) instead of the device, with the smoltcp stand-in
-on the other end instead of Linux. That runs every row end to end
-through the real listeners, their framing and address resolution, the
-descriptor's passing and the harness (measured: every row of the cell
-complete); its figures measure nothing.
+This machine cannot make the namespaces, so the runners are where the
+device, the agent in its namespace and Linux's part run. Here the agent's
+start without its device (it exits, naming its namespace), the driver's
+stop before measuring and its probe against an agent that refuses have run
+(measured). On loopback (`RC_LOOPBACK=1`), `ya-relay-measure
+fake-vm-agent` stands in for the agent: it speaks the agent's protocol and
+passes one end of a socket pair (a frame per datagram) instead of the
+device, with the smoltcp stand-in on the other end instead of Linux. That
+runs every row end to end through the real listeners, their framing and
+address resolution, the descriptor's passing and the harness (measured:
+every row of the cell complete); its figures measure nothing.
 
 Risks (inferred unless marked): Linux handles a frame written into a TAP
 device in the writer's thread (source: `drivers/net/tun.c`,
 `tun_get_user`), so the VM's TCP receives in the listener's thread, where
 the stand-in's smoltcp ran, and much of its sending happens there too,
-where an arriving ACK opens its window. Whether that marks more runs
-under rule 4 than the stand-in did (22 in the first run, all at
-500 Mbit/s) is for the smoke run to show; the agent's threads are under
-rule 4 as well, and the summary has both. A TAP device never stops
-its queue and frees every frame from its socket when it takes it, so
-neither the queue discipline nor TCP Small Queues hold the VM's TCP back
+where an arriving ACK opens its window, and that thread is under rule 4,
+as are the agent's. The third run marked 20 runs under it, all at
+500 Mbit/s and none for the agent, against the first run's 22 with the
+stand-in (measured). A TAP device never stops its queue and frees every
+frame from its socket when it takes it, so neither the queue discipline
+nor TCP Small Queues hold the VM's TCP back
 (`docs/kernel-tcp-over-quic.md`, section 6); a real VM's frames wait in
 the VM runtime's queue, which has no limit (that document, section 12),
 and the queue of 10 000 frames stands for it. When it is full, as when
-golem-p2p's listener stops reading while its carrier is full, the
-device drops: a loss a real VM would not have there, so such a run does
-not count. The runner's kernel (Linux 7.0) is not the VM's, and recovery
+golem-p2p's listener stops reading while its carrier is full, the device
+drops: a loss a real VM would not have there, so such a run does not
+count. The runner's kernel (Linux 7.0) is not the VM's, and recovery
 details differ between versions; the path through the VM runtime stays
 unmodelled; and the agent's sockets replace an application, as the
-stand-in's loop did. What it adds: Linux's SACK, RACK and tail loss
-probes as the sender of downloads, which decides whether the old
-receiver's defects (10.2) matter for yagna, and Linux as the receiver
-of uploads.
+stand-in's loop did. What it adds: Linux's SACK, RACK and tail loss probes
+as the sender of downloads, which decides whether the old receiver's
+defects (10.2) matter for yagna (they do, and Linux's SACK does not help,
+because the old receiver sends no SACK block: 10.5), and Linux as the
+receiver of uploads.
 
-**Tested so far**: three smoke runs and two full runs of the workflow,
+**Tested so far**: three smoke runs and three full runs of the workflow,
 which ran every part (the namespaces, the offloads, the counting filters,
 netem with tbf under it in the router, the entering helper, iperf3, every
-row and the merge) but Linux as the VM; the network script with shellcheck
-and a dry run of its commands; the workflow with actionlint and zizmor;
-and the driver end to end on loopback (`RC_LOOPBACK=1`, the network script
-replaced by a stand-in that prints the counters as tc and ip print them).
-The second full run tested the changes made after the first: the new check
-(valid on all ten networks), the corrected balance, the reassembly
-counters, the VM's interface (no old run made a fragment, every `old-frag`
-run did) and `run.grace` (every run complete). The wait after `old-frag`
-runs has run only on loopback, where there are no fragments to wait for,
-and its waiting and its limit with counters made up for the test; the next
-run with the row is its test on a runner. Linux as the VM has run on a
-runner once, in a smoke run where the agent could not find its device
-(above), and otherwise only on loopback, with the agent's stand-in: the
-VM's TCP has not carried a run yet.
+row and the merge), Linux as the VM in the third; the network script with
+shellcheck and a dry run of its commands; the workflow with actionlint and
+zizmor; and the driver end to end on loopback (`RC_LOOPBACK=1`, the
+network script replaced by a stand-in that prints the counters as tc and
+ip print them). The second full run tested the changes made after the
+first: the new check (valid on all ten networks), the corrected balance,
+the reassembly counters, the VM's interface (no old run made a fragment,
+every `old-frag` run did) and `run.grace` (every run complete). The wait
+after `old-frag` runs has run only on loopback, where there are no
+fragments to wait for, and its waiting and its limit with counters made up
+for the test; the next run with the row is its test on a runner (the third
+run had no `old-frag` row). Linux as the VM ran first in a smoke run where
+the agent could not find its device (above); after the fix, in the third
+full run, it carried every run of its rows (above).
 
 **What it leaves out**: yagna itself above the libraries (GSB, the
 websocket of the VPN, the exe unit), relayed paths, NATs and real paths,
@@ -1407,8 +1512,8 @@ stack and carrier behind that sender. golem-p2p's rows:
   line with 1 and 5 connections (3.3 to 3.9), each connection's Cubic
   climbing slowly after its losses.
 
-**The old rows** are not the old stack's download rate (below); what
-they show:
+**The old rows** are not the old stack's download rate behind a real VM
+(below; with Linux as the VM: 10.5); what they show:
 
 | line | N | row | total MiB/s | slowest connection | longest gap s | silent in 2nd half | runs |
 |---|---|---|---|---|---|---|---|
@@ -1523,15 +1628,17 @@ they show:
   `src/socket/tcp/congestion/cubic.rs:224`; source), and the short one
   ends inside the hole. In the simulation, with both ends' MSS equal, the
   stalls at 36 ms went (100 × 36: none of 10 against 4; 20 × 36: none
-  against 2) and those at 90 and 150 ms stayed (1 and 4 of 10). CI
-  agrees at 100 × 36: row old-frag, whose VM has the requestor's MSS, got
-  3.64 MiB/s with one connection in every run. A Linux VM would use SACK
-  (smoltcp 0.8.1 offers it in its SYN, `tcp.rs:2189`, and sends one
-  block), but after a timeout it too resends one segment from the first
-  hole, which defect 1 drops while the assembler is full (inferred). So
-  the defects are the old stack's, and whether and how often they stall
-  a real VM's downloads is not measured yet: the rows with Linux as the
-  VM (section 10, built, their runs pending) measure it.
+  against 2) and those at 90 and 150 ms stayed (1 and 4 of 10). CI agrees
+  at 100 × 36: row old-frag, whose VM has the requestor's MSS, got
+  3.64 MiB/s with one connection in every run. A Linux VM gets no SACK
+  block from the old requestor either: smoltcp 0.8.1 offers SACK in its
+  SYN (`tcp.rs:2186-2189`) but, as the side that opens the connection,
+  never notes the VM's answer, so it sends none (section 10.5; this text
+  said before, wrongly, that it sends one block to a Linux VM). After a
+  timeout Linux too resends one segment from the first hole, which defect
+  1 drops while the assembler is full (inferred, 10.5). So the defects are
+  the old stack's; how they act behind a real VM's sender is measured in
+  10.5.
 * **The shipped row** runs the same receiving code (`ya-smoltcp` 0.1.0)
   behind the same sender and did not stall in any run. Its losses are
   the stream-drop queue's at the VM's node, before QUIC, not the line's.
@@ -1692,14 +1799,271 @@ Downloads, golem-p2p's rows (the old rows are in 10.2's second table):
   stream (1.29 and 0.70) and kernel TCP (2.7 and 1.03 in the first run's
   checks of 10 s) do.
 
-### 10.5 Pending
+### 10.5 Linux as the VM: the third run
 
-* **The kernel's TCP as the VM** (built, above): the old row's
-  downloads behind a real VM's sender, and every row with Linux at the
-  far end; preset `smoke` first, then `third`.
+Measured: preset `third`, 493 runs of 30 s in 7 jobs, one network per
+runner (Intel Xeon 6973P-C and 6975P-C, AMD EPYC 9V45, 9V74 and 7763, 4
+cores each, Linux 7.0), the check valid on every network, every run
+complete. Every VPN row has Linux's TCP as the VM (section 10, as built);
+at 100 × 36 the stand-in's three rows ran beside them, on the same runner,
+with 1, 5 and 20 connections. Medians of 3 runs (4 where rule 5 added
+one). The totals, slowest connections and longest gaps of every row are
+the summary's tables (section 1); the runs that do not count, all at
+500 × 36 (a thread above 0.9 of a core), are marked there. The stand-in
+against Linux on the same runner (100 × 36; MiB/s total / slowest
+connection / longest gap s):
+
+| direction | N | old: Linux | old: stand-in | shipped: Linux | shipped: stand-in | proposed: Linux | proposed: stand-in |
+|---|---|---|---|---|---|---|---|
+| upload | 1 | 3.42 / 3.42 / 0.11 | 3.42 / 3.42 / 0.11 | 10.5 / 10.5 / 0.073 | 10.6 / 10.6 / 0.073 | 10.6 / 10.6 / 0.080 | 10.6 / 10.6 / 0.080 |
+| upload | 5 | 9.24 / 1.85 / 0.14 | 9.34 / 1.87 / 0.14 | 10.6 / 2.11 / 0.089 | 10.6 / 2.11 / 0.089 | 10.3 / 2.06 / 1.0 | 10.7 / 2.13 / 0.086 |
+| upload | 20 | 5.19 / 0.056 / 20 | 5.80 / 0.026 / 18 | 10.5 / 0.53 / 0.13 | 10.6 / 0.53 / 0.13 | 10.3 / 0.51 / 1.1 | 10.6 / 0.53 / 0.13 |
+| download | 1 | 2.04 / 2.04 / 4.6 | 0.855 (0.054-1.89) / 0.855 / 11 | 6.51 / 6.51 / 0.80 | 8.26 / 8.26 / 1.0 | 10.6 / 10.6 / 0.073 | 3.04 / 3.04 / 1.0 |
+| download | 5 | 3.05 / 0.019 / 11 | 1.85 / 0.0086 / 30 | 9.49 / 1.00 / 1.5 | 7.82 / 0.88 / 2.1 | 10.7 / 1.94 / 0.15 | 8.36 / 1.29 / 1.1 |
+| download | 20 | 6.05 / 0.054 / 9.2 | 6.50 / 0.0049 / 20 | 10.5 / 0.18 / 3.0 | 9.21 / 0.10 / 8.1 | 10.7 / 0.51 / 0.23 | 9.98 / 0.47 / 1.1 |
+
+**Uploads** (Linux receives; measured unless marked):
+
+* **old** and **shipped** as with the stand-in (10.1): the old row carries
+  its windows where they fit the line and its queue and stalls where they
+  do not, shipped carries the line or its send budget's rate. With 20
+  connections at 100 × 36 the old row lost more against Linux: 194 471
+  drops at the bottleneck per run against 111 595 with the stand-in on the
+  same runner, 5.19 MiB/s against 5.80 (why is not analysed). With one
+  connection at 20 × 36 one run of four lost at the bottleneck from its
+  third second on (36 795 drops; it sent 78 239 frames against 54 041 in
+  each of the others and got 1.39 MiB/s against 1.84); Linux's counters
+  show only that it acknowledged less often and coalesced more of what
+  arrived, and what set it off is not in the records.
+* **proposed: one timeout per connection at the start.** From 5
+  connections up at 100 × 36 nearly every connection waited out one
+  retransmission timeout of 1 s (smoltcp's minimum) in its first two
+  seconds (5, 9 to 10 and 18 to 20 per run with 5, 10 and 20 connections):
+  the longest gap is 1.04 to 1.06 s, and with 5 connections a connection
+  got 0.3 and 1.3 MiB in seconds 0 and 1 against 2.1 to 2.3 in every later
+  one. The trigger is QUIC's start, which overruns the line's queue: 90 to
+  95 drops per run with 1 to 5 connections, 28 to 83 with 10 and 20, as
+  many as with the stand-in (76 to 87). In this row they are TCP's losses,
+  since QUIC datagrams are not resent (RFC 9221). The sender, smoltcp 0.14
+  with SACK recovery (11.2), starts its recovery at the third duplicate
+  ACK (`smoltcp-experiments/patches/smoltcp-0.14.0-sack-recovery-2.diff`),
+  and smoltcp counts an ACK as a duplicate only if it leaves the window as
+  it was (smoltcp 0.14.0 `src/socket/tcp.rs:2099-2103`; source). With 5
+  connections the stand-in answered each of its 1 380 to 1 543 segments
+  that arrived out of order at once, and the sender counted 1 379 to 1 537
+  duplicate ACKs per run; Linux answered 948 to 1 127 of its 1 896 to
+  2 076 not before the next segment arrived, merging those ACKs
+  (`TCPAckCompressed`: 945 to 1 123 per run), and the sender counted 186
+  to 221. Why so few count (inferred): the merging, and Linux raising its
+  window while a connection's data arrives (to 1.5 MB per connection with
+  5), which makes an ACK a window update. Which segment waited for the
+  timeout is not in the records, which keep counts, not packets. With 1
+  and 2 connections every connection got enough duplicates: no timeout.
+  The same blemish at 20 × 36 with one connection (one timeout per run),
+  with 20 connections at 90 and 150 ms (26 to 28, and 5 to 25, per run)
+  and at 500 × 36 (0 or 1 per run); under 0.1 % loss the random losses add
+  their own (up to 18 per run with 20 connections at 36 ms, gaps of 1.1 to
+  2.5 s; 3.6 to 7.8 s at 90 ms). What it costs at 100 × 36: 10.3 MiB/s
+  against 10.6 to 10.7 (3 %) and a gap of 1 s. A remedy to try (inferred,
+  not tested): start the recovery from the selective acknowledgements
+  themselves, once three segments' worth is reported above the first hole
+  (the rule of RFC 6675), not from counted duplicates.
+
+**Downloads** (Linux sends). The VM's TCP per run (medians; the kernel's
+counters of its namespace): for old, its timeouts, tail loss probes,
+timeouts it judged spurious and the bottleneck's drops; for shipped, its
+timeouts, probes and the drops of the stream-drop queue in front of QUIC
+(the line's own drops QUIC resends); for proposed, its recoveries with SACK,
+its timeouts and the bottleneck's drops:
+
+| line | N | old: timeouts / probes / spurious / drops | shipped: timeouts / probes / queue drops | proposed: SACK recoveries / timeouts / drops |
+|---|---|---|---|---|
+| 20 × 36 | 1 | 22 / 16 / 9 / 42 | 4 / 2 / 219 | 7 / 0 / 24 |
+| 20 × 36 | 5 | 95 / 73 / 48 / 412 | 20 / 16 / 713 | 16 / 0 / 157 |
+| 20 × 36 | 20 | 500 / 362 / 234 / 1812 | 96 / 63 / 2068 | 28 / 0 / 219 |
+| 100 × 36 | 1 | 16 / 11 / 6.5 / 151 | 12 / 6 / 639 | 4 / 0 / 45 |
+| 100 × 36 | 2 | 21 / 17.5 / 13 / 190 | 26 / 13 / 738 | 7 / 0 / 25 |
+| 100 × 36 | 5 | 57 / 50 / 35 / 288 | 62 / 34 / 1245 | 10 / 0 / 292 |
+| 100 × 36 | 10 | 165 / 131 / 90 / 775 | 136 / 80 / 2182 | 22 / 0 / 527 |
+| 100 × 36 | 20 | 336 / 284 / 204 / 1385 | 274 / 168 / 3024 | 46 / 0 / 1089 |
+| 500 × 36 | 1 | 6 / 4 / 1 / 22 | 18 / 9 / 958 | 3 / 0 / 516 |
+| 500 × 36 | 5 | 26 / 17 / 2 / 5 | 99 / 53 / 3415 | 13 / 0 / 45 |
+| 500 × 36 | 20 | 40 / 26 / 1 / 3108 | 455 / 248 / 7646 | 44 / 0 / 956 |
+| 100 × 90 | 1 | 6 / 2 / 1 / 76 | 8 / 4 / 424 | 3 / 0 / 119 |
+| 100 × 90 | 5 | 38 / 24.5 / 15.5 / 412 | 52 / 30 / 1583 | 14 / 0 / 305 |
+| 100 × 90 | 20 | 216 / 188 / 128 / 981 | 247 / 147 / 3485 | 52 / 1 / 892 |
+| 100 × 150 | 1 | 5 / 1 / 0 / 132 | 6 / 3 / 325 | 2 / 0 / 163 |
+| 100 × 150 | 5 | 25 / 25.5 / 20 / 264 | 34 / 20 / 1398 | 6 / 0 / 88 |
+| 100 × 150 | 20 | 118 / 126 / 102 / 509 | 179 / 110 / 2585 | 51 / 4 / 975 |
+
+* **The old requestor sends no SACK block** (source). smoltcp 0.8.1 offers
+  SACK in the SYN it sends (`ya-smoltcp` 0.1.0
+  `src/socket/tcp.rs:2186-2189`) and puts a SACK block into an ACK only if
+  it has noted that the peer agreed (`:1190`). It notes that when it
+  receives a SYN as the listening side (`:1584`), not when it receives the
+  SYN-ACK as the side that opens the connection (`:1611-1640`). The
+  requestor opens every VPN connection to the VM, so it never sends a SACK
+  block, while Linux, which saw SACK offered and answered with it, has SACK
+  agreed (`TCP_INFO`, every connection of every run; measured). On a segment
+  out of order 0.8.1 answers at once (`tcp.rs:1927-1940`, RFC 5681): to
+  Linux a duplicate ACK with no block in it. smoltcp 0.14 sends the same ACK
+  with one SACK block, the range that holds the segment (smoltcp 0.14.0
+  `src/socket/tcp.rs:1495-1530`), and notes the peer's answer in the SYN-ACK
+  too (`:1971`); smoltcp 0.10.0 has the old gap (`src/socket/tcp.rs:1640`
+  only). It is a fourth defect next to the three of 10.2: those are in how
+  the receiver keeps data, this one is in the handshake, and it acts on
+  every connection the requestor opens, before any of the three. shipped's
+  requestor runs the same code.
+* **What Linux does with it** (measured; the meaning inferred). Against the
+  0.8.1 receiver (old and shipped) Linux started no recovery, with SACK or
+  without, in 147 of 150 runs (one or two in each of the other three, all
+  with 0.1 % loss), and repaired every loss by tail loss probes and
+  retransmission timeouts (table). Against smoltcp 0.14 (proposed) it
+  recovered with SACK and timed out in no run at 36 ms and no loss. With
+  SACK agreed, Linux marks a segment lost from the SACK blocks it gets
+  (RACK) and does not count duplicate ACKs as it would without SACK;
+  duplicate ACKs without a block start nothing (inferred).
+* **One hole per timeout, and the timeouts double** (measured, with
+  inferred). After a timeout Linux resends the first unacknowledged
+  segment. When that fills the first hole, the receiver's ACK jumps over
+  the data it held out of order to the next hole; Linux judged such a
+  timeout spurious (6.5 of 16 per run with one connection at 100 × 36, 204
+  of 336 with 20), undid its window's reduction and went on with new data,
+  and the next hole waited for the next timeout (inferred from the
+  counters, `TCPSpuriousRTOs` and `TCPLossUndo`). After the other timeouts
+  it resent everything from the first hole: 2 336 segments per run with
+  one connection for 151 drops at the bottleneck, of which the receiver
+  already had four in five (7 450 duplicates among 8 786 resends in four
+  runs). The timeouts of one segment double: between the resends of the
+  same segment 0.6, 1.2 to 1.3, 2.2 to 2.5, 4.5 to 5.1 and 8.7 to 9.2 s in
+  the slowest connection of every run with 2 to 20 connections at 100 × 36
+  (the VM's counters every 100 ms): Linux's timeout of about 0.58 s,
+  doubled up to five times. Linux resets the doubling only with a new
+  round-trip sample, and an ACK of a resent segment gives none without TCP
+  timestamps (RFC 6298), which 0.8.1 does not offer: no connection of any
+  row had them (measured; the rule inferred). Hence the longest gaps of
+  section 1: 9.2 s, the fifth interval (10 and 20 connections at 100 × 36,
+  5 and 20 at 20 × 36); 4.6 s with one connection at 100 × 36, the fourth;
+  and 10.6 to 11.7 s with 2 and 5 connections, where a connection's last
+  data came with its sixth resend, at 18.3 to 19.5 s, and its seventh was
+  due about 18 s later, after the run's end.
+* **Defect 1 refuses the resend** (inferred from the per-connection
+  records). In one of four runs with 2 connections at 100 × 36 one
+  connection got 0.6 MiB in its first second and nothing after: Linux resent
+  its first missing segment at 0.9, 1.5, 2.7, 4.9, 9.6 and 18.8 s, and none
+  of them delivered a byte or moved the acknowledgement. Nothing was dropped
+  at 100 Mbit/s but at the bottleneck (both UDP sockets and the device
+  dropped nothing), so the resends arrived, and a segment at the next
+  expected byte that arrives and is not taken is what defect 1 does while
+  the assembler holds 32 ranges (10.2). At 90 and 150 ms with one connection
+  the same in every run: 6 and 5 resends per run, all of them timeouts, 0.45
+  and 0.61 MiB/s, 26 to 27 seconds without data. Defect 2 needs a resend
+  that straddles the next expected byte; Linux resends with its first
+  sending's boundaries (every duplicate the requestor received was 1180
+  bytes; measured), so it does not arise here (inferred). Whether defect 3
+  acts is not settled by the records.
+* **Why the old row gets a third of shipped's rate with the same
+  receiver** (measured, with inferred). Both repair every loss by
+  timeouts. In the old row Linux's packets meet the line's queue
+  themselves: slow start overran it within the first second (its window at
+  636 segments, about 950 KB on the wire, against 879 KiB of line and
+  queue), and the window that each undone timeout restored overran it
+  again (inferred): 16 timeouts per run with one connection, 16 to 20 of
+  the 30 seconds below 1 MiB/s, 4.5 to 5.6 MiB/s in the best ten. In the
+  shipped row the VM's packets wait in the stream-drop queue of 1 024 in
+  front of QUIC, whose congestion control paces the line and resends the
+  line's own losses (83 drops per run); the VM's TCP loses only where that
+  queue overflows (639 per run), its window grows to 1 546 segments before
+  it does, and between its 12 timeouts per run QUIC keeps the line full: 4
+  to 6 seconds below 1 MiB/s, 10.6 to 10.8 MiB/s in the best ten.
+* **At 500 × 36 the old row does better** (measured, with inferred):
+  33.2 MiB/s with one connection (31.4 to 38.1), against 2.04 at 100 × 36.
+  The requestor's receive window, 4 MiB (yagna's setting, 11.1), stopped
+  Linux's window at 3 676 to 3 713 segments and its flight at 3 542 to
+  3 554 (4.0 MiB): about what the line and its queue hold (4 394 KiB on
+  the wire, 11.8) and the requestor's own queue of arriving packets (at
+  most 484 to 940 per run). So slow start ended at the window, not at a
+  drop (inferred): the bottleneck dropped 0, 22 and 231 packets in the
+  three runs, and the round trip rose from 36 to 73 to 87 ms (each run's
+  median). Losses still came, from the requestor's UDP socket (105 to 744
+  datagrams per run, its thread at 0.58 to 0.70 of a core), and were
+  repaired as at 100 × 36: 4 to 10 timeouts per run, in one to four
+  stretches of 1 to 7 s below 15 MiB/s. In its other seconds the row ran
+  at 44 MiB/s (the best ten), 93 % of the 47.0 its frames allow (10.1). At
+  100 × 36 the same window is about five times what the line and its queue
+  hold, and slow start overran the queue after every restart. The rows
+  with 5 and 20 connections (37.8 and 38.8 MiB/s) had a thread at its
+  limit in one and in all three runs.
+* **shipped** with 5 to 20 connections at 100 × 36 got 9.5 to 10.5 MiB/s:
+  while one connection waits out a timeout the others keep QUIC and the
+  line busy (inferred), but the slowest connection got 0.18 to 1.00 MiB/s,
+  with gaps of up to 3 s. With one connection the line idles during each
+  timeout: 6.51 MiB/s at 100 × 36, 3.8 and 2.48 at 90 and 150 ms, 9.37 at
+  500 × 36 (958 queue drops and 18 timeouts per run, 18 to 20 MiB/s in its
+  best ten seconds).
+* **proposed**, smoltcp 0.14 as the receiver, sends SACK blocks: Linux
+  recovered with SACK (2 to 52 recoveries per run) and timed out at most 4
+  times per run on the lines without loss (none at 36 ms), and the row
+  carried 10.3 to 10.7 MiB/s at 100 Mbit/s for every N and round trip but
+  one connection at 150 ms (9.76), and 49.8 with one connection at
+  500 × 36, with no gap over 0.95 s and shared about evenly (Jain's index
+  0.95 to 1; with 5 connections at 90 and 150 ms the slowest got 1.34 and
+  1.13 MiB/s against a median of 2.2 and 2.3). Behind the stand-in's
+  sender (Cubic without SACK) it got 3.04 with one connection (10.2):
+  there the sender sets the rate.
+* **Under 0.1 % loss** (measured). With 5 and 20 connections the old row has
+  the highest totals in both directions (section 1): in downloads 3.24 and
+  6.52 MiB/s at 36 ms, 3.30 and 6.78 at 90 ms, against 0.59 to 1.58 for
+  golem-p2p's rows and 1.8 to 2.0 and 0.8 to 1.0 for kernel TCP's one
+  connection each way. Each Linux sender backs off at its own losses only,
+  while golem-p2p carries all connections under one Cubic (inferred). The
+  old row's connections wait 9 to 29 s at a time (135 and 479 timeouts per
+  run with 5 and 20 connections at 36 ms), and with one connection it is the
+  slowest row (1.19 and 0.42 MiB/s). shipped's downloads wait too (gaps of
+  12 to 15 s at 36 ms, 14 to 44 s at 90 ms; a gap counts the run's wait for
+  data still on its way after the 30 s, section 10), proposed's up to 3.0 s
+  at 36 ms and 20 s with 20 connections at 90 ms.
+* **What of it is yagna's and what the harness's** (source, measured,
+  inferred). In the old row's downloads yagna's own code, built from the
+  revisions yagna pins, is the requestor's TCP and stack (`ya-smoltcp`
+  0.1.0 under `ya-relay-stack` 0.5.0, with yagna's settings: the receive
+  window of 4 MiB, the 250 ms poll and a poll after every packet in) and
+  ya-relay's session, encryption and unreliable channel with both nodes'
+  UDP sockets. The harness's are the actor, the queues and tasks around
+  the stack, written after yagna's (11.2), the application, which takes
+  the data as it comes, the reading of every packet for the figures, and
+  the VM: the listener writing into a TAP device in place of the exe unit,
+  the runtime and its virtio device, and the runner's Linux 7.0 with its
+  defaults in place of the VM's kernel. What decides the downloads is in
+  yagna's part: the missing SACK block and timestamps are the handshake's
+  code, the refused resends the assembler's, and the answer to them is
+  Linux's. At 100 Mbit/s the harness's part neither made nor hid a loss:
+  nothing was dropped but at the bottleneck (both UDP sockets, the device
+  and the kernel's input queues dropped nothing), the queue before the
+  stack held at most 9 to 20 packets, about 2 ms of the line, and the
+  busiest thread used at most 0.14 of a core. The 250 ms poll delays only
+  the receiver's timers (its delayed ACK), not the ACK it sends at once
+  for a segment out of order, which leaves with the poll that follows each
+  arriving packet (source, 11.1). At 500 Mbit/s the harness's part
+  matters: the requestor's thread let its UDP socket overflow (above), and
+  the VM side's (0.67 to 0.82 of a core) dropped 3 654 to 5 246 of the
+  requestor's ACKs per run at its socket; real yagna does more work per
+  packet (GSB, actix, the websocket) and a real VM's frames take the
+  runtime's path, and how that moves the figures at 500 Mbit/s is not
+  measured. A capture of the VM's packets would show each resend and its
+  answer, and so defect 1 directly; the findings above do not need it, and
+  it is not built.
+
+### 10.6 Pending
+
+* **Defect 3 behind Linux**: whether it acts is not settled (10.5); a
+  capture of the VM's packets (headers only) on chosen rows would show it.
 * **`old-frag` with the wait for its fragments**: the second run's
   `old-frag` rows stand (only the counting of their time-outs moved to
   the next run); the next run with the row tests the wait on a runner.
+* **The proposed row's timeout at the start of uploads to Linux**
+  (10.5): the remedy to try, SACK recovery started from the selective
+  acknowledgements rather than from counted duplicate ACKs.
 * **A smaller path MTU** (11.8, proposal): the fragmenting case with
   real frames.
 * **The bulk cells under loss**, the raised send buffers and several
@@ -1773,7 +2137,8 @@ the third duplicate ACK and a retransmission timeout both resend
 everything from the first unacknowledged byte (go-back-N), there is no
 SACK and no congestion control, and its timers run on the 250 ms tick.
 Each connection does this on its own: nothing paces or limits the
-connections together.
+connections together. As a receiver, on the connections it opens, it
+sends no SACK block either (section 10.5).
 
 ### 11.2 What is measured
 
@@ -2234,8 +2599,9 @@ window. That run measured it with the VM stand-in at the requestor's
 MTU, with frames a real VM does not send (section 10, the harness's
 findings): what it measured is the fragmenting case, row `old-frag`.
 This section then predicted the old stack with real frames; the second
-run measured it (sections 10.1, 10.2 and 10.4), and the predictions
-stand beside the measurements at the end of this section.
+run measured it (sections 10.1, 10.2 and 10.4), the third with Linux as
+the VM (10.5), and the predictions stand beside the measurements at the
+end of this section.
 
 **The frames.** With the VM at an IP MTU of 1386 its MSS was 1346, the
 requestor's segments followed it, and every full frame, both ways, was
@@ -2416,6 +2782,44 @@ range where it matters):
   the first run's refused fragments explained, came back without any
   fragment: it is the receiver's. These rows are not the old stack's
   download rate with a real VM (10.2).
+
+**And with Linux as the VM, the third run** (measured, section 10.5;
+MiB/s over 30 s, medians; * a thread above 0.9 of a core in every run,
+(*) in one of three):
+
+| line | N | upload predicted | upload, Linux | download predicted | download, Linux (old) |
+|---|---|---|---|---|---|
+| 20 × 36 | 1 | 1.87 to 1.88, no drop | 1.84 (1.39-1.84), no drop in 3 of 4 runs | 0.1 to 1.9 | 0.563, gaps of 2.2 s |
+| 20 × 36 | 5 | 0.8 to 1.6, gaps up to about 10 s, not all connections at once | 1.41, gaps of 10 s | 1.3 to 1.9 | 0.982, gaps of 9.2 s |
+| 20 × 36 | 20 | 0.3 to 1.2, gaps of 10 s and more | 1.32, gaps of 10 s | 1.5 to 1.9 | 1.54, gaps of 9.2 s |
+| 100 × 36 | 1 | 3.4 | 3.42 | 3 to 4 | 2.04, gaps of 4.6 s |
+| 100 × 36 | 2 | 6.9 | 6.84 | 4 to 6 | 1.89, gaps of 11 s |
+| 100 × 36 | 5 | 9.3 to 9.4 | 9.24 | 7 to 9.4, no gap near 30 s | 3.05, gaps of 11 s |
+| 100 × 36 | 10 | 2 to 7, gaps up to about 10 s, data in both halves | 5.55, gaps of 10 to 20 s, data in both halves | 7 to 9.4 | 5.38, gaps of 9.2 s |
+| 100 × 36 | 20 | 1.5 to 6, gaps of 10 s and more | 5.19, gaps of 15 to 20 s | 7 to 9.4 | 6.05, gaps of 9.2 s |
+| 500 × 36 | 1 | 3.4 | 3.40 | 1 to 45 | 33.2 |
+| 500 × 36 | 5 | 16.5 to 17 | 17.0 (14.1-17.1), the VM's socket dropped in one run of three | 30 to 42, CPU-bound | 37.8(*) |
+| 500 × 36 | 20 | 25 to 35, CPU-bound | 23.7* | 30 to 40, CPU-bound | 38.8* |
+
+* **Uploads: the prediction held with Linux as the receiver too**, within
+  its ranges or just outside them (1.84 against 1.87 with one connection
+  at 20 × 36, 9.24 against 9.3 with 5 at 100 × 36, 1.32 against at most
+  1.2 with 20 at 20 × 36; 23.7 with 20 at 500 × 36 does not count), with
+  the second run's two exceptions again, gaps of 20 s and, at 500 × 36
+  with 5 connections, the VM's UDP socket dropping (in one run of three:
+  2 278 datagrams, 14.1 MiB/s), and one new: a run with one connection at
+  20 × 36 that lost at the bottleneck (one of four, 1.39 MiB/s; what set
+  it off is not in the records, 10.5).
+* **Downloads: below the prediction at 100 × 36 and at 20 × 36 with 5
+  connections, within it at 500 × 36.** The prediction took the VM's
+  sender to back off at each loss and recover by timeouts; Linux did
+  exactly that, because the old receiver gave it no SACK block (10.5).
+  What it missed: each timeout repairs one hole and the timeouts double
+  (to 9.2 s within a run), so that connections wait 9 to 11 s at a time,
+  and defect 1 still refuses resends (inferred: one connection at 90 and
+  150 ms, silent after its first seconds in every run). At 500 × 36 the
+  receive window of 4 MiB holds Linux about at the line and its queue, few
+  packets are lost, and one connection gets 33.2 MiB/s.
 
 **One connection under 0.1 % loss** (upload, 100 × 36). Predicted: 1 to
 2.5 MiB/s over 30 s (`old-frag`: 0.64 in the first run), the longest gap
