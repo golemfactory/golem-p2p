@@ -175,6 +175,7 @@ median) does not apply.
 | `smoke` | 1 | 100 Mbit/s at 5 and 150 ms | 2seg, yagna | 5 s each way | 4 (at most 8) |
 | `grid` | 7, one per network | 100 Mbit/s at 0, 5, 20, 36, 90, 150, 300 ms | 512k to 8m (5) | 30 s each way | 35 (at most 70) |
 | `grid-cc` | 7, one per network | as `grid` | 512k to 8m with smoltcp's congestion control on: `-cubic` and `-reno` (10) | 30 s each way | 70 (at most 140) |
+| `yagna-cc` | 7, one per network | as `grid` | yagna, yagna-cubic (yagna's sizes with smoltcp's Cubic on) | 30 s each way | 14 (at most 28) |
 
 At 0 ms the line has no delay and the shaper's queue is its least, two
 frames (`netns.sh`: one bandwidth-delay product, at least two frames):

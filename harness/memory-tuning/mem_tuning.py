@@ -148,6 +148,11 @@ for _cc in ("cubic", "reno"):
         SETTINGS[f"{_r}-{_cc}"] = {**SETTINGS[_r],
                                    "sets": SETTINGS[_r]["sets"] + [f"tcp.cc={_cc}"]}
 
+# yagna's sizes with smoltcp's Cubic on.
+SETTINGS["yagna-cubic"] = {**SETTINGS["yagna"],
+                           "sets": SETTINGS["yagna"]["sets"] + ["tcp.cc=cubic"]}
+TCP_CC.append("yagna-cubic")
+
 LADDER_NAMES = [n for n, _ in LADDER] + ["yagna"]
 KNOBS = ["256k-quic-default", "256k-dsend-16k", "256k-drecv-16k", "256k-queue-4k",
          "256k-tx-16k"] + TCP_CC
@@ -165,7 +170,12 @@ PRESETS = {
     # is the shaper's least, two frames.
     "grid": {"settings": GRID, "nets": NETS, "bulk_s": 30, "job_per_net": True},
     # The grid with smoltcp's congestion control on: Cubic and Reno.
-    "grid-cc": {"settings": TCP_CC, "nets": NETS, "bulk_s": 30, "job_per_net": True},
+    "grid-cc": {"settings": [n for n in TCP_CC if n != "yagna-cubic"], "nets": NETS,
+                "bulk_s": 30, "job_per_net": True},
+    # yagna's sizes (4 MiB to receive, a send budget of 512 KiB) with
+    # smoltcp's congestion control off and with its Cubic on.
+    "yagna-cc": {"settings": ["yagna", "yagna-cubic"], "nets": NETS, "bulk_s": 30,
+                 "job_per_net": True},
 }
 
 # The run around the transfers: idle, requests only, upload, gap,
