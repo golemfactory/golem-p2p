@@ -453,6 +453,27 @@ mod tests {
     }
 
     #[test]
+    fn several_bulk_connections_to_a_provider() {
+        // `--bulk-conns 4`: four transfers of the same phase and provider.
+        let mut w = workload(2);
+        let one = w.bulk[0].clone();
+        w.bulk = vec![one; 4];
+        let sc = w.scenario().unwrap();
+        assert_eq!(sc.transfers.len(), 2 + 4);
+        let (_, per_node) = crate::sim::plan_seeded(&sc, Some(7)).unwrap();
+        // Provider 1: its rr connection and the four, each its own.
+        assert_eq!(per_node[1].len(), 5);
+        assert_eq!(per_node[2].len(), 1);
+        let mut ports: Vec<_> = per_node[1]
+            .iter()
+            .map(|c| (c.local_port, c.remote_port))
+            .collect();
+        ports.sort_unstable();
+        ports.dedup();
+        assert_eq!(ports.len(), 5);
+    }
+
+    #[test]
     fn refuses_what_it_does_not_run() {
         let mut w = workload(2);
         w.sets.push("carrier.kind=\"stream\"".into());

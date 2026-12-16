@@ -109,12 +109,16 @@ pub struct RunArgs {
     #[arg(long, default_value = "10s", value_parser = spec::parse_duration)]
     pub light: Duration,
     /// Bulk phases, one after another (`upload:30s,download:30s`); each
-    /// opens a new TCP connection to each of `--bulk-peers` providers.
+    /// opens `--bulk-conns` new TCP connections to each of `--bulk-peers`
+    /// providers.
     #[arg(long, value_delimiter = ',', value_parser = parse_bulk)]
     pub bulk: Vec<BulkPhase>,
     /// Providers in each bulk phase, at once (providers 1 to K).
     #[arg(long, default_value_t = 1)]
     pub bulk_peers: usize,
+    /// TCP connections to a provider in each bulk phase, at once.
+    #[arg(long, default_value_t = 1, value_parser = clap::value_parser!(u32).range(1..=64))]
+    pub bulk_conns: u32,
     /// Requests only between bulk phases.
     #[arg(long, default_value = "2s", value_parser = spec::parse_duration)]
     pub gap: Duration,
@@ -184,12 +188,14 @@ pub fn plan(args: &RunArgs) -> anyhow::Result<(Workload, Vec<Phase>)> {
                 BulkDir::Download => true,
                 BulkDir::Mixed => peer % 2 == 1,
             };
-            bulk.push(Bulk {
-                peer,
-                download,
-                start_ms: cursor,
-                duration_ms: d,
-            });
+            for _ in 0..args.bulk_conns {
+                bulk.push(Bulk {
+                    peer,
+                    download,
+                    start_ms: cursor,
+                    duration_ms: d,
+                });
+            }
         }
         phases.push(Phase {
             name: format!("bulk-{k}"),

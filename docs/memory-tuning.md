@@ -188,11 +188,23 @@ median) does not apply.
 | `yagna-cc` | 7, one per network | as `grid` | yagna, yagna-cubic (yagna's sizes with smoltcp's Cubic on) | 30 s each way | 14 (at most 28) |
 | `real` | 9, one per network | lines whose queue holds at least 1000 frames: 100 Mbit/s at 0, 5, 20, 36, 90, 150, 300 ms; 20 Mbit/s at 40 ms without loss and with 0.1 % | yagna | 30 s each way | 9 (at most 18) |
 | `grid-real` | 9, one per network | as `real` | 512k to 8m (5) | 30 s each way | 45 (at most 90) |
+| `conns` | 9, one per network | as `real` | `1m-x1`, `1m-x2`, `1m-x4`, `1m-x8`, `1m-x16` | 30 s each way | 45 (at most 90) |
 
 At 0 ms the line has no delay and the shaper's queue is its least, two
 frames (`netns.sh`: one bandwidth-delay product, at least two frames):
 a line that holds almost nothing, not a local network with its own
 queues. The ceiling there is the line's goodput.
+
+Settings `1m-xN` open N connections to the provider at once in each bulk
+phase (`mem-run --bulk-conns N`): N uploads, then N downloads. Each
+connection has its own receive buffer of 1 MiB; all of them share one send
+budget of 1 MiB (`tcp.buffers = "shared-send"`), so a connection that
+sends keeps at most 1 MiB / N waiting. Every socket's send buffer is still
+allocated at the budget's size. A direction's figures are the connections'
+together: their rates added, the longest gap of any, the criterion of
+all; the slowest and the fastest connection are shown beside them. The
+upload ceiling is the budget over the round trip, the download ceiling N
+receive buffers over it.
 
 A network is RATE/RTT/LOSS, or RATE/RTT/LOSS/qN for a queue of at least
 N frames. The shaper's queue is one bandwidth-delay product, so without

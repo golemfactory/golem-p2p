@@ -165,9 +165,20 @@ for _floor in (0, 10, 20):
                                              f"carrier.pace-floor={_floor}ms"]}
     PACE.append(f"yagna-pace{_floor}")
 
+# Several connections to the provider at once in each bulk phase (`conns`:
+# mem-run's --bulk-conns): each its own receive buffer of 1 MiB, all of
+# them within one send budget of 1 MiB.
+CONNS = []
+for _n in (1, 2, 4, 8, 16):
+    SETTINGS[f"1m-x{_n}"] = {
+        "sets": BASE + ['tcp.buffers="shared-send"', "tcp.budget=1MiB",
+                        f"tcp.rx-buffer={MiB}"],
+        "rx": MiB, "tx": MiB, "quic": dict(QUIC_DEFAULT), "conns": _n}
+    CONNS.append(f"1m-x{_n}")
+
 LADDER_NAMES = [n for n, _ in LADDER] + ["yagna"]
 KNOBS = ["256k-quic-default", "256k-dsend-16k", "256k-drecv-16k", "256k-queue-4k",
-         "256k-tx-16k"] + TCP_CC + PACE
+         "256k-tx-16k"] + TCP_CC + PACE + CONNS
 NETS = [f"100mbit/{r}ms/0%" for r in (0, 5, 20, 36, 90, 150, 300)]
 # Lines as devices make them: the queue holds at least 1000 frames (a
 # network card's default), so a short line delays a burst and does not
@@ -196,6 +207,9 @@ PRESETS = {
     "real": {"settings": ["yagna"], "nets": REAL, "bulk_s": 30, "job_per_net": True},
     # The grid's buffer sizes on those lines.
     "grid-real": {"settings": GRID, "nets": REAL, "bulk_s": 30, "job_per_net": True},
+    # 1, 2, 4, 8 and 16 connections at once on those lines: receive
+    # buffers of 1 MiB each, one send budget of 1 MiB.
+    "conns": {"settings": CONNS, "nets": REAL, "bulk_s": 30, "job_per_net": True},
     # yagna's sizes (4 MiB to receive, a send budget of 512 KiB) with
     # smoltcp's congestion control off and with its Cubic on.
     "yagna-cc": {"settings": ["yagna", "yagna-cubic"], "nets": NETS, "bulk_s": 30,
@@ -333,6 +347,7 @@ def run_once(a, setting, net, bulk_s, work):
             "--bind", f"{rc.ADDR['dialer']}:0",
             "--idle", f"{IDLE_S}s", "--light", f"{LIGHT_S}s",
             "--bulk", f"upload:{bulk_s}s,download:{bulk_s}s", "--gap", f"{GAP_S}s",
+            "--bulk-conns", str(SETTINGS[setting].get("conns", 1)),
             "--tail", f"{TAIL_S}s",
             "--every", EVERY, "--request", REQUEST, "--response", RESPONSE,
             "--label", f"{net} {setting}"]
@@ -547,9 +562,10 @@ def g(d, *path, default=None):
 
 
 def ceilings(rec):
-    """Expected Mbit/s, computed: the line's goodput, or the window over
-    the round trip (receive buffer for downloads, send buffer or budget
-    for uploads), whichever is lower."""
+    """Expected Mbit/s of a phase's connections together, computed: the
+    line's goodput, or the window over the round trip (the receive buffers
+    for downloads; the send buffer or the budget for uploads, which
+    connections under a budget share), whichever is lower."""
     d = rec.get("setting_detail") or {}
     try:
         line = float(rec["rate"][:-4]) * MSS / WIRE_PER_SEGMENT
@@ -559,15 +575,36 @@ def ceilings(rec):
     if rtt <= 0:
         # No delay: no window limits the rate.
         return round(line, 2), round(line, 2)
+    n = d.get("conns", 1)
     return (round(min(line, d.get("tx", 0) * 8 / rtt / 1e6), 2),
-            round(min(line, d.get("rx", 0) * 8 / rtt / 1e6), 2))
+            round(min(line, n * d.get("rx", 0) * 8 / rtt / 1e6), 2))
+
+
+# A receiver's (uploads) and a sender's (downloads) counters of the VM's
+# kernel that add up over a phase's connections.
+KERNEL_SUMS = ("rcv_ooopack", "dsack_dups", "retransmits", "rto_timeouts")
 
 
 def transfer(rec, direction):
-    for t in rec.get("transfers") or []:
-        if t.get("direction") == direction:
-            return t
-    return {}
+    """A direction's transfers as one: the rates added, the longest gap
+    and the latest first byte, the criterion of all, and the slowest and
+    the fastest connection."""
+    ts = [t for t in rec.get("transfers") or [] if t.get("direction") == direction]
+    if not ts:
+        return {}
+    rates = [t.get("mbit_s") or 0 for t in ts]
+    firsts = [t.get("first_byte_s") for t in ts]
+    out = {"conns": len(ts), "mbit_s": round(sum(rates), 3),
+           "conn_min_mbit": min(rates), "conn_max_mbit": max(rates),
+           "gap_max_ms": max(t.get("gap_max_ms") or 0 for t in ts),
+           "first_byte_s": None if None in firsts else max(firsts),
+           "met": all(t.get("met") for t in ts)}
+    for side in ("receiver_kernel", "sender_kernel"):
+        ks = [t[side] for t in ts if t.get(side)]
+        if ks:
+            out[side] = {k: sum(x.get(k) or 0 for x in ks) for k in KERNEL_SUMS
+                         if any(x.get(k) is not None for x in ks)}
+    return out
 
 
 def row_of(rec):
@@ -584,7 +621,12 @@ def row_of(rec):
         "job": rec.get("job"), "net": rec.get("net"), "setting": rec.get("setting"),
         "attempt": rec.get("attempt"), "valid": rec.get("valid"), "ok": rec.get("ok"),
         "problems": "; ".join(rec.get("problems") or [])[:400],
+        "conns": up.get("conns") or down.get("conns"),
         "up_mbit": up.get("mbit_s"), "up_ceiling": cu, "up_gap_ms": up.get("gap_max_ms"),
+        "up_conn_min_mbit": up.get("conn_min_mbit"),
+        "up_conn_max_mbit": up.get("conn_max_mbit"),
+        "down_conn_min_mbit": down.get("conn_min_mbit"),
+        "down_conn_max_mbit": down.get("conn_max_mbit"),
         "up_first_byte_s": up.get("first_byte_s"), "up_met": up.get("met"),
         "down_mbit": down.get("mbit_s"), "down_ceiling": cd,
         "down_gap_ms": down.get("gap_max_ms"), "down_first_byte_s": down.get("first_byte_s"),
@@ -694,6 +736,10 @@ SPECS = [
      lambda r: f"{fmt(r['up_mbit'])} ({fmt(r['up_ceiling'])})"),
     ("Longest gap in the received data, ms: download / upload",
      lambda r: f"{fmt(r['down_gap_ms'], 0)} / {fmt(r['up_gap_ms'], 0)}"),
+    ("Connections at once; the slowest and the fastest, Mbit/s: download / upload",
+     lambda r: f"{fmt(r.get('conns'))}; {fmt(r.get('down_conn_min_mbit'))}–"
+               f"{fmt(r.get('down_conn_max_mbit'))} / {fmt(r.get('up_conn_min_mbit'))}–"
+               f"{fmt(r.get('up_conn_max_mbit'))}"),
     ("Criterion met (both transfers and the requests)",
      lambda r: fmt(bool(r["ok"])) + ("" if r["valid"] else " (does not count)")),
     ("Requests: answered / scheduled, slowest answer ms",
