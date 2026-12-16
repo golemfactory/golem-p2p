@@ -168,17 +168,20 @@ for _floor in (0, 10, 20):
 # Several connections to the provider at once in each bulk phase (`conns`:
 # mem-run's --bulk-conns): each its own receive buffer of 1 MiB, all of
 # them within one send budget of 1 MiB.
-CONNS = []
-for _n in (1, 2, 4, 8, 16):
-    SETTINGS[f"1m-x{_n}"] = {
-        "sets": BASE + ['tcp.buffers="shared-send"', "tcp.budget=1MiB",
-                        f"tcp.rx-buffer={MiB}"],
-        "rx": MiB, "tx": MiB, "quic": dict(QUIC_DEFAULT), "conns": _n}
-    CONNS.append(f"1m-x{_n}")
+# `rx512k-xN`: the same with receive buffers of 512 KiB (the sizes chosen
+# for the VPN: 512 KiB to receive, a send budget of 1 MiB).
+CONNS, CONNS_512K = [], []
+for _name, _rx, _list in (("1m", MiB, CONNS), ("rx512k", 512 * KiB, CONNS_512K)):
+    for _n in (1, 2, 4, 8, 16):
+        SETTINGS[f"{_name}-x{_n}"] = {
+            "sets": BASE + ['tcp.buffers="shared-send"', "tcp.budget=1MiB",
+                            f"tcp.rx-buffer={_rx}"],
+            "rx": _rx, "tx": MiB, "quic": dict(QUIC_DEFAULT), "conns": _n}
+        _list.append(f"{_name}-x{_n}")
 
 LADDER_NAMES = [n for n, _ in LADDER] + ["yagna"]
 KNOBS = ["256k-quic-default", "256k-dsend-16k", "256k-drecv-16k", "256k-queue-4k",
-         "256k-tx-16k"] + TCP_CC + PACE + CONNS
+         "256k-tx-16k"] + TCP_CC + PACE + CONNS + CONNS_512K
 NETS = [f"100mbit/{r}ms/0%" for r in (0, 5, 20, 36, 90, 150, 300)]
 # Lines as devices make them: the queue holds at least 1000 frames (a
 # network card's default), so a short line delays a burst and does not
@@ -210,6 +213,9 @@ PRESETS = {
     # 1, 2, 4, 8 and 16 connections at once on those lines: receive
     # buffers of 1 MiB each, one send budget of 1 MiB.
     "conns": {"settings": CONNS, "nets": REAL, "bulk_s": 30, "job_per_net": True},
+    # The same with receive buffers of 512 KiB each.
+    "conns-512k": {"settings": CONNS_512K, "nets": REAL, "bulk_s": 30,
+                   "job_per_net": True},
     # yagna's sizes (4 MiB to receive, a send budget of 512 KiB) with
     # smoltcp's congestion control off and with its Cubic on.
     "yagna-cc": {"settings": ["yagna", "yagna-cubic"], "nets": NETS, "bulk_s": 30,
@@ -588,13 +594,21 @@ KERNEL_SUMS = ("rcv_ooopack", "dsack_dups", "retransmits", "rto_timeouts")
 def transfer(rec, direction):
     """A direction's transfers as one: the rates added, the longest gap
     and the latest first byte, the criterion of all, and the slowest and
-    the fastest connection."""
+    the fastest connection. `mbit_delivery`: the bytes over the time the
+    slowest took to deliver them, if that is longer than the phase (data
+    queued on the way arrives after the senders stop, and the rate over
+    the phase counts it as the phase's)."""
     ts = [t for t in rec.get("transfers") or [] if t.get("direction") == direction]
     if not ts:
         return {}
     rates = [t.get("mbit_s") or 0 for t in ts]
     firsts = [t.get("first_byte_s") for t in ts]
+    took = [t["bytes"] * 8 / 1e6 / t["active_mbit_s"] for t in ts
+            if t.get("active_mbit_s") and t.get("bytes")]
+    over = max(took + [t.get("duration_s") or 0 for t in ts])
     out = {"conns": len(ts), "mbit_s": round(sum(rates), 3),
+           "mbit_delivery": round(sum(t.get("bytes") or 0 for t in ts) * 8 / 1e6 / over, 3)
+           if over else None,
            "conn_min_mbit": min(rates), "conn_max_mbit": max(rates),
            "gap_max_ms": max(t.get("gap_max_ms") or 0 for t in ts),
            "first_byte_s": None if None in firsts else max(firsts),
@@ -623,6 +637,8 @@ def row_of(rec):
         "problems": "; ".join(rec.get("problems") or [])[:400],
         "conns": up.get("conns") or down.get("conns"),
         "up_mbit": up.get("mbit_s"), "up_ceiling": cu, "up_gap_ms": up.get("gap_max_ms"),
+        "up_mbit_delivery": up.get("mbit_delivery"),
+        "down_mbit_delivery": down.get("mbit_delivery"),
         "up_conn_min_mbit": up.get("conn_min_mbit"),
         "up_conn_max_mbit": up.get("conn_max_mbit"),
         "down_conn_min_mbit": down.get("conn_min_mbit"),
@@ -736,6 +752,9 @@ SPECS = [
      lambda r: f"{fmt(r['up_mbit'])} ({fmt(r['up_ceiling'])})"),
     ("Longest gap in the received data, ms: download / upload",
      lambda r: f"{fmt(r['down_gap_ms'], 0)} / {fmt(r['up_gap_ms'], 0)}"),
+    ("Mbit/s over the time the delivery took (data queued on the way arrives after "
+     "the phase): download / upload",
+     lambda r: f"{fmt(r.get('down_mbit_delivery'))} / {fmt(r.get('up_mbit_delivery'))}"),
     ("Connections at once; the slowest and the fastest, Mbit/s: download / upload",
      lambda r: f"{fmt(r.get('conns'))}; {fmt(r.get('down_conn_min_mbit'))}–"
                f"{fmt(r.get('down_conn_max_mbit'))} / {fmt(r.get('up_conn_min_mbit'))}–"

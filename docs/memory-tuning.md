@@ -189,6 +189,7 @@ median) does not apply.
 | `real` | 9, one per network | lines whose queue holds at least 1000 frames: 100 Mbit/s at 0, 5, 20, 36, 90, 150, 300 ms; 20 Mbit/s at 40 ms without loss and with 0.1 % | yagna | 30 s each way | 9 (at most 18) |
 | `grid-real` | 9, one per network | as `real` | 512k to 8m (5) | 30 s each way | 45 (at most 90) |
 | `conns` | 9, one per network | as `real` | `1m-x1`, `1m-x2`, `1m-x4`, `1m-x8`, `1m-x16` | 30 s each way | 45 (at most 90) |
+| `conns-512k` | 9, one per network | as `real` | `rx512k-x1` to `rx512k-x16` | 30 s each way | 45 (at most 90) |
 
 At 0 ms the line has no delay and the shaper's queue is its least, two
 frames (`netns.sh`: one bandwidth-delay product, at least two frames):
@@ -204,7 +205,10 @@ allocated at the budget's size. A direction's figures are the connections'
 together: their rates added, the longest gap of any, the criterion of
 all; the slowest and the fastest connection are shown beside them. The
 upload ceiling is the budget over the round trip, the download ceiling N
-receive buffers over it.
+receive buffers over it. Settings `rx512k-xN` are the same with receive
+buffers of 512 KiB. A phase's rate counts all the bytes of its transfers
+as the phase's; data queued on the way arrives after the senders stop, so
+the summary also gives the bytes over the time their delivery took.
 
 A network is RATE/RTT/LOSS, or RATE/RTT/LOSS/qN for a queue of at least
 N frames. The shaper's queue is one bandwidth-delay product, so without
