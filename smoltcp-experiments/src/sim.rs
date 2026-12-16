@@ -156,10 +156,20 @@ const SERVER_PORT: u16 = 5001;
 const CLIENT_PORT: u16 = 20000;
 
 pub(crate) fn plan(sc: &Scenario) -> anyhow::Result<(Vec<Planned>, Vec<Vec<ConnPlan>>)> {
+    plan_seeded(sc, None)
+}
+
+/// `plan`, with the kernel's client ports drawn from `seed` if given: the
+/// two processes of the router carrier draw the same (from the run's ID).
+pub(crate) fn plan_seeded(
+    sc: &Scenario,
+    seed: Option<u64>,
+) -> anyhow::Result<(Vec<Planned>, Vec<Vec<ConnPlan>>)> {
     let total: usize = sc.transfers.iter().map(|t| t.connections).sum();
     let kernel = (0..sc.nodes.len()).any(|i| sc.tcp_of(i).stack == TcpStack::Kernel);
     let client_base = if kernel && total < 40_000 {
-        CLIENT_PORT as usize + (crate::rand_u64() % (45_000 - total as u64)) as usize
+        let draw = seed.unwrap_or_else(crate::rand_u64);
+        CLIENT_PORT as usize + (draw % (45_000 - total as u64)) as usize
     } else {
         CLIENT_PORT as usize
     };

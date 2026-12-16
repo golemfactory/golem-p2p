@@ -2152,6 +2152,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tokio-tun"
+version = "1.0.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b5a376ac808b88a5c2665029159c7842a29806faecc3060a1b4d9b983e0a6ce1"
+dependencies = [
+ "libc",
+ "tokio",
+]
+
+[[package]]
 name = "tokio-util"
 version = "0.7.20"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2651,11 +2661,13 @@ dependencies = [
  "humantime",
  "log",
  "metrics",
+ "rustix",
  "serde",
  "serde_json",
  "smoltcp 0.14.0",
  "socket2 0.5.10",
  "tokio",
+ "tokio-tun",
  "url",
  "ya-relay-client",
  "ya-relay-core",

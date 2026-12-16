@@ -13,10 +13,16 @@ A cell is GROUP@RATE/RTT/LOSS[@N][@ROWS]:
          yagna's VPN (ya-relay-measure/vpn_compare.py): rows old, shipped,
          proposed by default (old-tx: the old stack's send buffer raised to
          one bandwidth-delay product; old-udp: its UDP socket buffers
-         raised; old-log: its warnings logged; old-frag: the VM's
-         interface at the requestor's MTU, 1386, not the 1220 of real VMs,
-         so that full frames are split into IP fragments), upload and
-         download, N a list of connection counts (1,5,20 by default)
+         raised; old-log: its warnings logged), upload and download, N a
+         list of connection counts (1,5,20 by default). In these rows the
+         VM is Linux, the kernel's TCP of netns.sh's VM namespace behind
+         its TAP device (the agent that holds it runs for the job). Rows
+         with the VM stand-in instead (smoltcp 0.14 in the listener's
+         process, as every run before had it): old-standin,
+         shipped-standin, proposed-standin, and old-frag (old-standin
+         with the VM's interface at the requestor's MTU, 1386, not the
+         1220 of real VMs, so that full frames are split into IP
+         fragments)
 
 e.g. `vpn@100mbit/36ms/0%@1,2,5,10,20`, `vpn@100mbit/90ms/0%@5@old,old-tx`
 or `bulk@100mbit/36ms/0%@4@transfer,stream`. Cells on the same network
@@ -24,9 +30,15 @@ or `bulk@100mbit/36ms/0%@4@transfer,stream`. Cells on the same network
 each repetition goes through all of the job's cells and rows before the
 next.
 
-    relay_compare.py plan --preset first [--cells "..."] [--github-output F]
-    relay_compare.py run --preset first [--cells "..."] --net NET --out DIR \\
+    relay_compare.py plan --preset third [--cells "..."] [--github-output F]
+    relay_compare.py run --preset third [--cells "..."] --net NET --out DIR \\
         --ya-relay-measure BIN --shipped BIN --proposed BIN
+
+The VM's agent is the shipped build's `kernel-agent` (both builds have
+the `kernel` feature); on loopback (RC_LOOPBACK=1), where there is no
+TAP device, `ya-relay-measure fake-vm-agent` stands in for it: it passes
+a socket pair instead of the device and answers with smoltcp instead of
+Linux, so that everything but the kernel's part runs.
     relay_compare.py environment --out DIR
     relay_compare.py merge --in DIR --out DIR
 """
@@ -36,9 +48,11 @@ import csv
 import json
 import os
 import re
+import shutil
 import statistics
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
@@ -56,7 +70,10 @@ LOOPBACK = os.environ.get("RC_LOOPBACK") == "1"
 if LOOPBACK:
     NETNS = Path(os.environ.get("RC_NETNS", NETNS))
 ADDR = {"dialer": "10.81.1.2", "listener": "10.81.2.2", "server": "10.81.3.2"}
-NS = {"dialer": "rc-d", "listener": "rc-l", "server": "rc-s"}
+NS = {"dialer": "rc-d", "listener": "rc-l", "server": "rc-s", "vm": "rc-v"}
+# netns.sh's TAP device of the VM, and the agent's worker threads.
+VM_DEV = "vm0"
+VM_AGENT_THREADS = "2"
 # netns.sh's links: all shaping is on the router's links towards the two
 # nodes (netem, tbf under it); the nodes' links have no qdisc. The counting
 # filters' sizes: longer than a frame, than two, than 10000 bytes.
@@ -66,12 +83,17 @@ NODE_LINKS = {"dialer": "rc-d eth0", "listener": "rc-l eth0"}
 FRAME = "1514"
 SIZES = (FRAME, "3000", "10000")
 
+STANDIN = "old-standin,shipped-standin,proposed-standin"
 PRESETS = {
+    # Every row once, the kernel's and the stand-in's, at 100 Mbit/s and
+    # 36 ms; the kernel rows with 20 connections at 20 and 500 Mbit/s.
     "smoke": {
         "duration": "5s", "runs": 1,
         "cells": ["bulk@100mbit/36ms/0%",
-                  "vpn@100mbit/36ms/0%@5,10@old,old-frag,shipped,proposed",
+                  "vpn@100mbit/36ms/0%@1,10@old,old-tx,old-udp,old-log,"
+                  f"shipped,proposed,{STANDIN},old-frag",
                   "vpn@20mbit/36ms/0%@20",
+                  "vpn@500mbit/36ms/0%@20",
                   "bulk@100mbit/36ms/0.1%",
                   "bulk@500mbit/150ms/0%"],
     },
@@ -80,36 +102,52 @@ PRESETS = {
         "cells": (
             [f"bulk@{r}/{t}/0%" for r in ("20mbit", "100mbit", "500mbit")
              for t in ("36ms", "90ms", "150ms")]
-            + ["vpn@20mbit/36ms/0%@1,5,20",
-               "vpn@100mbit/36ms/0%@1,2,5,10,20",
-               "vpn@500mbit/36ms/0%@1,5,20",
-               "vpn@100mbit/90ms/0%@1,5,20",
-               "vpn@100mbit/150ms/0%@1,5,20",
+            + [f"vpn@20mbit/36ms/0%@1,5,20@{STANDIN}",
+               f"vpn@100mbit/36ms/0%@1,2,5,10,20@{STANDIN}",
+               f"vpn@500mbit/36ms/0%@1,5,20@{STANDIN}",
+               f"vpn@100mbit/90ms/0%@1,5,20@{STANDIN}",
+               f"vpn@100mbit/150ms/0%@1,5,20@{STANDIN}",
                "bulk@100mbit/36ms/0.1%", "bulk@100mbit/90ms/0.1%",
-               "vpn@100mbit/36ms/0.1%@1,5,20",
-               "vpn@100mbit/90ms/0.1%@1,5,20"]),
+               f"vpn@100mbit/36ms/0.1%@1,5,20@{STANDIN}",
+               f"vpn@100mbit/90ms/0.1%@1,5,20@{STANDIN}"]),
     },
     # After `first`: every VPN cell again with the VM's MTU as real VMs
     # have it, the fragmenting case (old-frag) beside it at 100 Mbit/s and
-    # 36 ms, and the bulk cells of the networks whose check failed.
+    # 36 ms, and the bulk cells of the networks whose check failed. (In
+    # `first` and `second` the VM was the stand-in: the rows are named
+    # as they are now.)
     "second": {
         "duration": "30s", "runs": 3,
         "cells": (
-            ["vpn@20mbit/36ms/0%@1,5,20",
-             "vpn@100mbit/36ms/0%@1,2,5,10,20@old,old-frag,shipped,proposed",
-             "vpn@500mbit/36ms/0%@1,5,20",
-             "vpn@100mbit/90ms/0%@1,5,20",
-             "vpn@100mbit/150ms/0%@1,5,20",
-             "vpn@100mbit/36ms/0.1%@1,5,20@old,old-frag,shipped,proposed",
-             "vpn@100mbit/90ms/0.1%@1,5,20"]
+            [f"vpn@20mbit/36ms/0%@1,5,20@{STANDIN}",
+             f"vpn@100mbit/36ms/0%@1,2,5,10,20@{STANDIN},old-frag",
+             f"vpn@500mbit/36ms/0%@1,5,20@{STANDIN}",
+             f"vpn@100mbit/90ms/0%@1,5,20@{STANDIN}",
+             f"vpn@100mbit/150ms/0%@1,5,20@{STANDIN}",
+             f"vpn@100mbit/36ms/0.1%@1,5,20@{STANDIN},old-frag",
+             f"vpn@100mbit/90ms/0.1%@1,5,20@{STANDIN}"]
             + [f"bulk@{n}/0%" for n in ("20mbit/150ms", "100mbit/90ms",
                                         "100mbit/150ms", "500mbit/90ms",
                                         "500mbit/150ms")]),
     },
+    # `second`'s VPN cells with Linux as the VM, and the stand-in's rows
+    # beside them at 100 Mbit/s and 36 ms, on the same runner.
+    "third": {
+        "duration": "30s", "runs": 3,
+        "cells": ["vpn@20mbit/36ms/0%@1,5,20",
+                  "vpn@100mbit/36ms/0%@1,2,5,10,20",
+                  f"vpn@100mbit/36ms/0%@1,5,20@{STANDIN}",
+                  "vpn@500mbit/36ms/0%@1,5,20",
+                  "vpn@100mbit/90ms/0%@1,5,20",
+                  "vpn@100mbit/150ms/0%@1,5,20",
+                  "vpn@100mbit/36ms/0.1%@1,5,20",
+                  "vpn@100mbit/90ms/0.1%@1,5,20"],
+    },
     "none": {"duration": "30s", "runs": 3, "cells": []},
 }
 
-VPN_ROWS = ("old", "old-tx", "old-udp", "old-log", "old-frag", "shipped", "proposed")
+VPN_ROWS = ("old", "old-tx", "old-udp", "old-log", "shipped", "proposed",
+            "old-standin", "old-frag", "shipped-standin", "proposed-standin")
 # transfer-tx: ya-relay's TCP send buffer raised to one bandwidth-delay
 # product (as shipped: 128 KiB).
 BULK_ROWS = ("transfer", "transfer-tx", "stream")
@@ -180,7 +218,7 @@ def run_seconds(key, secs, rate):
     elif row == "old-frag":
         # And the wait for its fragments to expire (one_run), at most.
         extra = 4.9 + FRAG_WAIT_S
-    elif row.startswith("old"):
+    elif vc.base_row(row).startswith("old"):
         extra = 4.9
     else:
         extra = 3.3 if d == "download" else 0.6
@@ -392,7 +430,7 @@ def wraps(a):
     for role, ns in NS.items():
         setattr(a, f"wrap_{role}",
                 "" if LOOPBACK else f"{NSENTER} --net=/run/netns/{ns} --")
-        setattr(a, f"{role}_ip", "127.0.0.1" if LOOPBACK else ADDR[role])
+        setattr(a, f"{role}_ip", "127.0.0.1" if LOOPBACK else ADDR.get(role))
 
 
 def bdp_bytes(rate, rtt):
@@ -436,19 +474,63 @@ def run_job(a):
         "duration": duration, "budget": a.budget,
         "old_tx_buffer": a.old_tx_buffer, "old_udp_buffer": a.old_udp_buffer,
         "shipped_sets": vc.shipped_sets(),
-        "proposed_sets": vc.proposed_sets(a.budget)}, indent=1) + "\n")
+        "proposed_sets": vc.proposed_sets(a.budget),
+        "standin_vm_sets": vc.vm_sets(False),
+        "vm_agent": "fake (loopback)" if LOOPBACK else "kernel-agent"},
+        indent=1) + "\n")
     todo = [k for c in mine for k in keys_of(c)]
     results = []
-    with open(out / "results.jsonl", "a") as rf:
-        for i in range(runs):
+    agent, a.vm_agent = None, None
+    if any(k[0] == "vpn" and vc.kernel_vm(k[1]) for k in todo):
+        agent = start_vm_agent(a, out)
+    try:
+        with open(out / "results.jsonl", "a") as rf:
+            for i in range(runs):
+                for key in todo:
+                    results.append(one_run(a, key, i, (rate, rtt, loss), rf))
+            # Validity rule 5 (docs/ya-relay-comparison.md, section 10):
+            # where the runs of a row are not within 20 % of their median,
+            # one more.
             for key in todo:
-                results.append(one_run(a, key, i, (rate, rtt, loss), rf))
-        # Validity rule 5 (docs/ya-relay-comparison.md, section 10): where
-        # the runs of a row are not within 20 % of their median, one more.
-        for key in todo:
-            if spread_too_wide([v for v in results if v["key"] == list(key)]):
-                results.append(one_run(a, key, runs, (rate, rtt, loss), rf))
+                if spread_too_wide([v for v in results if v["key"] == list(key)]):
+                    results.append(one_run(a, key, runs, (rate, rtt, loss), rf))
+    finally:
+        if agent:
+            proc, tmp = agent
+            proc.stop()
+            shutil.rmtree(tmp, ignore_errors=True)
     (out / "show-after.txt").write_text(netns("show", check=False).stdout)
+
+
+def start_vm_agent(a, out):
+    """The VM's agent for the job, in the VM's namespace as this user:
+    the shipped build's kernel-agent on netns.sh's TAP device, or on
+    loopback ya-relay-measure's stand-in for it. Its socket in a short
+    temporary directory (a Unix socket's path is short); a.vm_agent names
+    it. The process and the directory, for the end of the job."""
+    tmp = Path(tempfile.mkdtemp(prefix="rc-vm-"))
+    sock, pid = tmp / "agent.sock", tmp / "agent.pid"
+    if LOOPBACK:
+        args = [a.ya_relay_measure, "fake-vm-agent"]
+    else:
+        args = [a.vm_agent_bin or a.shipped, "--threads", VM_AGENT_THREADS,
+                "kernel-agent", "--device", VM_DEV]
+    args += ["--socket", str(sock), "--pid-file", str(pid)]
+    p = vc.Proc(vc.cmd(a, "vm", args), out / "vm-agent.out", out / "vm-agent.log")
+    end = time.time() + 20
+    while time.time() < end and not (sock.exists() and pid.exists()
+                                     and pid.read_text().strip()):
+        if p.p.poll() is not None:
+            break
+        time.sleep(0.1)
+    if not sock.exists():
+        p.stop()
+        shutil.rmtree(tmp, ignore_errors=True)
+        tail = (out / "vm-agent.log").read_text()[-400:]
+        raise RuntimeError(f"the VM's agent did not start: {tail}")
+    a.vm_agent = str(sock)
+    print(f"VM agent: pid {p.pid}, {' '.join(args[:2])}", file=sys.stderr, flush=True)
+    return p, tmp
 
 
 # Linux's ipfrag_time for a new namespace (seconds), and a margin.
@@ -494,7 +576,7 @@ def one_run(a, key, i, net, rf):
     try:
         if group == "bulk":
             v = run_bulk(a, row, n, work)
-        elif row.startswith("old"):
+        elif vc.base_row(row).startswith("old"):
             v = vc.run_old(a, row, d, n, work)
         else:
             v = vc.run_new(a, row, d, n, work)
@@ -644,6 +726,32 @@ def validity(v, loss):
         for side, c in (x.get("cpu") or {}).items():
             if (c or {}).get("busiest_thread", 0) > 0.9:
                 why.append(f"CPU-bound: {side}'s busiest thread {c['busiest_thread']}")
+    why += vm_problems(v)
+    return why
+
+
+def vm_problems(v):
+    """A run whose VM is the kernel: what the agent's records say against
+    it (rule 3 for the VM's device: a real VM's frames would not be
+    dropped there; rule 4 for the agent's threads)."""
+    if v.get("group") != "vpn" or not vc.kernel_vm(v.get("row", "")):
+        return []
+    k = vc.vm_facts(v)
+    if k is None or k.get("counters") is None:
+        return ["the VM agent's records are missing"]
+    why = []
+    tx, rx = k.get("tap_tx_dropped") or 0, k.get("tap_rx_dropped") or 0
+    if not LOOPBACK and (k.get("tap_tx_dropped") is None
+                         or k.get("tap_rx_dropped") is None):
+        why.append("the VM's TAP device's drops not read")
+    if tx or rx:
+        why.append(f"the VM's TAP device dropped {tx} frames the VM sent "
+                   f"(its queue to the listener full) and {rx} it was given")
+    pump = (vc.vm_kernel(v) or {}).get("pump") or {}
+    if pump.get("write_errors"):
+        why.append(f"{pump['write_errors']} frames not written into the VM's device")
+    if (k.get("agent_busiest") or 0) > 0.9:
+        why.append(f"CPU-bound: the VM agent's busiest thread {k['agent_busiest']}")
     return why
 
 
@@ -668,9 +776,12 @@ def outside_drops(nd):
     """Packets dropped neither by netem nor by tbf: by a veth when its peer
     did not take them (its transmit drops) or by the kernel's input queues
     (global); None if unread. (A link's receive drops also count packets
-    of no protocol the namespace handles; they are kept, not counted.)"""
-    known = [v["link"]["tx_dropped"] for v in nd.values()
-             if isinstance(v, dict) and (v.get("link") or {}).get("tx_dropped") is not None]
+    of no protocol the namespace handles; they are kept, not counted. The
+    VM's TAP device is not a link: the agent counts its drops for the run
+    alone, vm_problems.)"""
+    known = [v["link"]["tx_dropped"] for k, v in nd.items()
+             if isinstance(v, dict) and not k.startswith(f"{NS['vm']} ")
+             and (v.get("link") or {}).get("tx_dropped") is not None]
     soft = (nd.get("softnet") or {}).get("dropped")
     if soft is not None:
         known.append(soft)
@@ -1052,21 +1163,33 @@ def environment(a):
     # kernel TCP's windows (before the check raises them). The kernel keeps
     # some per namespace and some globally, depending on its version: the
     # namespace's value if it has one, else the root's.
-    for k in ("core/rmem_max", "core/wmem_max", "core/rmem_default",
-              "core/wmem_default", "ipv4/ipfrag_high_thresh",
-              "ipv4/ipfrag_low_thresh", "ipv4/ipfrag_time", "ipv4/tcp_rmem",
-              "ipv4/tcp_wmem"):
-        path = f"/proc/sys/net/{k}"
-        enter = [] if LOOPBACK else [NSENTER, "--net=/run/netns/rc-l", "--"]
-        try:
-            r = subprocess.run(enter + ["cat", path], capture_output=True,
-                               text=True)
-            value, where = " ".join(r.stdout.split()), "node"
-        except OSError:
-            value = ""
-        if not value:
-            value, where = " ".join(Path(path).read_text().split()), "global"
-        env[f"net.{k.replace('/', '.')}"] = f"{value} ({where})"
+    # The VM's namespace: its TCP's settings (the agent records them with
+    # every run too).
+    node = ("core/rmem_max", "core/wmem_max", "core/rmem_default",
+            "core/wmem_default", "ipv4/ipfrag_high_thresh",
+            "ipv4/ipfrag_low_thresh", "ipv4/ipfrag_time", "ipv4/tcp_rmem",
+            "ipv4/tcp_wmem")
+    vm = ("ipv4/tcp_congestion_control", "ipv4/tcp_sack", "ipv4/tcp_dsack",
+          "ipv4/tcp_recovery", "ipv4/tcp_early_retrans", "ipv4/tcp_frto",
+          "ipv4/tcp_timestamps", "ipv4/tcp_no_metrics_save",
+          "ipv4/tcp_rmem", "ipv4/tcp_wmem", "core/default_qdisc")
+    for prefix, ns, keys in (("net", "rc-l", node), ("vm.net", NS["vm"], vm)):
+        for k in keys:
+            path = f"/proc/sys/net/{k}"
+            enter = [] if LOOPBACK else [NSENTER, f"--net=/run/netns/{ns}", "--"]
+            try:
+                r = subprocess.run(enter + ["cat", path], capture_output=True,
+                                   text=True)
+                value, where = " ".join(r.stdout.split()), "node"
+            except OSError:
+                value = ""
+            if not value:
+                try:
+                    value = " ".join(Path(path).read_text().split())
+                except OSError:
+                    value = "?"
+                where = "global"
+            env[f"{prefix}.{k.replace('/', '.')}"] = f"{value} ({where})"
     a.out.mkdir(parents=True, exist_ok=True)
     (a.out / "environment.json").write_text(json.dumps(env) + "\n")
     print(json.dumps(env))
@@ -1090,6 +1213,9 @@ def main():
     r.add_argument("--shipped", required=True)
     r.add_argument("--proposed", required=True)
     r.add_argument("--port-base", type=int, default=47470)
+    r.add_argument("--vm-agent-bin",
+                   help="the VM agent's binary, smoltcp-experiments with "
+                   "the kernel feature (default: --shipped)")
     r.add_argument("--old-udp-buffer", default="4MiB")
     m = sub.add_parser("merge")
     m.add_argument("--in", dest="input", required=True, type=Path)

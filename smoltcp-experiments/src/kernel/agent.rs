@@ -2,15 +2,17 @@
 //! the node's network namespace as the normal user, started by
 //! `kernel-netns.sh up`, and serves `sim`'s runs one at a time.
 //!
-//! Per run it opens the TUN device, listens, passes the device to `sim`,
-//! runs the node's workload on kernel sockets from the start time `sim`
-//! gives, and at the stop sends each connection's result with the kernel's
-//! TCP_INFO and the namespace's counters. Sockets still open at the stop
-//! are reset (`SO_LINGER` 0), so that none outlives the run; connections
-//! that finished stay in TIME_WAIT as usual (client ports differ per run).
+//! Per run it opens the device (TUN, or TAP: Ethernet frames, for a VM's
+//! interface), listens, passes the device to `sim` (or `listen`, or
+//! `ya-relay-measure`'s listener), runs the node's workload on kernel
+//! sockets from the start time it is given, and at the stop sends each
+//! connection's result with the kernel's TCP_INFO and the namespace's
+//! counters. Sockets still open at the stop are reset (`SO_LINGER` 0), so
+//! that none outlives the run; connections that finished stay in TIME_WAIT
+//! as usual (client ports differ per run).
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, HashMap, VecDeque},
     net::{SocketAddr, SocketAddrV4},
     os::fd::{AsFd, OwnedFd},
     path::PathBuf,
@@ -45,10 +47,11 @@ use crate::{
 
 #[derive(clap::Args, Debug, Clone)]
 pub struct AgentArgs {
-    /// The TUN device, in this process's network namespace.
+    /// The TUN or TAP device, in this process's network namespace (which
+    /// of the two: its `tun_flags`).
     #[arg(long)]
     pub device: String,
-    /// The Unix socket to serve `sim` on.
+    /// The Unix socket to serve `sim` (or a listener) on.
     #[arg(long)]
     pub socket: PathBuf,
     /// Write this process's ID here once the socket listens.
@@ -86,6 +89,9 @@ struct Shared {
     done: Vec<AtomicBool>,
     /// The kernel's view of each connection.
     kernel: Mutex<Vec<Agg>>,
+    /// The peer of each connection once it is established (with
+    /// `accept_any` a server's is not in the plan).
+    peers: Mutex<Vec<Option<SocketAddrV4>>>,
 }
 
 /// Samples of one connection.
@@ -113,9 +119,10 @@ impl Shared {
 
     fn key(&self, i: usize) -> (SocketAddrV4, SocketAddrV4) {
         let p = &self.open.conns[i];
+        let peer = self.peers.lock().expect("poisoned")[i];
         (
             SocketAddrV4::new(self.open.addr, p.local_port),
-            SocketAddrV4::new(p.peer_addr, p.remote_port),
+            peer.unwrap_or(SocketAddrV4::new(p.peer_addr, p.remote_port)),
         )
     }
 
@@ -181,6 +188,10 @@ impl Shared {
             ..KernelTcp::default()
         };
         if let Some(i) = &s.info {
+            // TCPI_OPT_TIMESTAMPS, TCPI_OPT_SACK, TCPI_OPT_WSCALE.
+            t.timestamps = i.options & 1 != 0;
+            t.sack = i.options & 2 != 0;
+            t.wscale = (i.options & 4 != 0).then_some((i.wscale & 0x0f, i.wscale >> 4));
             t.retransmits = u64::from(i.total_retrans);
             t.bytes_retrans = i.bytes_retrans;
             t.bytes_sent = i.bytes_sent;
@@ -326,16 +337,42 @@ fn sysctls() -> BTreeMap<String, String> {
     out
 }
 
-/// Opens the TUN device for passing on (as a plain descriptor).
-fn open_tun(dev: &str) -> anyhow::Result<OwnedFd> {
-    let tun = tokio_tun::Tun::builder()
-        .name(dev)
-        .build_one()
-        .with_context(|| {
-            format!("opening the TUN device {dev} (made by kernel-netns.sh up, owned by this user)")
-        })?;
+/// Whether `dev` is a TAP device (`IFF_TAP` in its `tun_flags`); `None`:
+/// not a TUN or TAP device.
+fn is_tap(dev: &str) -> Option<bool> {
+    let f = read_trim(&format!("/sys/class/net/{dev}/tun_flags"))?;
+    let f = u32::from_str_radix(f.trim_start_matches("0x"), 16).ok()?;
+    Some(f & 0x0002 != 0)
+}
+
+/// Opens the TUN or TAP device for passing on (as a plain descriptor).
+fn open_tun(dev: &str, tap: bool) -> anyhow::Result<OwnedFd> {
+    let mut b = tokio_tun::Tun::builder().name(dev);
+    if tap {
+        b = b.tap();
+    }
+    let tun = b.build_one().with_context(|| {
+        format!("opening the device {dev} (made by the namespace's script, owned by this user)")
+    })?;
     let q: tokio_tun::TunQueue = tun.into();
     Ok(q.into())
+}
+
+/// The device's features that are on (`ethtool -k`, unprivileged), for
+/// the record: a VM's interface here has every offload off.
+fn features_on(dev: &str) -> Value {
+    match std::process::Command::new("ethtool")
+        .args(["-k", dev])
+        .output()
+    {
+        Ok(o) if o.status.success() => String::from_utf8_lossy(&o.stdout)
+            .lines()
+            .filter(|l| l.contains(": on"))
+            .map(|l| l.trim().replace(": on", ""))
+            .collect::<Vec<_>>()
+            .into(),
+        _ => Value::Null,
+    }
 }
 
 async fn session(s: UnixStream, a: &AgentArgs) -> anyhow::Result<()> {
@@ -345,8 +382,9 @@ async fn session(s: UnixStream, a: &AgentArgs) -> anyhow::Result<()> {
         bail!("expected the run's plan");
     };
     let mut open = *open;
-    let prepared = match prepare(&open, a).await {
-        Ok(p) => open_tun(&a.device).map(|fd| (p, fd)),
+    let tap = is_tap(&a.device).unwrap_or(false);
+    let prepared = match prepare(&open, a, tap).await {
+        Ok(p) => open_tun(&a.device, tap).map(|fd| (p, fd)),
         Err(e) => Err(e),
     };
     let ((listeners, info, before, mss_clamp), fd) = match prepared {
@@ -379,6 +417,7 @@ struct Before {
 async fn prepare(
     open: &Open,
     a: &AgentArgs,
+    tap: bool,
 ) -> anyhow::Result<(Vec<(u16, TcpListener)>, Value, Before, Option<u32>)> {
     let dev = &a.device;
     let mtu: usize = read_trim(&format!("/sys/class/net/{dev}/mtu"))
@@ -388,7 +427,7 @@ async fn prepare(
     // the sockets' MSS is clamped to the run's MTU instead.
     if mtu < open.mtu {
         bail!(
-            "the TUN device {dev} has MTU {mtu}, the run needs {}: kernel-netns.sh set {} mtu={}",
+            "the device {dev} has MTU {mtu}, the run needs {} (kernel-netns.sh set {} mtu={})",
             open.mtu,
             open.node,
             open.mtu
@@ -427,6 +466,12 @@ async fn prepare(
     let q = qdisc(dev).await;
     let info = json!({
         "device": dev,
+        "tap": tap,
+        "mac": tap.then(|| read_trim(&format!("/sys/class/net/{dev}/address"))),
+        "features_on": features_on(dev),
+        // 1, or no file: no IPv6 on the device.
+        "ipv6_disabled": read_trim(&format!("/proc/sys/net/ipv6/conf/{dev}/disable_ipv6")),
+        "accept_any": open.accept_any,
         "mtu": mtu,
         "mss_clamp": mss_clamp,
         "tx_queue_len": read_trim(&format!("/sys/class/net/{dev}/tx_queue_len")),
@@ -459,24 +504,28 @@ async fn run(
         received: (0..n).map(|_| AtomicU64::new(0)).collect(),
         done: (0..n).map(|_| AtomicBool::new(false)).collect(),
         kernel: Mutex::new((0..n).map(|_| Agg::default()).collect()),
+        peers: Mutex::new(vec![None; n]),
         open,
     });
     let (stop_tx, stop_rx) = watch::channel(false);
 
     // Servers: each accepted connection goes to the plan of its client
-    // port.
-    type Waiting = HashMap<(u16, SocketAddrV4), oneshot::Sender<TcpStream>>;
+    // port (`accept_any`: to the next server of its port).
+    type Waiting = HashMap<u16, VecDeque<(SocketAddrV4, oneshot::Sender<TcpStream>)>>;
     let waiting: Arc<Mutex<Waiting>> = Arc::default();
+    let any = sh.open.accept_any;
     let mut accepted = Vec::new();
     for p in &sh.open.conns {
         if p.client {
             accepted.push(None);
         } else {
             let (tx, rx) = oneshot::channel();
-            waiting.lock().expect("poisoned").insert(
-                (p.local_port, SocketAddrV4::new(p.peer_addr, p.remote_port)),
-                tx,
-            );
+            waiting
+                .lock()
+                .expect("poisoned")
+                .entry(p.local_port)
+                .or_default()
+                .push_back((SocketAddrV4::new(p.peer_addr, p.remote_port), tx));
             accepted.push(Some(rx));
         }
     }
@@ -485,7 +534,18 @@ async fn run(
         let waiting = waiting.clone();
         aux.push(tokio::spawn(async move {
             while let Ok((s, SocketAddr::V4(peer))) = l.accept().await {
-                if let Some(tx) = waiting.lock().expect("poisoned").remove(&(port, peer)) {
+                let tx = waiting
+                    .lock()
+                    .expect("poisoned")
+                    .get_mut(&port)
+                    .and_then(|q| {
+                        let at = q
+                            .iter()
+                            .position(|(p, _)| *p == peer)
+                            .or((any && !q.is_empty()).then_some(0))?;
+                        q.remove(at).map(|(_, tx)| tx)
+                    });
+                if let Some(tx) = tx {
                     let _ = tx.send(s);
                 }
             }
@@ -715,6 +775,12 @@ async fn work(
         Some(rx) => rx.await.map_err(|_| "never accepted".to_string())?,
     };
     out.established_s = sh.at(Instant::now());
+    if let Ok(SocketAddr::V4(peer)) = s.peer_addr() {
+        sh.peers.lock().expect("poisoned")[i] = Some(peer);
+        if sh.open.accept_any {
+            out.peer_port = Some(peer.port());
+        }
+    }
     let _ = s.set_nodelay(sh.open.nodelay);
     let s = stream.insert(s);
     let end = sh.t0 + p.end;

@@ -17,6 +17,12 @@
 //! is accepted (its clients connect at once). Each end reports its
 //! connections with the bytes its application received in every second of
 //! the run (`per_second`).
+//!
+//! The listener's node may be Linux's TCP instead of smoltcp
+//! (`node.1.tcp.stack = "kernel"`): a kernel node as in `sim` (`kernel/`),
+//! whose agent the listener names with `--kernel-agent`. Its device may be
+//! a TAP device, a VM's interface. Both ends draw the kernel's client ports
+//! from the run's ID, so that they agree on them.
 
 use std::{
     sync::{
@@ -91,12 +97,10 @@ pub fn scenario(spec: &RunSpec) -> anyhow::Result<Scenario> {
         ms = (spec.duration_s * 1000.0).round() as u64,
     );
     let sc = scenario::parse(&text, &r.sets)?;
-    for i in 0..2 {
-        ensure!(
-            sc.tcp_of(i).stack != TcpStack::Kernel,
-            "the router carrier runs smoltcp only"
-        );
-    }
+    ensure!(
+        sc.tcp_of(0).stack != TcpStack::Kernel,
+        "the router carrier's dialer runs smoltcp only (the listener may run the kernel's TCP)"
+    );
     Ok(sc)
 }
 
@@ -136,6 +140,8 @@ pub struct Prepared {
     plan: NodePlan,
     slots: usize,
     datagram: Option<Value>,
+    /// A kernel node: its agent's session (`open_kernel`).
+    kernel: Option<crate::kernel::Session>,
 }
 
 impl Drop for Prepared {
@@ -195,7 +201,7 @@ impl Prepared {
         if accept && (!datagram || sc.carrier.oversized == Oversized::Stream) {
             shared.start_accepting();
         }
-        let (conns, mut per_node) = crate::sim::plan(&sc)?;
+        let (conns, mut per_node) = crate::sim::plan_seeded(&sc, Some(spec.run))?;
         let plan = NodePlan {
             addr: sc.nodes[me].addr.expect("filled in"),
             tcp: sc.tcp_of(me),
@@ -215,7 +221,31 @@ impl Prepared {
             plan,
             slots: conns.len(),
             datagram: info,
+            kernel: None,
         })
+    }
+
+    /// Whether this end is a kernel node.
+    pub fn is_kernel(&self) -> bool {
+        self.plan.tcp.stack == TcpStack::Kernel
+    }
+
+    /// A kernel node: hands the plan to the agent at `agent`, which opens
+    /// the device and listens (before the run is accepted, as a smoltcp
+    /// node listens from `new`).
+    pub async fn open_kernel(&mut self, agent: Option<&std::path::Path>) -> anyhow::Result<()> {
+        if !self.is_kernel() {
+            return Ok(());
+        }
+        let agent = agent.context(
+            "node.1.tcp.stack = \"kernel\": this listener has no kernel agent (--kernel-agent)",
+        )?;
+        let session =
+            crate::kernel::Session::open_at(agent, self.me, &self.plan, self.sc.run.sample)
+                .await
+                .context("the kernel node's agent")?;
+        self.kernel = Some(session);
+        Ok(())
     }
 
     /// The carrier's MTU, the largest IP packet of either end; the
@@ -229,20 +259,32 @@ impl Prepared {
         self.shared.clone()
     }
 
-    /// Starts the stack; the run's clock starts now.
-    pub fn start(self) -> Running {
+    /// Starts the stack (a kernel node: the pump, and the agent's
+    /// workload); the run's clock starts now.
+    pub fn start(mut self) -> Running {
         let meter: Meter = Arc::new((0..self.slots).map(|_| AtomicU64::new(0)).collect());
         let (stop_tx, stop_rx) = watch::channel(false);
         let (done_tx, done_rx) = oneshot::channel();
         let t0 = Instant::now();
-        let task = tokio::spawn(router::run(
-            self.shared.clone(),
-            self.plan.clone(),
-            t0,
-            meter.clone(),
-            stop_rx.clone(),
-            done_tx,
-        ));
+        let task = match self.kernel.take() {
+            Some(k) => tokio::spawn(crate::kernel::run_node(
+                k,
+                self.shared.clone(),
+                self.plan.clone(),
+                t0,
+                meter.clone(),
+                stop_rx.clone(),
+                done_tx,
+            )),
+            None => tokio::spawn(router::run(
+                self.shared.clone(),
+                self.plan.clone(),
+                t0,
+                meter.clone(),
+                stop_rx.clone(),
+                done_tx,
+            )),
+        };
         let sampler = tokio::spawn(per_second(meter, t0, stop_rx));
         Running {
             p: self,
@@ -319,6 +361,7 @@ impl Running {
                     established_s: c.established_s,
                     stall_max_ms: (!c.sends).then_some(c.stall_max_ms),
                     per_second,
+                    kernel: c.kernel.clone(),
                 }
             })
             .collect();
@@ -432,6 +475,33 @@ mod tests {
         assert_eq!(conns.len(), 5);
         assert!(per_node[0].iter().all(|c| c.client));
         assert!(per_node[1].iter().all(|c| !c.client));
+    }
+
+    /// The listener may run the kernel's TCP (a VM behind a TAP device), the
+    /// dialer may not; both ends draw the same client ports from the run's
+    /// ID.
+    #[test]
+    fn kernel_listener() {
+        let vm = ["node.1.tcp.stack=\"kernel\"", "node.1.tcp.mtu=1220"];
+        assert!(scenario(&spec(&["node.0.tcp.stack=\"kernel\""])).is_err());
+        let sc = scenario(&spec(&vm));
+        if !crate::kernel::AVAILABLE {
+            assert!(sc.is_err(), "a build without the kernel feature refuses it");
+            return;
+        }
+        let sc = sc.unwrap();
+        assert_eq!(sc.tcp_of(1).stack, TcpStack::Kernel);
+        let ports = |seed| {
+            let (_, per_node) = crate::sim::plan_seeded(&sc, Some(seed)).unwrap();
+            per_node[0].iter().map(|c| c.local_port).collect::<Vec<_>>()
+        };
+        assert_eq!(ports(7), ports(7));
+        assert_ne!(ports(7), ports(8));
+        let (_, per_node) = crate::sim::plan_seeded(&sc, Some(7)).unwrap();
+        let (dialer, listener) = (&per_node[0], &per_node[1]);
+        for (c, l) in dialer.iter().zip(listener) {
+            assert_eq!((c.local_port, c.remote_port), (l.remote_port, l.local_port));
+        }
     }
 
     #[test]

@@ -67,6 +67,10 @@ pub struct Sock {
 pub struct TcpInfo {
     pub state: u8,
     pub ca_state: u8,
+    /// `tcpi_options` (`TCPI_OPT_*`: what the handshake agreed) and the
+    /// window scales (send in the low four bits, receive in the high).
+    pub options: u8,
+    pub wscale: u8,
     pub rto_us: u32,
     pub snd_mss: u32,
     pub rcv_mss: u32,
@@ -125,6 +129,8 @@ impl TcpInfo {
         TcpInfo {
             state: b.first().copied().unwrap_or(0),
             ca_state: b.get(1).copied().unwrap_or(0),
+            options: b.get(5).copied().unwrap_or(0),
+            wscale: b.get(6).copied().unwrap_or(0),
             rto_us: u32_at(b, 8),
             snd_mss: u32_at(b, 16),
             rcv_mss: u32_at(b, 20),

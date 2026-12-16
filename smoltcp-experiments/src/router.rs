@@ -162,6 +162,10 @@ pub struct ConnOutcome {
     /// A kernel node: the kernel's own view of the connection (TCP_INFO).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub kernel: Option<crate::kernel::KernelTcp>,
+    /// A kernel node's server that took any client (`accept_any`): the
+    /// client's port.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub peer_port: Option<u16>,
 }
 
 /// The device side of one peer and lane.

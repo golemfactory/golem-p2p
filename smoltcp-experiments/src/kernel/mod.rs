@@ -22,6 +22,12 @@
 //! So the kernel's TCP runs in the agent's process and, for the packets
 //! `sim` writes into the device, in `sim`'s (Linux processes a packet
 //! written to a TUN device in the writer's context).
+//!
+//! The same agent serves `listen` (the router carrier's far end, with
+//! `node.1.tcp.stack = "kernel"` and `--kernel-agent`) and
+//! `ya-relay-measure`'s listener (`--vm kernel`): there it stands for a
+//! provider's VM, behind a TAP device (Ethernet frames, as a VM's
+//! interface), in a namespace of `harness/relay-test/netns.sh`.
 
 use serde::{Deserialize, Serialize};
 
@@ -36,6 +42,15 @@ pub const AVAILABLE: bool = cfg!(all(feature = "kernel", target_os = "linux"));
 pub struct KernelTcp {
     /// Congestion control of the socket.
     pub cc: String,
+    /// What the handshake agreed (`tcpi_options`): SACK, timestamps, and
+    /// the window scales (this end's send and receive shift; `None`: no
+    /// window scaling).
+    #[serde(default)]
+    pub sack: bool,
+    #[serde(default)]
+    pub timestamps: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wscale: Option<(u8, u8)>,
     /// The TCP state at the last sample.
     pub state: String,
     pub samples: u64,
@@ -143,6 +158,15 @@ mod stub {
             anyhow::bail!(
                 "this build has no kernel nodes: build with --features kernel (Linux only)"
             )
+        }
+
+        pub async fn open_at(
+            _path: &std::path::Path,
+            node: usize,
+            plan: &NodePlan,
+            sample: std::time::Duration,
+        ) -> anyhow::Result<Session> {
+            Self::open(node, plan, sample).await
         }
     }
 

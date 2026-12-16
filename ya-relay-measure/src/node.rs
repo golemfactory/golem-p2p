@@ -12,6 +12,7 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -118,6 +119,18 @@ pub enum Channel {
     None,
 }
 
+/// The provider's VM of a VPN run.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
+#[serde(rename_all = "kebab-case")]
+pub enum VmKind {
+    /// smoltcp 0.14 with Cubic in the listener's process (`vpn.rs`, `Vm`).
+    #[default]
+    StandIn,
+    /// Linux's TCP behind a TAP device, run by a kernel agent in the VM's
+    /// network namespace (`vmkernel.rs`; the listener's `--vm-agent`).
+    Kernel,
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, clap::ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub enum Direction {
@@ -163,6 +176,10 @@ pub struct RunArgs {
     /// two fragments on a path with an MTU of 1500.
     #[arg(long)]
     pub vm_mtu: Option<usize>,
+    /// VPN runs: the provider's VM, the smoltcp stand-in or Linux's TCP
+    /// (the listener needs `--vm-agent`).
+    #[arg(long, value_enum, default_value = "stand-in")]
+    pub vm: VmKind,
     /// Measure request latency: the dialer sends a request on the reliable
     /// channel and the listener answers it, one request at a time, a new
     /// one every `--request-interval` (at once if the answer came later).
@@ -204,6 +221,8 @@ pub struct RunSpec {
     pub vpn_tx_buffer: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vm_mtu: Option<usize>,
+    #[serde(default)]
+    pub vm: VmKind,
 }
 
 fn one() -> usize {
@@ -226,6 +245,7 @@ impl RunArgs {
             connections: self.connections,
             vpn_tx_buffer: self.vpn_tx_buffer.map(|b| b as usize),
             vm_mtu: self.vm_mtu,
+            vm: self.vm,
             requests: self.requests.then_some(Requests {
                 size: self.request_size,
                 response_size: self.response_size,
@@ -266,6 +286,9 @@ impl RunSpec {
             && (!self.vpn() || !(576..=1386).contains(&m))
         {
             return Err("vm-mtu: VPN runs only, 576 to 1386".into());
+        }
+        if self.vm == VmKind::Kernel && !self.vpn() {
+            return Err("vm kernel: VPN runs only".into());
         }
         Ok(())
     }
@@ -730,11 +753,13 @@ async fn path(client: &Client, to: NodeId) -> &'static str {
 }
 
 /// Runs a listener until `duration`, `runs` runs or SIGINT/SIGTERM. Prints
-/// a `ready` line with its node ID.
+/// a `ready` line with its node ID. `vm_agent`: the Unix socket of the
+/// VM's kernel agent, for VPN runs with `--vm kernel`.
 pub async fn listen(
     args: &NodeArgs,
     runs: Option<u32>,
     duration: Option<Duration>,
+    vm_agent: Option<PathBuf>,
 ) -> anyhow::Result<bool> {
     let (mut node, bound) = start(args).await?;
     let public = node.client.public_addr().await;
@@ -771,7 +796,7 @@ pub async fn listen(
         let Msg::Spec(spec) = msg else {
             continue;
         };
-        let ok = match serve_run(&mut node, &mut senders, from, spec).await {
+        let ok = match serve_run(&mut node, &mut senders, from, spec, vm_agent.as_deref()).await {
             Ok(ok) => ok,
             Err(e) => {
                 eprintln!("run failed: {e:#}");
@@ -795,6 +820,7 @@ async fn serve_run(
     senders: &mut HashMap<NodeId, ForwardSender>,
     from: NodeId,
     spec: RunSpec,
+    vm_agent: Option<&Path>,
 ) -> anyhow::Result<bool> {
     let mut control = match senders.get(&from) {
         Some(s) => s.clone(),
@@ -820,9 +846,16 @@ async fn serve_run(
         *node.state.requests.borrow_mut() = Some(tx);
         tokio::task::spawn_local(answer_loop(control.clone(), rx, r.response_size));
     }
-    // The VM stand-in listens before the dialer may connect.
+    // The VM listens before the dialer may connect.
     let vm = match spec.vpn() {
-        true => Some(vpn::Vm::new(spec.connections, spec.vm_ip_mtu())?),
+        true => match vm_of(&spec, vm_agent).await {
+            Ok(vm) => Some(vm),
+            Err(e) => {
+                let e = format!("{e:#}");
+                send_msg(&mut control, &Msg::Error(e.clone())).await?;
+                bail!("refused run: {e}");
+            }
+        },
         false => None,
     };
     eprintln!(
@@ -890,6 +923,28 @@ async fn serve_run(
         peer.complete()
     );
     Ok(local.complete() && peer.complete())
+}
+
+/// The VM of a VPN run, listening.
+async fn vm_of(spec: &RunSpec, agent: Option<&Path>) -> anyhow::Result<vpn::VmEnd> {
+    Ok(match spec.vm {
+        VmKind::StandIn => {
+            vpn::VmEnd::StandIn(Box::new(vpn::Vm::new(spec.connections, spec.vm_ip_mtu())?))
+        }
+        VmKind::Kernel => {
+            let agent = agent.context("--vm kernel: this listener has no --vm-agent")?;
+            let upload = spec.direction == Direction::Upload;
+            let vm = crate::vmkernel::KernelVm::open(
+                agent,
+                spec.connections,
+                spec.vm_ip_mtu(),
+                upload,
+                spec.duration(),
+            )
+            .await?;
+            vpn::VmEnd::Kernel(vm)
+        }
+    })
 }
 
 fn vpn_run(spec: &RunSpec, clock: Instant) -> vpn::Run {
@@ -1129,6 +1184,7 @@ fn report(
         "vpn_tx_buffer": spec.vpn_tx_buffer,
         "requestor_ip_mtu": spec.vpn().then(vpn::requestor_ip_mtu),
         "vm_ip_mtu": spec.vpn().then(|| spec.vm_ip_mtu()),
+        "vm": spec.vpn().then_some(spec.vm),
         "duration_s": spec.duration_s,
         "amount": spec.amount,
         "chunk": spec.chunk,
@@ -1187,6 +1243,7 @@ fn vpn_conns(spec: &RunSpec, dialer: &SideResult, listener: &SideResult) -> Vec<
                 "sent_bytes": snd.map(|c| c.bytes),
                 "tcp": snd.and_then(|c| c.tcp.clone()),
                 "tcp_receiver": rcv.and_then(|c| c.tcp.clone()),
+                "vm_kernel": vm.and_then(|c| c.kernel.clone()),
                 "done": r.error.is_none() && vm.is_some(),
                 "error": r.error.clone(),
             })

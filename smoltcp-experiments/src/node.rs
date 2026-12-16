@@ -258,6 +258,8 @@ struct Router {
     /// Told when a run ends (whether it completed at both ends) and on
     /// which connection, with `--runs`.
     ended: Option<mpsc::UnboundedSender<(bool, Connection)>>,
+    /// A kernel agent's socket (`--kernel-agent`).
+    kernel_agent: Option<PathBuf>,
 }
 
 /// Runs a listener until `duration` (or forever) or SIGINT/SIGTERM. Prints
@@ -265,13 +267,15 @@ struct Router {
 /// latest record there (hex). With `accept_from`, streams of any other node
 /// are refused. With `runs`, it ends after that many runs instead, and
 /// returns whether all of them completed at both ends (false if fewer
-/// came).
+/// came). `kernel_agent`: the agent of a kernel node, for runs that ask for
+/// one.
 pub async fn listen(
     args: &NodeArgs,
     duration: Option<Duration>,
     record_file: Option<PathBuf>,
     runs: Option<u32>,
     accept_from: Option<NodeId>,
+    kernel_agent: Option<PathBuf>,
 ) -> anyhow::Result<bool> {
     // A long-lived record, so that a dialer given it at the start can still
     // use it hours later.
@@ -290,6 +294,7 @@ pub async fn listen(
     let router = Arc::new(Router {
         ended: runs.map(|_| ended_tx),
         endpoint: Some(ep.clone()),
+        kernel_agent,
         ..Router::default()
     });
     let accept = async {
@@ -524,10 +529,17 @@ async fn serve_run(
         bail!("refused run: busy");
     }
     let ep = router.endpoint.as_ref().context("no endpoint")?;
-    // The router carrier's stack listens from before the run is accepted.
+    // The router carrier's stack listens from before the run is accepted
+    // (a kernel node: its agent's sockets).
     let prepared = match spec.carrier {
         Carrier::Router => {
-            let p = routed::Prepared::new(&spec, 1, ep, conn, [from, ep.node_id()], false);
+            let p = match routed::Prepared::new(&spec, 1, ep, conn, [from, ep.node_id()], false) {
+                Ok(mut p) => p
+                    .open_kernel(router.kernel_agent.as_deref())
+                    .await
+                    .map(|()| p),
+                Err(e) => Err(e),
+            };
             match p {
                 Ok(p) => {
                     *router.carrier.lock().expect("poisoned") = Some(p.shared());
@@ -1258,7 +1270,15 @@ mod tests {
             let record = record.clone();
             tokio::spawn(async move {
                 let limit = Some(Duration::from_secs(60));
-                listen(&loopback(), limit, Some(record), Some(2), Some(expected)).await
+                listen(
+                    &loopback(),
+                    limit,
+                    Some(record),
+                    Some(2),
+                    Some(expected),
+                    None,
+                )
+                .await
             })
         };
         for _ in 0..200 {
@@ -1307,7 +1327,15 @@ mod tests {
             let record = record.clone();
             tokio::spawn(async move {
                 let limit = Some(Duration::from_secs(60));
-                listen(&loopback(), limit, Some(record), Some(2), Some(expected)).await
+                listen(
+                    &loopback(),
+                    limit,
+                    Some(record),
+                    Some(2),
+                    Some(expected),
+                    None,
+                )
+                .await
             })
         };
         for _ in 0..200 {
@@ -1351,7 +1379,7 @@ mod tests {
             let record = record.clone();
             tokio::spawn(async move {
                 let limit = Some(Duration::from_secs(60));
-                listen(&loopback(), limit, Some(record), Some(2), None).await
+                listen(&loopback(), limit, Some(record), Some(2), None, None).await
             })
         };
         for _ in 0..200 {
@@ -1409,7 +1437,7 @@ mod tests {
     async fn listener_without_its_runs_fails() {
         let wait = Some(Duration::from_millis(300));
         assert!(
-            !listen(&loopback(), wait, None, Some(1), None)
+            !listen(&loopback(), wait, None, Some(1), None, None)
                 .await
                 .unwrap()
         );

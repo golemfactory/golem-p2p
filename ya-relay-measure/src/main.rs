@@ -13,6 +13,7 @@ use clap::{Parser, Subcommand};
 use serde_json::json;
 
 mod counters;
+mod fakevm;
 mod nat;
 mod node;
 mod report;
@@ -21,6 +22,7 @@ mod report;
 #[allow(dead_code)]
 #[path = "../../smoltcp-experiments/src/sniffer.rs"]
 mod sniffer;
+mod vmkernel;
 mod vpn;
 
 /// The stack whose rules `sniffer` applies (smoltcp-experiments'
@@ -77,6 +79,25 @@ enum Cmd {
         /// Exit after this long.
         #[arg(long, value_parser = humantime::parse_duration)]
         duration: Option<Duration>,
+        /// The Unix socket of the VM's kernel agent (`smoltcp-experiments
+        /// kernel-agent` in the VM's namespace), for VPN runs with
+        /// `--vm kernel`.
+        #[arg(long, value_name = "SOCKET")]
+        vm_agent: Option<std::path::PathBuf>,
+    },
+    /// For tests without network namespaces only: a stand-in for the VM's
+    /// kernel agent (`--vm-agent`) that passes a socket pair instead of a
+    /// TAP device and answers with the smoltcp stand-in instead of Linux.
+    FakeVmAgent {
+        /// The Unix socket to serve the listener on.
+        #[arg(long)]
+        socket: std::path::PathBuf,
+        /// Taken for the real agent's sake, not used.
+        #[arg(long)]
+        device: Option<String>,
+        /// Write this process's ID here once the socket listens.
+        #[arg(long)]
+        pid_file: Option<std::path::PathBuf>,
     },
     /// The dialing node: connects to a listener, makes one run and prints
     /// its report as one JSON line.
@@ -139,8 +160,14 @@ fn main() -> ExitCode {
             node,
             runs,
             duration,
-        } => actix_rt::System::new().block_on(node::listen(&node, runs, duration)),
+            vm_agent,
+        } => actix_rt::System::new().block_on(node::listen(&node, runs, duration, vm_agent)),
         Cmd::Dial { dial, run } => actix_rt::System::new().block_on(node::dial(&dial, &run)),
+        Cmd::FakeVmAgent {
+            socket, pid_file, ..
+        } => actix_rt::System::new()
+            .block_on(fakevm::serve(&socket, pid_file))
+            .map(|()| true),
     };
     match r {
         Ok(true) => ExitCode::SUCCESS,

@@ -436,6 +436,22 @@ the kernel's work for the packets `sim` writes into a device is already in
 Ports: with a kernel node, client ports start at a random number per run,
 so a new run does not meet the previous run's connections in TIME_WAIT.
 
+**The far end of `listen`.** The router carrier's listener can have a
+kernel node too: `listen --kernel-agent SOCKET` and, from the dialer,
+`--set node.1.tcp.stack='"kernel"'` (node 0, the dialer, cannot be one).
+The listener hands the run's plan to the agent at `SOCKET` and moves the
+packets as `sim` does; both ends draw the client ports from the run's
+seed. An agent on a TAP device (`kernel-agent --device` names a TAP
+device, which `ip tuntap add ... mode tap` makes; the agent tells TUN
+from TAP itself) works the same way: the node puts the 14-byte Ethernet
+header on what it writes (to the device's address, from a fixed address
+of its own), takes it off what it reads, and answers the kernel's
+address resolution for the run's other addresses. The shaped network of
+`harness/relay-test` uses this for the VM of its VPN rows
+(`docs/ya-relay-comparison.md`, section 10), where the agent serves
+`ya-relay-measure`'s listener as well (`--vm-agent`; it then takes
+whatever client port the requestor's stack picks, `accept_any`).
+
 `tcp.poll-tick` (both versions) replaces smoltcp's timers by a fixed tick:
 the stack is polled when packets arrive or the workload moves data, and
 every tick, as yagna's VPN does (250 ms), so a retransmission or a delayed

@@ -1,0 +1,171 @@
+--- a/src/lib.rs
++++ b/src/lib.rs
+@@ -215,3 +215,38 @@
+         }
+     }
+ }
++
++/// Switches for an outside reproduction (not upstream code of this version):
++/// three receive-path fixes smoltcp made after 0.8.1, each off unless its
++/// environment variable is set (`REPRO_FIX_FRONT`, `REPRO_FIX_OVERLAP`,
++/// `REPRO_FIX_REMOVE`), and counters of how often the code they change ran.
++pub mod repro {
++    use std::sync::atomic::{AtomicU64, Ordering};
++    use std::sync::OnceLock;
++    static FRONT: OnceLock<bool> = OnceLock::new();
++    static OVERLAP: OnceLock<bool> = OnceLock::new();
++    static FRONT_USED: AtomicU64 = AtomicU64::new(0);
++    static REMOVE: OnceLock<bool> = OnceLock::new();
++    static FULL_REMOVE: AtomicU64 = AtomicU64::new(0);
++    pub fn fix_remove() -> bool {
++        *REMOVE.get_or_init(|| std::env::var_os("REPRO_FIX_REMOVE").is_some())
++    }
++    pub fn count_full_remove() {
++        FULL_REMOVE.fetch_add(1, Ordering::Relaxed);
++    }
++    pub fn full_removes() -> u64 {
++        FULL_REMOVE.load(Ordering::Relaxed)
++    }
++    pub fn fix_front() -> bool {
++        *FRONT.get_or_init(|| std::env::var_os("REPRO_FIX_FRONT").is_some())
++    }
++    pub fn fix_overlap() -> bool {
++        *OVERLAP.get_or_init(|| std::env::var_os("REPRO_FIX_OVERLAP").is_some())
++    }
++    pub fn count_front() {
++        FRONT_USED.fetch_add(1, Ordering::Relaxed);
++    }
++    pub fn front_used() -> u64 {
++        FRONT_USED.load(Ordering::Relaxed)
++    }
++}
+--- a/src/storage/assembler.rs
++++ b/src/storage/assembler.rs
+@@ -162,6 +162,14 @@
+         }
+ 
+         // Removing the last one.
++        crate::repro::count_full_remove();
++        if crate::repro::fix_remove() {
++            // Reproduction switch: every slot held data, so the loop above
++            // shifted them all; the free slot is the last one.
++            let last = self.contigs.len() - 1;
++            self.contigs[last] = Contig::empty();
++            return &mut self.contigs[last];
++        }
+         self.contigs[at] = Contig::empty();
+         &mut self.contigs[at]
+     }
+@@ -240,6 +248,24 @@
+         Ok(())
+     }
+ 
++    /// Reproduction switch (not upstream code of this version): take `size`
++    /// in-order octets that do not fill the first hole even when no contig is
++    /// free, as smoltcp 0.9.0 does (#735). Returns false if it cannot.
++    pub fn take_front_partial(&mut self, size: usize) -> bool {
++        let front = self.contigs[0];
++        if !front.has_data() || size == 0 || size >= front.hole_size {
++            return false;
++        }
++        for i in 1..self.contigs.len() {
++            if !self.contigs[i].has_data() {
++                self.contigs[0].hole_size -= size;
++                self.contigs[i].hole_size += size;
++                return true;
++            }
++        }
++        false
++    }
++
+     /// Remove a contiguous range from the front of the assembler and `Some(data_size)`,
+     /// or return `None` if there is no such range.
+     pub fn remove_front(&mut self) -> Option<usize> {
+--- a/src/socket/tcp.rs
++++ b/src/socket/tcp.rs
+@@ -1432,6 +1432,7 @@
+         let segment_end = repr.seq_number + repr.segment_len();
+ 
+         let payload_offset;
++        let mut payload: &[u8] = repr.payload;
+         match self.state {
+             // In LISTEN and SYN-SENT states, we have not yet synchronized with the remote end.
+             State::Listen | State::SynSent => payload_offset = 0,
+@@ -1459,6 +1460,10 @@
+                     segment_in_window = false;
+                 } else if !((window_start <= segment_start && segment_start <= window_end)
+                     && (window_start <= segment_end && segment_end <= window_end))
++                    && !(crate::repro::fix_overlap()
++                        && window_start != window_end
++                        && ((window_start <= segment_start && segment_start < window_end)
++                            || (window_start < segment_end && segment_end <= window_end)))
+                 {
+                     net_debug!(
+                         "tcp:{}:{}: segment not in receive window \
+@@ -1474,8 +1479,30 @@
+                 }
+ 
+                 if segment_in_window {
+-                    // We've checked that segment_start >= window_start above.
+-                    payload_offset = (segment_start - window_start) as usize;
++                    if crate::repro::fix_overlap() {
++                        // Only with the reproduction switch: keep the part inside
++                        // the window, as smoltcp 0.10.0 does (#749).
++                        let data_end = repr.seq_number + repr.payload.len();
++                        let ov_start = if segment_start < window_start {
++                            window_start
++                        } else {
++                            segment_start
++                        };
++                        let ov_end = if data_end > window_end {
++                            window_end
++                        } else {
++                            data_end
++                        };
++                        payload = if ov_start < ov_end {
++                            &repr.payload[(ov_start - segment_start)..(ov_end - segment_start)]
++                        } else {
++                            &[]
++                        };
++                        payload_offset = ov_start - window_start;
++                    } else {
++                        // We've checked that segment_start >= window_start above.
++                        payload_offset = (segment_start - window_start) as usize;
++                    }
+                     self.local_rx_last_seq = Some(repr.seq_number);
+                 } else {
+                     // If we're in the TIME-WAIT state, restart the TIME-WAIT timeout, since
+@@ -1826,7 +1853,7 @@
+             }
+         }
+ 
+-        let payload_len = repr.payload.len();
++        let payload_len = payload.len();
+         if payload_len == 0 {
+             return Ok(None);
+         }
+@@ -1847,10 +1874,23 @@
+                 );
+                 let len_written = self
+                     .rx_buffer
+-                    .write_unallocated(payload_offset, repr.payload);
++                    .write_unallocated(payload_offset, payload);
+                 debug_assert!(len_written == payload_len);
+             }
++            Err(_)
++                if crate::repro::fix_front()
++                    && payload_offset == 0
++                    && self.assembler.take_front_partial(payload_len) =>
++            {
++                crate::repro::count_front();
++                let len_written = self.rx_buffer.write_unallocated(0, payload);
++                debug_assert!(len_written == payload_len);
++                self.rx_buffer.enqueue_unallocated(payload_len);
++            }
+             Err(_) => {
++                if payload_offset == 0 && std::env::var_os("REPRO_DUMP").is_some() {
++                    std::eprintln!("REPRO offset-0 refused, len {}: {}", payload_len, self.assembler);
++                }
+                 net_debug!(
+                     "tcp:{}:{}: assembler: too many holes to add {} octets at offset {}",
+                     self.local_endpoint,

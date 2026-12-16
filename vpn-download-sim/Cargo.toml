@@ -1,0 +1,33 @@
+[package]
+name = "vpn-download-sim"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+publish = false
+description = "A VPN download of the shaped-line cells in virtual time, with the old requestor's TCP (smoltcp 0.8.1) and its receive-path defects behind switches"
+
+# Not a member of the repository's workspace, on purpose (as ya-relay-measure):
+# the old TCP stack and its dependencies stay out of the workspace's lock file
+# and out of the security checks that run on it. This crate has its own lock
+# file and its own toolchain (rust-toolchain.toml). The old stack's crate, which vendor/fetch.sh
+# unpacks, is a path dependency, not a member.
+[workspace]
+exclude = ["vendor"]
+
+[dependencies]
+# The VM stand-in: smoltcp 0.14.0 as smoltcp-experiments and ya-relay-measure
+# pin it.
+smoltcp = { git = "https://github.com/scx1332/smoltcp.git", rev = "cbfe05f835cfc75bf781addc1c0eb2e1a0df1ea3", default-features = false, features = [
+    "std", "log", "medium-ip", "proto-ipv4", "socket-tcp", "socket-tcp-reno", "socket-tcp-cubic",
+] }
+# The old requestor's TCP: ya-smoltcp 0.1.0 (smoltcp 0.8.1), the version
+# ya-relay-stack 0.5.0 uses, fetched and patched with three switches by vendor/fetch.sh
+# (vendor/README.md).
+smoltcp_081 = { package = "ya-smoltcp", path = "vendor/ya-smoltcp", default-features = false, features = [
+    "std", "log", "medium-ip", "proto-ipv4", "socket-tcp",
+] }
+log = { version = "0.4", features = ["std"] }
+
+[features]
+# The VM stand-in with 32 out-of-order ranges instead of smoltcp 0.14's 4.
+asm32 = ["smoltcp/assembler-max-segment-count-32"]

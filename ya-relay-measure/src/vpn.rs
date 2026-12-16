@@ -18,8 +18,10 @@
 //!
 //! The provider's VM is a stand-in: smoltcp 0.14 with Cubic and 4 MiB
 //! buffers, polled on its own timers, behind the provider's net service
-//! (the same envelope and tasks). The exe unit, the runtime and the VM's
-//! virtio device are not there.
+//! (the same envelope and tasks); or, with `--vm kernel`, Linux's TCP
+//! behind a TAP device in a namespace of its own (`vmkernel.rs`), at the
+//! same place. The exe unit, the runtime and the VM's virtio device are not
+//! there.
 //!
 //! The sending application waits for room in TCP's send buffer. yagna's
 //! WebSocket path does not (`core/vpn/src/requestor.rs:258-273`,
@@ -193,7 +195,7 @@ fn request_id(state: &Cell<u64>) -> String {
 
 /// Counters of one end's VPN path.
 #[derive(Default)]
-struct PathStats {
+pub(crate) struct PathStats {
     /// Frames the stack emitted and the net service sent, their bytes, and
     /// the largest message handed to ya-relay (envelope and frame).
     frames_out: Cell<u64>,
@@ -230,7 +232,7 @@ fn drop1(c: &Cell<u64>) {
 }
 
 impl PathStats {
-    fn json(&self) -> Value {
+    pub(crate) fn json(&self) -> Value {
         json!({
             "frames_out": self.frames_out.get(),
             "bytes_out": self.bytes_out.get(),
@@ -252,7 +254,7 @@ impl PathStats {
 /// `core/net/src/hybrid/service.rs:642-685`): the GSB envelope, then a task
 /// per packet that takes the peer's unreliable sender and sends on it.
 #[derive(Clone)]
-struct NetOut {
+pub(crate) struct NetOut {
     client: Client,
     to: NodeId,
     caller: Rc<str>,
@@ -262,7 +264,7 @@ struct NetOut {
 }
 
 impl NetOut {
-    fn new(client: &Client, to: NodeId, stats: Rc<PathStats>) -> Self {
+    pub(crate) fn new(client: &Client, to: NodeId, stats: Rc<PathStats>) -> Self {
         Self {
             client: client.clone(),
             to,
@@ -277,7 +279,7 @@ impl NetOut {
         }
     }
 
-    fn push(&self, frame: &[u8]) {
+    pub(crate) fn push(&self, frame: &[u8]) {
         let msg = gsb_push(&self.caller, &self.address, &request_id(&self.ids), frame);
         let s = &self.stats;
         s.frames_out.set(s.frames_out.get() + 1);
@@ -316,10 +318,10 @@ pub struct NetIn {
     task: JoinHandle<()>,
 }
 
-type Deliver = Rc<dyn Fn(Vec<u8>) -> LocalBoxFuture<'static, ()>>;
+pub(crate) type Deliver = Rc<dyn Fn(Vec<u8>) -> LocalBoxFuture<'static, ()>>;
 
 impl NetIn {
-    fn new(stats: Rc<PathStats>, deliver: Deliver) -> Self {
+    pub(crate) fn new(stats: Rc<PathStats>, deliver: Deliver) -> Self {
         let (tx, rx) = futures::channel::mpsc::channel::<Payload>(8);
         let st = stats.clone();
         let task = tokio::task::spawn_local(rx.for_each(move |p| {
@@ -363,7 +365,7 @@ impl Drop for NetIn {
 }
 
 /// The IP packet of an Ethernet frame (none for ARP).
-fn ip_of(frame: &[u8]) -> Option<&[u8]> {
+pub(crate) fn ip_of(frame: &[u8]) -> Option<&[u8]> {
     match frame.get(12..14)? {
         [0x08, 0x00] => frame.get(ETHER_HEADER..),
         _ => None,
@@ -679,9 +681,9 @@ pub async fn requestor(
 }
 
 /// The VM stand-in's device: frames from the network, frames to send.
-struct VmDevice {
-    rx: VecDeque<Vec<u8>>,
-    tx: Vec<Vec<u8>>,
+pub(crate) struct VmDevice {
+    pub(crate) rx: VecDeque<Vec<u8>>,
+    pub(crate) tx: Vec<Vec<u8>>,
     caps: DeviceCapabilities,
     sniffer: Sniffer,
 }
@@ -722,7 +724,7 @@ impl phy::Device for VmDevice {
     }
 }
 
-struct VmRx(Vec<u8>);
+pub(crate) struct VmRx(Vec<u8>);
 
 impl phy::RxToken for VmRx {
     fn consume<R, F: FnOnce(&[u8]) -> R>(self, f: F) -> R {
@@ -730,7 +732,7 @@ impl phy::RxToken for VmRx {
     }
 }
 
-struct VmTx<'a> {
+pub(crate) struct VmTx<'a> {
     tx: &'a mut Vec<Vec<u8>>,
     sniffer: &'a mut Sniffer,
 }
@@ -747,16 +749,39 @@ impl phy::TxToken for VmTx<'_> {
     }
 }
 
-/// A VM stand-in waiting for a run's connections.
-pub struct Vm {
-    iface: Interface,
-    dev: VmDevice,
-    sockets: SocketSet<'static>,
-    handles: Vec<SocketHandle>,
-    clock0: Instant,
+/// The VM of a run, waiting for its connections: the stand-in, or Linux's
+/// TCP (`--vm kernel`).
+pub enum VmEnd {
+    StandIn(Box<Vm>),
+    Kernel(crate::vmkernel::KernelVm),
 }
 
-fn smol_now(clock0: Instant, now: Instant) -> SmolInstant {
+impl VmEnd {
+    /// Serves the run that starts at `clock` (`Vm::run`).
+    pub async fn run(
+        self,
+        client: &Client,
+        from: NodeId,
+        inbound: &RefCell<Option<NetIn>>,
+        run: Run,
+    ) -> SideOut {
+        match self {
+            VmEnd::StandIn(vm) => vm.run(client, from, inbound, run).await,
+            VmEnd::Kernel(vm) => vm.run(client, from, inbound, run).await,
+        }
+    }
+}
+
+/// A VM stand-in waiting for a run's connections.
+pub struct Vm {
+    pub(crate) iface: Interface,
+    pub(crate) dev: VmDevice,
+    pub(crate) sockets: SocketSet<'static>,
+    pub(crate) handles: Vec<SocketHandle>,
+    pub(crate) clock0: Instant,
+}
+
+pub(crate) fn smol_now(clock0: Instant, now: Instant) -> SmolInstant {
     SmolInstant::from_micros(now.saturating_duration_since(clock0).as_micros() as i64)
 }
 
@@ -765,6 +790,17 @@ impl Vm {
     /// Ethernet device's MTU with the header) and `connections` sockets
     /// listening on `PORT`.
     pub fn new(connections: usize, ip_mtu: usize) -> anyhow::Result<Self> {
+        Self::at(VM_IP, 24, PORT, connections, ip_mtu)
+    }
+
+    /// The same at address `ip`/`prefix`, listening on `port`.
+    pub(crate) fn at(
+        ip: [u8; 4],
+        prefix: u8,
+        port: u16,
+        connections: usize,
+        ip_mtu: usize,
+    ) -> anyhow::Result<Self> {
         let clock0 = Instant::now();
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
@@ -775,7 +811,7 @@ impl Vm {
             caps,
             sniffer: Sniffer::new(TcpStack::V014),
         };
-        let [a, b, c, d] = VM_IP;
+        let [a, b, c, d] = ip;
         let mac = smoltcp::wire::EthernetAddress([0xA0, 0x13, a, b, c, d]);
         let mut config = Config::new(smoltcp::wire::HardwareAddress::Ethernet(mac));
         config.random_seed = u64::from(std::process::id()) ^ 0x5DEE_CE66;
@@ -784,7 +820,7 @@ impl Vm {
             addrs
                 .push(smoltcp::wire::IpCidr::new(
                     smoltcp::wire::IpAddress::v4(a, b, c, d),
-                    24,
+                    prefix,
                 ))
                 .expect("one address");
         });
@@ -798,7 +834,7 @@ impl Vm {
             s.set_congestion_control(CongestionControl::Cubic);
             s.set_nagle_enabled(false);
             s.set_ack_delay(Some(SmolDuration::from_millis(VM_ACK_DELAY_MS)));
-            s.listen(PORT)
+            s.listen(port)
                 .map_err(|e| anyhow::anyhow!("listening: {e}"))?;
             handles.push(sockets.add(s));
         }

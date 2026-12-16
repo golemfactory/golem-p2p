@@ -15,11 +15,15 @@
 # The cells (harness/relay-test/relay_compare.py): `bulk`, one bulk upload
 # with requests beside it, ya-relay's transfer channel against one
 # golem-p2p stream; `vpn`, TCP connections inside one direct connection as
-# yagna's VPN makes them, to a VM stand-in whose interface has the MTU of
-# real VMs (1220): the old stack (ya-relay-measure --channel vpn),
-# the VPN as yagna's golem-p2p branch ships it and as proposed
-# (smoltcp-experiments --carrier router), upload and download, 1 to 20
-# connections. Cells on one network run in one job, one run at a time,
+# yagna's VPN makes them, to a VM whose interface has the MTU of real VMs
+# (1220): the old stack (ya-relay-measure --channel vpn), the VPN as
+# yagna's golem-p2p branch ships it and as proposed (smoltcp-experiments
+# --carrier router), upload and download, 1 to 20 connections. The VM is
+# Linux: the kernel's TCP in a namespace of its own behind a TAP device,
+# held by the shipped build's kernel agent, which the listener takes it
+# from; the rows named `-standin` (and old-frag) have the stand-in that
+# the runs before had instead (smoltcp 0.14 in the listener's process).
+# Cells on one network run in one job, one run at a time,
 # after a check of the shaping: the round trip (ping) and what the line
 # carries (iperf3, UDP above the rate), the gate, and kernel TCP beside it
 # (iperf3, Cubic, 30 s), a yardstick.
@@ -27,6 +31,7 @@
 #   gh workflow run relay-compare.yml -f preset=smoke
 #   gh workflow run relay-compare.yml -f preset=first
 #   gh workflow run relay-compare.yml -f preset=second
+#   gh workflow run relay-compare.yml -f preset=third
 #   gh workflow run relay-compare.yml -f preset=none \
 #     -f cells="vpn@100mbit/90ms/0%@1,5,20@old,old-tx"
 name: Relay compare
@@ -35,9 +40,9 @@ on:
   workflow_dispatch:
     inputs:
       preset:
-        description: "smoke: a few cells of four networks, 5 s runs, one run each; first: the cells of section 10; second: its VPN cells again and the networks whose check failed; none: only `cells`"
+        description: "smoke: a few cells of five networks, 5 s runs, one run each; first: the cells of section 10 (the VM stand-in); second: its VPN cells again and the networks whose check failed (the stand-in); third: second's VPN cells with Linux as the VM; none: only `cells`"
         type: choice
-        options: [smoke, first, second, none]
+        options: [smoke, first, second, third, none]
         default: smoke
       cells:
         description: "More cells, separated by spaces: GROUP@RATE/RTT/LOSS[@CONNS][@ROWS], e.g. vpn@100mbit/90ms/0%@5@old,old-tx"
@@ -121,9 +126,9 @@ jobs:
           cargo build --release --locked
           mkdir -p "$RUNNER_TEMP/bin"
           cp target/release/ya-relay-measure "$RUNNER_TEMP/bin/"
-      - name: Build smoltcp-experiments as the lock file pins it (the shipped row)
+      - name: Build smoltcp-experiments as the lock file pins it (the shipped row, the VM's agent)
         run: |
-          cargo build --release --locked -p smoltcp-experiments
+          cargo build --release --locked -p smoltcp-experiments --features kernel
           cp target/release/smoltcp-experiments "$RUNNER_TEMP/bin/shipped"
       - name: Build smoltcp-experiments with the patches (the proposed row)
         env:

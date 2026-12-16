@@ -1,0 +1,7 @@
+100x36   base     --vm-mtu 1386                  stalls  1/10 fullremove  0/10 corrupt  0/10: 3.190 3.842 3.171 3.107 2.384 3.354 3.440 0.137 2.667 3.928
+100x36   front    --vm-mtu 1386 --fix front      stalls  0/10 fullremove  0/10 corrupt  0/10: 3.190 3.842 3.171 3.107 3.406 3.354 3.440 2.586 2.667 3.928
+100x36   overlap  --vm-mtu 1386 --fix overlap    stalls  3/10 fullremove  0/10 corrupt  0/10: 4.288 2.452 4.982 4.318 4.403 2.165 4.433 0.137 4.303 1.934
+100x36   remove   --vm-mtu 1386 --fix remove     stalls  1/10 fullremove  0/10 corrupt  0/10: 3.190 3.842 3.171 3.107 2.384 3.354 3.440 0.137 2.667 3.928
+100x36   both     --vm-mtu 1386 --fix front,overlap stalls  0/10 fullremove  0/10 corrupt  0/10: 4.288 4.444 5.067 4.318 4.403 3.954 4.433 4.352 4.303 5.167
+100x36   all3     --vm-mtu 1386 --fix front,overlap,remove stalls  0/10 fullremove  0/10 corrupt  0/10: 4.288 4.444 5.067 4.318 4.403 3.954 4.433 4.352 4.303 5.167
+100x36   rx014    --vm-mtu 1386 --receiver 014   stalls  0/10 fullremove  0/10 corrupt  0/10: 5.968 5.363 5.510 5.434 5.825 6.166 5.308 6.459 6.276 5.605

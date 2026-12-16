@@ -82,6 +82,12 @@ enum Cmd {
         /// Refuse streams of any other node.
         #[arg(long, value_name = "NODE_ID")]
         accept_from: Option<golem_p2p::NodeId>,
+        /// The Unix socket of a kernel agent, for runs of the router
+        /// carrier whose listener runs the kernel's TCP
+        /// (`node.1.tcp.stack = "kernel"`; a Linux build with the `kernel`
+        /// feature).
+        #[arg(long, value_name = "SOCKET")]
+        kernel_agent: Option<PathBuf>,
     },
     /// Write a new secret identity key (hex, for `--key`) to a file that
     /// does not exist yet, and print its node ID.
@@ -372,7 +378,18 @@ async fn run(cmd: Cmd) -> anyhow::Result<bool> {
             record_file,
             runs,
             accept_from,
-        } => node::listen(&node, duration, record_file, runs, accept_from).await,
+            kernel_agent,
+        } => {
+            node::listen(
+                &node,
+                duration,
+                record_file,
+                runs,
+                accept_from,
+                kernel_agent,
+            )
+            .await
+        }
         Cmd::Keygen { out } => {
             println!("{}", node::keygen(&out)?);
             Ok(true)

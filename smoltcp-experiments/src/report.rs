@@ -43,6 +43,10 @@ pub struct ConnSide {
     /// the stack stopped).
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub per_second: Vec<u64>,
+    /// The router carrier's kernel node (`node.1.tcp.stack = "kernel"`):
+    /// the kernel's own view of the connection (TCP_INFO).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<crate::kernel::KernelTcp>,
 }
 
 /// Least time between two `progress` samples, seconds.
@@ -365,6 +369,12 @@ pub fn report(
             "sender_tcp": s.and_then(|c| c.tcp.clone()),
             "receiver_tcp": r.and_then(|c| c.tcp.clone()),
         }));
+        // A kernel end's own counters (the router carrier's listener).
+        for (k, c) in [("sender_kernel", s), ("receiver_kernel", r)] {
+            if let Some(t) = c.and_then(|c| c.kernel.as_ref()) {
+                extra.insert(k.into(), json!(t));
+            }
+        }
         if let Some(o) = conns.last_mut().and_then(Value::as_object_mut) {
             o.extend(extra);
         }

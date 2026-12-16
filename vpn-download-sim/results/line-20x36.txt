@@ -1,0 +1,14 @@
+20x36    base     --vm-mtu 1220                  stalls  2/10 fullremove  0/10 corrupt  0/10: 0.010 0.852 0.868 0.320 0.446 0.543 0.316 0.429 0.013 0.584
+20x36    front    --vm-mtu 1220 --fix front      stalls  1/10 fullremove  0/10 corrupt  0/10: 0.013 0.548 0.875 0.320 0.446 0.543 0.318 0.429 0.013 0.584
+20x36    overlap  --vm-mtu 1220 --fix overlap    stalls  9/10 fullremove  0/10 corrupt  0/10: 0.010 0.021 0.059 0.030 0.020 0.020 0.039 0.020 0.243 0.061
+20x36    remove   --vm-mtu 1220 --fix remove     stalls  2/10 fullremove  0/10 corrupt  0/10: 0.010 0.852 0.868 0.320 0.446 0.543 0.316 0.429 0.013 0.584
+20x36    both     --vm-mtu 1220 --fix front,overlap stalls  0/10 fullremove  0/10 corrupt  0/10: 0.267 0.424 0.296 0.269 0.388 0.402 0.293 0.262 0.298 0.597
+20x36    all3     --vm-mtu 1220 --fix front,overlap,remove stalls  0/10 fullremove  0/10 corrupt  0/10: 0.267 0.424 0.296 0.269 0.388 0.402 0.293 0.262 0.298 0.597
+20x36    rx014    --vm-mtu 1220 --receiver 014   stalls  0/10 fullremove  0/10 corrupt  0/10: 1.044 0.995 1.044 0.918 0.920 1.049 1.044 0.903 1.044 1.044
+20x36    base     --vm-mtu 1220 --req-mtu 1220   stalls  0/10 fullremove  0/10 corrupt  0/10: 0.895 0.895 0.895 0.895 0.895 0.895 0.895 0.895 1.188 0.895
+20x36    front    --vm-mtu 1220 --req-mtu 1220 --fix front stalls  0/10 fullremove  0/10 corrupt  0/10: 0.895 0.895 0.895 0.895 0.895 0.895 0.895 0.895 1.188 0.895
+20x36    overlap  --vm-mtu 1220 --req-mtu 1220 --fix overlap stalls 10/10 fullremove  0/10 corrupt  0/10: 0.057 0.057 0.057 0.057 0.057 0.057 0.057 0.057 0.057 0.057
+20x36    remove   --vm-mtu 1220 --req-mtu 1220 --fix remove stalls  0/10 fullremove  0/10 corrupt  0/10: 0.895 0.895 0.895 0.895 0.895 0.895 0.895 0.895 1.188 0.895
+20x36    both     --vm-mtu 1220 --req-mtu 1220 --fix front,overlap stalls  0/10 fullremove  0/10 corrupt  0/10: 0.437 0.641 0.275 0.548 0.667 0.273 0.596 0.555 0.644 0.555
+20x36    all3     --vm-mtu 1220 --req-mtu 1220 --fix front,overlap,remove stalls  0/10 fullremove  0/10 corrupt  0/10: 0.437 0.641 0.275 0.548 0.667 0.273 0.596 0.555 0.644 0.555
+20x36    rx014    --vm-mtu 1220 --req-mtu 1220 --receiver 014 stalls  0/10 fullremove  0/10 corrupt  0/10: 1.212 1.199 1.020 1.187 0.936 1.146 1.075 1.174 1.075 1.277

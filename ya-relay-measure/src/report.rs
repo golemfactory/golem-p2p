@@ -39,6 +39,10 @@ pub struct ConnSide {
     pub per_second: Vec<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tcp: Option<Value>,
+    /// `--vm kernel`, the VM's side: the kernel's own view of the
+    /// connection (TCP_INFO, from the VM's agent).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kernel: Option<Value>,
 }
 
 /// Least time between two `progress` samples, seconds.

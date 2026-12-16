@@ -1,0 +1,14 @@
+500x36   base     --vm-mtu 1220                  stalls  0/10 fullremove  0/10 corrupt  0/10: 19.281 19.276 19.283 19.276 19.282 19.276 19.285 19.280 19.275 19.270
+500x36   front    --vm-mtu 1220 --fix front      stalls  0/10 fullremove  0/10 corrupt  0/10: 19.281 19.276 19.283 19.276 19.282 19.276 19.285 19.280 19.275 19.270
+500x36   overlap  --vm-mtu 1220 --fix overlap    stalls  0/10 fullremove  0/10 corrupt  0/10: 19.281 19.276 19.283 19.276 19.282 19.276 19.285 19.280 19.275 19.270
+500x36   remove   --vm-mtu 1220 --fix remove     stalls  0/10 fullremove  0/10 corrupt  0/10: 19.281 19.276 19.283 19.276 19.282 19.276 19.285 19.280 19.275 19.270
+500x36   both     --vm-mtu 1220 --fix front,overlap stalls  0/10 fullremove  0/10 corrupt  0/10: 19.281 19.276 19.283 19.276 19.282 19.276 19.285 19.280 19.275 19.270
+500x36   all3     --vm-mtu 1220 --fix front,overlap,remove stalls  0/10 fullremove  0/10 corrupt  0/10: 19.281 19.276 19.283 19.276 19.282 19.276 19.285 19.280 19.275 19.270
+500x36   rx014    --vm-mtu 1220 --receiver 014   stalls  0/10 fullremove  0/10 corrupt  0/10: 19.943 19.328 20.278 30.395 30.473 30.445 20.040 30.558 30.075 30.068
+500x36   base     --vm-mtu 1220 --req-mtu 1220   stalls  0/10 fullremove  0/10 corrupt  0/10: 21.941 21.942 21.953 21.943 21.941 21.944 21.944 21.949 21.939 21.937
+500x36   front    --vm-mtu 1220 --req-mtu 1220 --fix front stalls  0/10 fullremove  0/10 corrupt  0/10: 21.941 21.942 21.953 21.943 21.941 21.944 21.944 21.949 21.939 21.937
+500x36   overlap  --vm-mtu 1220 --req-mtu 1220 --fix overlap stalls  0/10 fullremove  0/10 corrupt  0/10: 21.941 21.942 21.953 21.943 21.941 21.944 21.944 21.949 21.939 21.937
+500x36   remove   --vm-mtu 1220 --req-mtu 1220 --fix remove stalls  0/10 fullremove  0/10 corrupt  0/10: 21.941 21.942 21.953 21.943 21.941 21.944 21.944 21.949 21.939 21.937
+500x36   both     --vm-mtu 1220 --req-mtu 1220 --fix front,overlap stalls  0/10 fullremove  0/10 corrupt  0/10: 21.941 21.942 21.953 21.943 21.941 21.944 21.944 21.949 21.939 21.937
+500x36   all3     --vm-mtu 1220 --req-mtu 1220 --fix front,overlap,remove stalls  0/10 fullremove  0/10 corrupt  0/10: 21.941 21.942 21.953 21.943 21.941 21.944 21.944 21.949 21.939 21.937
+500x36   rx014    --vm-mtu 1220 --req-mtu 1220 --receiver 014 stalls  0/10 fullremove  0/10 corrupt  0/10: 27.084 26.705 27.716 26.694 27.033 26.707 26.706 26.677 26.668 27.061

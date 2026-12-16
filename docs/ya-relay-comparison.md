@@ -7,11 +7,12 @@ machine over loopback; parallel TCP connections of yagna's VPN inside one
 direct connection, old and new (section 11); and both on the same shaped
 network (section 10: two full runs, the second with a real VM's frames in
 every VPN row; the first run's old VPN rows stand for paths with a smaller
-MTU). Every statement is marked *source* (read from the code at the
-revisions below, with file and line), *measured* (the runs of sections 9,
-10 and 11), *simulated* (section 10.2: the old stack's own code on a
-simulated line, in a program that is not part of this repository) or
-*inferred* (explained from the code, not tested by a run of its own).
+MTU; in both the VM was a stand-in, and Linux as the VM is built, its
+runs pending). Every statement is marked *source* (read from the code at
+the revisions below, with file and line), *measured* (the runs of
+sections 9, 10 and 11), *simulated* (section 10.2: the old stack's own
+code on a simulated line, `vpn-download-sim/`) or *inferred* (explained
+from the code, not tested by a run of its own).
 
 Revisions:
 
@@ -128,11 +129,11 @@ a round trip of 36 ms; * marks runs that do not count (a thread above
   corrupts the set. A simulation of the line with that code stalls as CI
   did, and with the three fixes the same sender never stalls (none of 130
   runs, against 21 of 130). How often a real VM's TCP sets them off is not
-  measured: the stand-in's sender (no SACK, go-back-N, a segment of
+  measured yet: the stand-in's sender (no SACK, go-back-N, a segment of
   166 bytes after each timeout) makes it likelier. So the old download
   rows are a finding about the old stack, not figures for yagna's
-  downloads; the kernel's TCP as the VM (section 10, proposal) would
-  measure those.
+  downloads; the kernel's TCP as the VM (section 10, built, its runs
+  pending) measures those.
 * **golem-p2p's downloads** have the same stand-in as sender. With one
   connection at 100 × 36 shipped gets 8.31 MiB/s and proposed 3.1:
   shipped's stream-drop queue in front of QUIC hides the line's queue from
@@ -703,11 +704,12 @@ in the first; the first run's other bulk cells stand (10.3, 10.4), and
 its fragmenting rows are compared with the second run's `old-frag`
 (10.1). Direct paths only: no relay carries data.
 
-**Network** (one runner, four namespaces, all addresses private to it):
+**Network** (one runner, five namespaces, all addresses private to it):
 
     dialer (requestor)  10.81.1.2 --- veth ---+
-    listener (VM)       10.81.2.2 --- veth ---+-- router (forwards, shapes)
+    listener (VM side)  10.81.2.2 --- veth ---+-- router (forwards, shapes)
     ya-relay server     10.81.3.2 --- veth ---+
+    VM (Linux's TCP)    a TAP device, which the listener reads and writes
 
 * All shaping is in the router, on its link towards the receiving node:
   netem (half the cell's round trip and the cell's loss; its limit of
@@ -889,13 +891,14 @@ long it waited; its time-outs are its own.
   (each pair its own processes, all through the same bottleneck).
 * `vpn`: N TCP connections inside one direct connection, as in section 11:
   rows `old`, `shipped` and `proposed` (and on request `old-tx`, `old-udp`,
-  `old-log` and `old-frag`), upload and download, every row's VM with the
-  interface of a real VM (IP MTU 1220). The proposed row's budget per
-  pair is the path's bytes (rate times round trip, plus the queue: two
-  bandwidth-delay products); `old-tx` raises the old stack's send buffer
-  to one; `old-frag` gives the VM the requestor's MTU, 1386, as the first
-  full run had it, so that full frames are split into IP fragments
-  (section 11.8).
+  `old-log`), upload and download, the VM Linux with the interface of a
+  real VM (IP MTU 1220, below); on request the same with the VM stand-in
+  (`old-standin`, `shipped-standin`, `proposed-standin`, at 1220 too, and
+  `old-frag`). The proposed row's budget per pair is the path's bytes
+  (rate times round trip, plus the queue: two bandwidth-delay products);
+  `old-tx` raises the old stack's send buffer to one; `old-frag` gives
+  the stand-in the requestor's MTU, 1386, as the first full run had it,
+  so that full frames are split into IP fragments (section 11.8).
 
 Preset `first`:
 
@@ -917,24 +920,28 @@ once. At 100 Mbit/s and 36 ms the line and the queue hold about 880 KiB:
 five windows (640 KiB) fit, twenty (2.5 MiB) do not; the sweep there
 has 1, 2, 5, 10 and 20 connections, and every run keeps each
 connection's bytes per second. Preset `smoke` (5 s per run, one run
-each) covers four networks: the bulk cell at 100 Mbit/s and 36 ms with
-and without loss, the VPN there with 5 and 10 connections in rows `old`,
-`old-frag`, `shipped` and `proposed`, the VPN with 20 connections at
-20 Mbit/s and 36 ms, and the bulk cell at 500 Mbit/s and 150 ms, whose
-check failed in the first run. Preset `second` follows the first run:
-every VPN cell of `first` again, `old-frag` beside the other rows at
-100 Mbit/s and 36 ms with and without loss, and the bulk cells of the
-five networks whose check failed (above); 492 runs in 10 jobs. Other
-cells, e.g. the raised send buffers or four node pairs, go in the
-`cells` input:
+each) covers five networks: the bulk cell at 100 Mbit/s and 36 ms with
+and without loss, the VPN there with 1 and 10 connections in every row
+(Linux's and the stand-in's), the VPN with 20 connections at 20 and at
+500 Mbit/s and 36 ms in the rows with Linux, and the bulk cell at
+500 Mbit/s and 150 ms, whose check failed in the first run. Preset
+`second` follows the first run: every VPN cell of `first` again,
+`old-frag` beside the other rows at 100 Mbit/s and 36 ms with and
+without loss, and the bulk cells of the five networks whose check
+failed (above); 492 runs in 10 jobs. `first` and `second` had the
+stand-in, and their presets name its rows. Preset `third`: `second`'s
+VPN cells with Linux as the VM, and the stand-in's three rows beside
+them at 100 Mbit/s and 36 ms with 1, 5 and 20 connections, on the same
+runner (468 runs in 7 jobs). Other cells, e.g. the raised send buffers
+or four node pairs, go in the `cells` input:
 `bulk@100mbit/36ms/0%@4@transfer,transfer-tx,stream` or
 `vpn@100mbit/90ms/0%@1,5,20@old,old-tx`.
 
 **Order.** The cells on one network run in one job on one runner, one run
 at a time, interleaved: each of the three repetitions goes through every
 row of every cell before the next, uploads before downloads and, for each
-number of connections, the rows in the order old, `old-frag`, shipped,
-proposed. Nothing is compared across runners. A run of `old-frag` ends
+number of connections, the rows in the order the cell names them. Nothing
+is compared across runners. A run of `old-frag` ends
 only when neither node holds a fragment (the second run's finding,
 above).
 
@@ -960,10 +967,12 @@ with the reason, and keeps them in the tables):
    beside it); the router's filters were there and
    counted no packet longer than the MTU; and nothing was dropped outside
    the shaping (the veths' transmit drops, and the kernel's input queues
-   of `/proc/net/softnet_stat`, which count the whole runner). Drops at the
-   tbf queue are part of the result and reported;
+   of `/proc/net/softnet_stat`, which count the whole runner), nor, in a
+   row with Linux as the VM, by the VM's device (its drops either way
+   during the run, as the agent counts them) or on the way into it.
+   Drops at the tbf queue are part of the result and reported;
 4. no process's busiest thread used more than 0.9 of a core (otherwise it
-   measures the runner, not the network);
+   measures the runner, not the network), the VM's agent included;
 5. the runs of a row are within 20 % of their median in steady rate; if
    not, the row runs once more and the summary says so.
 
@@ -976,7 +985,16 @@ outside the shaping; per VPN row both nodes' IP reassembly (datagrams
 put together, reassemblies that failed other than by time-out, and those
 that timed out); and the packet sizes: the share of each sender's
 packets that left its stack in batches (over 1514, 3000 and 10000
-bytes), and the router's count, which must be 0. Every run keeps its
+bytes), and the router's count, which must be 0. Per VPN row with Linux
+as the VM, its kernel: the congestion control, how many connections
+agreed on SACK, and per run the namespace's counters of retransmitted
+segments, timeouts (and the most of one connection), tail loss probes,
+recoveries with SACK and without, spurious timeouts, SACK reneging and
+SACK blocks discarded (a receiver that takes back or garbles what it
+acknowledged), D-SACKs, segments queued out of order and dropped on
+receipt, the device's drops and the agent's busiest thread; every run
+keeps the agent's whole record. For a download whose sender is Linux,
+the timeouts of the cost table are the kernel's. Every run keeps its
 processes' standard error, its command lines and the network's counters
 before and after it, as read and as tc printed them; every job keeps the
 addresses, routes, qdiscs and offloads as `up` left them and at the end,
@@ -985,14 +1003,15 @@ and the runner's CPU model, core count, kernel, socket buffer limits,
 reassembly limits and kernel TCP's window limits.
 
 **Workflow**: started by hand (`workflow_dispatch`) with `preset`
-(`smoke`, `first` or `none`), `cells` and `socket_buffers`. A plan job
-lists the jobs; a build job builds `ya-relay-measure` with the toolchain
-its `rust-toolchain.toml` pins and `smoltcp-experiments` twice with
-golem-p2p's (as `Cargo.lock` pins it, for the shipped row and the bulk
-cells; with `build-measurement.sh`, for the proposed row), with cargo's
-cache; one measuring job per network; a merge job puts every job's
-results into one table (the job summary and an artifact, with the raw
-`results.jsonl`).
+(`smoke`, `first`, `second`, `third` or `none`), `cells` and
+`socket_buffers`. A plan job lists the jobs; a build job builds
+`ya-relay-measure` with the toolchain its `rust-toolchain.toml` pins and
+`smoltcp-experiments` twice with golem-p2p's, both with the `kernel`
+feature (as `Cargo.lock` pins it, for the shipped row, the bulk cells
+and the VM's agent; with `build-measurement.sh`, for the proposed row),
+with cargo's cache; one measuring job per network; a merge job puts
+every job's results into one table (the job summary and an artifact,
+with the raw `results.jsonl`).
 
 **Cost**: the first full run's 512 runs took 292 runner minutes in 11 jobs
 (estimated: 290), its longest job (100 Mbit/s, 36 ms, 99 runs) 55 minutes of
@@ -1003,8 +1022,12 @@ minutes, at most about 410 if rule 5 adds a run to every row, plus the
 build (8.5 minutes without cargo's cache); a download with 20 connections
 under loss may take up to three minutes more per run. With the wait after
 each `old-frag` run (up to 32 s, above), `second` is estimated at about 348
-runner minutes (at most 454), its longest job at 90; `smoke` at 20.
-Standard GitHub-hosted runners are not billed for a public repository.
+runner minutes (at most 454), its longest job at 90. `third` is estimated
+at about 300 runner minutes (at most 393), its longest job (100 Mbit/s,
+36 ms, 144 runs) at 88 (at most 116); `smoke` at 28 (at most 41). The
+estimates take a run of Linux as the VM to last as long as the
+stand-in's (inferred). Standard GitHub-hosted runners are not billed for
+a public repository.
 
 **Changed from the proposal of phase 1**: direct paths only (no NAT
 namespaces, no relayed cells and no iroh-relay; `ya-relay-measure nat`
@@ -1019,65 +1042,108 @@ links, none on the nodes' (above). That run also corrected this
 section's earlier claim, inferred from the source, that with checksum
 offload off the kernel refuses QUIC's batches.
 
-**Not built: the kernel's TCP as the VM** (proposal). In the VPN cells
-the VM is a stand-in, smoltcp 0.14 with Cubic (section 11.2), not Linux,
-and in downloads its sender decides much of the result (10.2). A real VM
-runs Linux behind an Ethernet interface with an IP MTU of 1220 (11.1).
-The runner can host that for all three rows:
+**The kernel's TCP as the VM** (built; its runs pending). In `first` and
+`second` the VM of the VPN cells was a stand-in, smoltcp 0.14 with Cubic
+in the listener's process (section 11.2), not Linux, and in downloads its
+sender decides much of the result (10.2). Now rows `old`, `old-tx`,
+`old-udp`, `old-log`, `shipped` and `proposed` have Linux as the VM; the
+stand-in stays as rows `old-standin`, `shipped-standin` and
+`proposed-standin`, and in `old-frag`, whose VM has the requestor's MTU
+(1386), which the VM's device (1220) cannot carry. The tables of 10.1 to
+10.4 and of the summary are the stand-in's: the rows they call old,
+shipped and proposed are now named `old-standin`, `shipped-standin` and
+`proposed-standin`, and presets `first` and `second` run them under those
+names. As built (source, unless marked):
 
-* *The VM.* `netns.sh up` makes a fifth namespace, the VM's, with a TAP
-  device owned by the runner's user: IP MTU 1220, the VM's VPN address,
-  every offload off, IPv6 off (no neighbour discovery or router
-  solicitations through the VPN). Address resolution goes through the
-  VPN as the stand-in's does now, or a static entry for the requestor's
-  address keeps it out of the runs. The namespace's TCP keeps Linux's
-  defaults (Cubic, SACK, RACK, tail loss probes, buffer autotuning),
-  recorded with the job's environment. For the proposed row the VM's
-  route advertises an MSS of 1121 (`advmss`), what yagna's branch clamps
-  every SYN to (11.2), since the measuring carrier does not clamp.
-* *Who holds the device.* The agent of `smoltcp-experiments`' kernel node
-  (`docs/kernel-tcp-over-quic.md`, section 2) runs in the VM's namespace
-  as the runner's user. For each run it opens the run's sockets there,
-  attaches to the device and passes the descriptor (`SCM_RIGHTS`, over a
-  Unix socket) to the listener's process, which stays in the listener's
-  namespace with its UDP or QUIC socket. The agent runs the workload,
-  reports each connection's bytes every 10 ms (the per-second figures)
-  and Linux's own counters (TCP_INFO: retransmissions, timeouts, window,
-  round trip).
-* *`ya-relay-measure`*: a listener option, say `--vm kernel`, that puts
-  the device where the stand-in is (`src/vpn.rs`, `Vm`): frames that
-  arrive through the VPN path are written into it, frames read from it
-  leave as the stand-in's do. It needs a client of the agent's socket,
-  the sniffer in a mode that counts and does not classify (its
-  classification follows smoltcp's rules) and the per-second figures
-  from the agent. About a day and a half.
-* *`smoltcp-experiments`*: its kernel node runs in `sim` on a TUN device;
-  `listen`, the router carrier's far end, gets the same node, and the
-  node a TAP mode (the 14-byte Ethernet header taken off on reading and
-  put on on writing), so that one device serves the three rows. About a
-  day.
-* *The harness*: a VM setting per cell (say
-  `vpn@100mbit/36ms/0%@1,5,20@old,shipped,proposed@kernel`), the agent
-  started and stopped by `netns.sh`, the agent's figures in each run's
-  report and the summary, and the device's drops (`tx_dropped`) and its
-  queue's with the network's counters. Half a day, and a first CI run to
-  debug (half a day to a day): the measuring machine of sections 9
-  and 11 cannot make namespaces.
+* *The VM.* `netns.sh up` makes a fifth namespace, `rc-v`, with no link
+  to the others and a TAP device, `vm0`, owned by the runner's user: IP
+  MTU 1220, a queue (`txqueuelen`) of 10 000 frames, the VM's address in
+  both tools (192.168.8.2/24 for `ya-relay-measure`, 10.99.0.2/16 for
+  node 1 of `smoltcp-experiments`' router scenario), every offload off
+  (`up` fails if GSO, TSO or GRO stays on) and IPv6 off. Its TCP keeps
+  Linux's defaults (Cubic, SACK, RACK, tail loss probes, buffer
+  autotuning, Nagle on) but one: it keeps no metrics between connections
+  (`net.ipv4.tcp_no_metrics_save = 1`), so that a run does not start with
+  the slow-start threshold and round trip that the run before left for
+  the same address. The job's environment records the namespace's
+  settings, and every run the agent's reading of them. Address
+  resolution goes through the VPN, as for a real VM: in the old rows the
+  requestor's stack answers (its Ethernet address follows from its IP
+  address, as in yagna), in golem-p2p's rows the listener does.
+* *Who holds the device.* The agent of `smoltcp-experiments`' kernel
+  node (`docs/kernel-tcp-over-quic.md`, section 2), from the shipped
+  build (the build job now gives both builds the `kernel` feature).
+  `relay_compare.py` starts it in `rc-v` for each job that has such a
+  row, as the runner's user through the helper of `netns.sh`, and stops
+  it by its PID. For each run the listener, which stays in `rc-l` with
+  its UDP or QUIC socket, hands the agent the run's plan over a Unix
+  socket; the agent opens the run's listening sockets and the device and
+  passes the device's descriptor (`SCM_RIGHTS`). The listener writes into
+  the device what reaches the VM through the VPN and sends what it reads
+  from it, the 14-byte Ethernet header included. The agent's sockets do
+  what the stand-in's application did: the same amounts each way, each
+  connection's bytes every 10 ms (the per-second figures and the gaps),
+  and at the end each connection's `TCP_INFO` (SACK agreed,
+  retransmissions, timeouts, round trip, window). With them the agent
+  reports the run's change of the namespace's counters (what `nstat`
+  shows), of the device's (`tx_dropped`, `rx_dropped`) and of its queue
+  discipline's, the namespace's TCP settings and its own threads' CPU.
+* *`ya-relay-measure`*: `dial --vm kernel`, `listen --vm-agent SOCKET`
+  (`src/vmkernel.rs`). The requestor's stack picks its own client ports,
+  so each of the agent's connections takes the next connection on its
+  port (`accept_any`) and reports the client's port. The sniffer counts
+  the VM's packets as before but, for Linux, classifies no
+  retransmission as fast or as a timeout; the kernel's own counters say
+  that.
+* *`smoltcp-experiments`*: `listen --kernel-agent SOCKET` and
+  `node.1.tcp.stack = "kernel"` in the router scenario (node 0, the
+  requestor, cannot be a kernel); the kernel node has a TAP mode, in
+  which it puts on and takes off the Ethernet header and answers the
+  VM's address resolution. Both ends draw the client ports from the
+  run's seed, so the agent knows them. The proposed row's interfaces have
+  the datagram's MTU, 1161 bytes, below the device's: the agent clamps
+  its sockets' MSS to 1121 (`TCP_MAXSEG` on the listening socket, which
+  the accepted connections inherit and their SYN-ACK advertises), what
+  yagna's branch clamps every SYN to (11.2). This replaces the route's
+  `advmss` of the proposal and needs no root for each run (inferred:
+  the same SYN-ACK).
+* *The harness.* A cell's rows choose the VM (`vpn@...@old,old-standin`),
+  the summary has a table of the VM's kernel per row (below), and the
+  device's drops make a run not count (rule 3, below).
 
-Runner time: as now if the kernel replaces the stand-in (`second`'s VPN
-cells took 312 minutes of runs); half again if both run, e.g. with the
-kernel at 20 × 36, 100 × 36, 100 × 150 and 100 × 36 with 0.1 % loss.
-Risks (inferred): what the kernel does for the VM's interface runs in
-the thread that writes into the device, the listener's, so rule 4 may
-mark more runs at 500 Mbit/s; the runner's kernel (Linux 7.0) is not the
-VM's, and recovery details differ between versions; the path through the
-VM runtime (QEMU's socket backend and the runtime's own queue) stays
-unmodelled; the device's queue (`txqueuelen`) can drop when the listener
-reads it too slowly, a loss a real VM has elsewhere if at all; and the
-agent's sockets replace an application, as the stand-in's loop does now.
-What it would add: Linux's SACK, RACK and tail loss probes as the sender
-of downloads, which decides whether the old receiver's defects (10.2)
-matter for yagna, and Linux as the receiver of uploads.
+Not covered by a run yet: everything above that needs the namespaces.
+This machine cannot make them, so the smoke run is the first test of the
+device, the agent in its namespace and Linux's part. On loopback
+(`RC_LOOPBACK=1`), `ya-relay-measure fake-vm-agent` stands in for the
+agent: it speaks the agent's protocol and passes one end of a socket pair
+(a frame per datagram) instead of the device, with the smoltcp stand-in
+on the other end instead of Linux. That runs every row end to end
+through the real listeners, their framing and address resolution, the
+descriptor's passing and the harness (measured: every row of the cell
+complete); its figures measure nothing.
+
+Risks (inferred unless marked): Linux handles a frame written into a TAP
+device in the writer's thread (source: `drivers/net/tun.c`,
+`tun_get_user`), so the VM's TCP receives in the listener's thread, where
+the stand-in's smoltcp ran, and much of its sending happens there too,
+where an arriving ACK opens its window. Whether that marks more runs
+under rule 4 than the stand-in did (22 in the first run, all at
+500 Mbit/s) is for the smoke run to show; the agent's threads are under
+rule 4 as well, and the summary has both. A TAP device never stops
+its queue and frees every frame from its socket when it takes it, so
+neither the queue discipline nor TCP Small Queues hold the VM's TCP back
+(`docs/kernel-tcp-over-quic.md`, section 6); a real VM's frames wait in
+the VM runtime's queue, which has no limit (that document, section 12),
+and the queue of 10 000 frames stands for it. When it is full, as when
+golem-p2p's listener stops reading while its carrier is full, the
+device drops: a loss a real VM would not have there, so such a run does
+not count. The runner's kernel (Linux 7.0) is not the VM's, and recovery
+details differ between versions; the path through the VM runtime stays
+unmodelled; and the agent's sockets replace an application, as the
+stand-in's loop did. What it adds: Linux's SACK, RACK and tail loss
+probes as the sender of downloads, which decides whether the old
+receiver's defects (10.2) matter for yagna, and Linux as the receiver
+of uploads.
 
 **Tested so far**: two smoke runs and two full runs of the workflow,
 which ran every part (the namespaces, the offloads, the counting filters,
@@ -1092,7 +1158,9 @@ interface (no old run made a fragment, every `old-frag` run did) and
 `run.grace` (every run complete). The wait after `old-frag` runs has run
 only on loopback, where there are no fragments to wait for, and its
 waiting and its limit with counters made up for the test; the next run
-with the row is its test on a runner.
+with the row is its test on a runner. Linux as the VM has run only on
+loopback, with the agent's stand-in (above): the VM's namespace, its
+device and the agent there have not run yet.
 
 **What it leaves out**: yagna itself above the libraries (GSB, the
 websocket of the VPN, the exe unit), relayed paths, NATs and real paths,
@@ -1102,18 +1170,21 @@ more than one pair per network except in the free-form cells, and IPv6.
 
 Measured: the second run, the check valid on every network, 30 s per
 run, medians of 3 runs (4 where rule 5 added one) with the range where
-the runs differ by more than 5 %. A line written `100 × 36` is 100 Mbit/s
-with a round trip of 36 ms and no loss. The total is what the receiving
-application got in 30 s; the slowest connection is its share; the
-longest gap is the longest time any one connection got nothing; silent
-in the second half counts the connections that got nothing in seconds 15
-to 30. Every row's VM has a real VM's interface (IP MTU 1220) except
-`old-frag`'s (IP MTU 1386, the first run's: its full frames are two IP
-fragments each; 11.8), run at 100 × 36 only. A full frame of the old
-stack carries 1180 bytes of TCP payload in 1495 bytes on the wire, so the
-old row can carry at most 78.9 % of a line: 1.88, 9.41 and 47.0 MiB/s at
-20, 100 and 500 Mbit/s; `old-frag`'s frames 79.4 % (inferred from the
-frame sizes, section 11.1).
+the runs differ by more than 5 %. The VM was the stand-in: the rows
+called old, shipped and proposed here and in 10.2 to 10.4 are now named
+`old-standin`, `shipped-standin` and `proposed-standin` (section 10). A
+line written `100 × 36` is 100 Mbit/s with a round trip of 36 ms and no
+loss. The total is what the receiving application got in 30 s; the
+slowest connection is its share; the longest gap is the longest time any
+one connection got nothing; silent in the second half counts the
+connections that got nothing in seconds 15 to 30. Every row's VM has a
+real VM's interface (IP MTU 1220) except `old-frag`'s (IP MTU 1386, the
+first run's: its full frames are two IP fragments each; 11.8), run at
+100 × 36 only. A full frame of the old stack carries 1180 bytes of TCP
+payload in 1495 bytes on the wire, so the old row can carry at most
+78.9 % of a line: 1.88, 9.41 and 47.0 MiB/s at 20, 100 and 500 Mbit/s;
+`old-frag`'s frames 79.4 % (inferred from the frame sizes, section
+11.1).
 
 | line | N | row | total MiB/s | slowest connection | longest gap s | silent in 2nd half | runs |
 |---|---|---|---|---|---|---|---|
@@ -1230,7 +1301,8 @@ frame sizes, section 11.1).
 
 ### 10.2 VPN downloads
 
-Measured as in 10.1. The VM's sender is the stand-in in every row
+Measured as in 10.1 (the rows now named `-standin`, section 10). The
+VM's sender is the stand-in in every row
 (smoltcp 0.14 with Cubic, 11.2), so these rows measure each requestor's
 stack and carrier behind that sender. golem-p2p's rows:
 
@@ -1378,16 +1450,21 @@ they show:
   same, and nothing moves again. Defect 2 refuses resends that do not
   line up with what the receiver has; defect 3 ends the runs at 150 ms,
   where data fills the window of 4 MiB to its end.
-* **The simulation** (simulated). The old requestor's TCP, built from
-  the same `ya-smoltcp` 0.1.0 source with its settings (11.1), and the
-  stand-in (smoltcp 0.14 as pinned, Cubic) in one process, on a simulated
-  line with the shaped network's rate, delay and tbf queue and the two
-  nodes' processing time, jittered; 13 settings of ten seeds each: the
-  five lines without loss with one connection, each with the two ends'
-  MSS as in CI (1346 and 1180) and with both at 1180, and at 100 × 36
-  both at 1346 and 5 connections, at 100 × 90 5 connections. With the
-  code as it is, 21 of the 130 runs stalled (nothing in the second half)
-  at 20 × 36, 100 × 36, 100 × 90 and 100 × 150, and the stalled runs give
+* **The simulation** (simulated; `vpn-download-sim/`, which anyone can
+  build and run: its `README.md`, its sweep `sweep.sh`, the table in its
+  `RESULTS.md`). The old requestor's TCP, built from the same `ya-smoltcp`
+  0.1.0 source with its settings (11.1; fetched and patched by
+  `vendor/fetch.sh`, with each of the three fixes behind a switch, `--fix front,overlap,remove`), and the stand-in
+  (smoltcp 0.14 as pinned, Cubic) in one process, on a simulated line
+  with the shaped network's rate, delay and tbf queue and the two nodes'
+  processing time, jittered; 13 settings of ten seeds each: the five
+  lines without loss with one connection, each with the two ends' MSS as
+  in CI (1346 and 1180) and with both at 1180, and at 100 × 36 both at
+  1346 and 5 connections, at 100 × 90 5 connections. A run *stalled*
+  when its seconds 16 to 30 delivered less than 5 % of what its seconds
+  1 to 15 did; the stalled runs of the code as it is delivered at most
+  0.05 MiB in their second half. With the code as it is, 21 of the 130
+  runs stalled at 20 × 36, 100 × 36, 100 × 90 and 100 × 150, and they give
   CI's figures: 0.053 and 0.054 MiB/s at 100 × 36 (CI: 0.052 to 0.056),
   0.010 and 0.013 at 20 × 36 (0.0102), 0.215 at 100 × 150 (0.216). With
   all three fixes applied to the same code none of the 130 stalled, nor
@@ -1413,8 +1490,8 @@ they show:
   block), but after a timeout it too resends one segment from the first
   hole, which defect 1 drops while the assembler is full (inferred). So
   the defects are the old stack's, and whether and how often they stall
-  a real VM's downloads is not measured: the kernel's TCP as the VM
-  (proposal, section 10) would measure it.
+  a real VM's downloads is not measured yet: the rows with Linux as the
+  VM (section 10, built, their runs pending) measure it.
 * **The shipped row** runs the same receiving code (`ya-smoltcp` 0.1.0)
   behind the same sender and did not stall in any run. Its losses are
   the stream-drop queue's at the VM's node, before QUIC, not the line's.
@@ -1577,9 +1654,9 @@ Downloads, golem-p2p's rows (the old rows are in 10.2's second table):
 
 ### 10.5 Pending
 
-* **The kernel's TCP as the VM** (proposal, above): the old row's
+* **The kernel's TCP as the VM** (built, above): the old row's
   downloads behind a real VM's sender, and every row with Linux at the
-  far end.
+  far end; preset `smoke` first, then `third`.
 * **`old-frag` with the wait for its fragments**: the second run's
   `old-frag` rows stand (only the counting of their time-outs moved to
   the next run); the next run with the row tests the wait on a runner.
@@ -1719,7 +1796,9 @@ old requestor (MSS 1346) it resends a segment of 1180 bytes and one of
 166 (section 10.2). In the proposed row's build it also has
 32 out-of-order ranges instead of 4. Until the figures
 below were taken again, the stand-in had the requestor's MTU, 1386
-(row old-frag keeps it).
+(row old-frag keeps it). The measurements of this section all have the
+stand-in (`ya-relay-measure`'s default, `--vm stand-in`); on the shaped
+network the VM can be Linux instead (`--vm kernel`, section 10).
 
 Two more rows of the old stack show the cause of what the first shows:
 **old-udp**, both nodes' UDP socket buffers raised to 4 MiB

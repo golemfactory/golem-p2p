@@ -9,7 +9,7 @@ Rows:
                  (ya-relay-stack at c92a75b, smoltcp 0.8.1, the settings
                  of yagna main) on the unreliable channel of a direct
                  ya-relay session, packets as yagna's net service sends
-                 them; the far end stands in for the VM.
+                 them.
   old-tx         the same with the requestor's TCP send buffer raised
                  (--old-tx-buffer; as shipped 128 KiB).
   old-udp        the same with both nodes' UDP socket buffers raised
@@ -17,12 +17,6 @@ Rows:
   old-log        old with ya-relay's warning for every packet above its
                  soft maximum written to the log, as yagna's default log
                  level (info) writes it; the other old rows drop them.
-  old-frag       old with the VM's interface at the requestor's IP MTU,
-                 1386 (--vm-mtu; the old row's VM in the first full run
-                 of the shaped network): full frames of 1400 bytes both
-                 ways, 1619 bytes of UDP payload, which IP splits into two
-                 fragments on a path with an MTU of 1500. Real VMs have
-                 1220.
   shipped        smoltcp-experiments, router carrier: the VPN as yagna's
                  golem-p2p branch ships it (stream-drop carrier, smoltcp
                  0.8.1, the 250 ms poll tick, a send budget of 512 KiB per
@@ -34,11 +28,32 @@ Rows:
                  control in TCP (QUIC's Cubic), a shared budget per pair
                  (--budget), smoltcp's own timers.
 
+The VM in these rows is Linux: the kernel's TCP of a network namespace
+of its own, behind a TAP device with the IP MTU of 1220 that
+ya-runtime-vm gives the VM's VPN interface (--vm-agent: the socket of
+`smoltcp-experiments kernel-agent`, which runs there; the listener
+writes the frames that reach the VM into the device and sends what it
+reads from it). The namespace keeps Linux's TCP defaults (Cubic, SACK,
+buffer autotuning, Nagle on); in the proposed row its sockets' MSS is
+1121, what yagna's branch clamps every SYN to.
+
+The rows with the VM stand-in instead, as the runs before had them:
+smoltcp 0.14.0 with Cubic, 4 MiB buffers, Nagle off, delayed ACK 40 ms,
+its own timers, in the listener's process:
+
+  old-standin, shipped-standin, proposed-standin
+                 old, shipped and proposed with the stand-in.
+  old-frag       old-standin with the VM's interface at the requestor's
+                 IP MTU, 1386 (--vm-mtu; the old row's VM in the first
+                 full run of the shaped network): full frames of 1400
+                 bytes both ways, 1619 bytes of UDP payload, which IP
+                 splits into two fragments on a path with an MTU of 1500.
+                 Real VMs have 1220; the TAP device has 1220, so this row
+                 has only the stand-in.
+
 In every row the dialer is the requestor (it connects) and the listener
-stands in for the VM: smoltcp 0.14.0 with Cubic, 4 MiB buffers, Nagle
-off, delayed ACK 40 ms, its own timers, and the IP MTU of 1220 that
-ya-runtime-vm gives the VM's VPN interface (old-frag: 1386); each end's
-segments fit the MSS the other advertises. Upload: the requestor sends.
+is the VM's side; each end's segments fit the MSS the other advertises.
+Upload: the requestor sends.
 
 Every run starts its processes fresh (for the old rows a ya-relay server
 too). Runs are interleaved: each repetition goes through all cells and
@@ -46,8 +61,9 @@ rows before the next one starts. A run that stalls or does not complete
 is kept and counted, never dropped.
 
     vpn_compare.py --ya-relay-measure BIN --shipped BIN --proposed BIN \\
-        --out DIR [--runs 3] [--duration 30s] [--conns 1,2,5,10,20] \\
-        [--directions upload,download] [--rows old,shipped,proposed]
+        --vm-agent SOCKET --out DIR [--runs 3] [--duration 30s] \\
+        [--conns 1,2,5,10,20] [--directions upload,download] \\
+        [--rows old,shipped,proposed]
 
 Results: DIR/results.jsonl (one line per run: the dialer's report and the
 driver's fields `row`, `direction_wanted`, `conns_wanted`, `index`) and
@@ -90,7 +106,20 @@ OLD_FRAG_VM_MTU = 1386
 ROUTER_GRACE = "300s"
 
 
-def shipped_sets():
+# The rows whose VM is the stand-in; the others have the kernel's TCP.
+STANDIN_ROWS = ("old-standin", "old-frag", "shipped-standin", "proposed-standin")
+
+
+def kernel_vm(row):
+    return row not in STANDIN_ROWS
+
+
+def base_row(row):
+    """The row's requestor: old, old-tx, ..., shipped or proposed."""
+    return "old" if row == "old-frag" else row.removesuffix("-standin")
+
+
+def shipped_sets(kernel=True):
     """The VPN of yagna's golem-p2p branch, and the VM beside it."""
     return [
         'carrier.kind="stream-drop"', "carrier.queue=1024p",
@@ -98,25 +127,37 @@ def shipped_sets():
         "tcp.nagle=false", "tcp.ack-delay=40ms", "tcp.poll-tick=250ms",
         'tcp.buffers="shared-send"', "tcp.budget=512KiB",
         "tcp.rx-buffer=4MiB",
-    ] + vm_sets() + run_sets()
+    ] + vm_sets(kernel) + run_sets()
 
 
-def proposed_sets(budget):
+def proposed_sets(budget, kernel=True):
     return [
         'carrier.kind="datagram"',
         "tcp.stack=0.14", "tcp.cc=none", "tcp.mtu=1386",
         "tcp.nagle=false", "tcp.ack-delay=40ms",
         "tcp.sack-recovery=true",
         'tcp.buffers="shared"', f"tcp.budget={budget}",
-    ] + vm_sets() + run_sets()
+    ] + vm_sets(kernel) + run_sets()
 
 
 def run_sets():
     return [f"run.grace={ROUTER_GRACE}"]
 
 
-def vm_sets():
-    """The VM stand-in (node 1, the listener), as in ya-relay-measure."""
+def vm_sets(kernel=True):
+    """The VM (node 1, the listener): the kernel's TCP behind the agent's
+    TAP device with the namespace's defaults (tcp.cc none: the
+    namespace's controller; Nagle on), or the stand-in as in
+    ya-relay-measure. The datagram carrier's interfaces have an MTU of
+    1161 (its floor), below the device's: the agent clamps its sockets'
+    MSS to 1121."""
+    if kernel:
+        return [
+            'node.1.tcp.stack="kernel"', "node.1.tcp.cc=none",
+            'node.1.tcp.buffers="own"', "node.1.tcp.nagle=true",
+            "node.1.tcp.poll-tick=off", "node.1.tcp.sack-recovery=false",
+            f"node.1.tcp.mtu={VM_IP_MTU}",
+        ]
     return [
         "node.1.tcp.stack=0.14", "node.1.tcp.cc=cubic",
         'node.1.tcp.buffers="own"', "node.1.tcp.buffer=4MiB",
@@ -193,19 +234,21 @@ def run_old(a, row, direction, conns, work):
         server.first_line()
         relay = ["--relay", f"udp://{srv}"]
         udp = ["--udp-buffer", a.old_udp_buffer] if row == "old-udp" else []
+        kernel = kernel_vm(row)
+        agent = ["--vm-agent", a.vm_agent] if kernel else []
         listener = Proc(
-            cmd(a, "listener", [B] + log + ["listen"] + relay + udp
+            cmd(a, "listener", [B] + log + ["listen"] + relay + udp + agent
                 + ["--bind", f"udp://{a.listener_ip}:0", "--runs", "1"]),
             work / "listener.out", work / "listener.log")
         started.append(listener)
         ready = listener.first_line()
-        extra = []
+        extra = ["--vm", "kernel" if kernel else "stand-in"]
         if row == "old-tx":
-            extra = ["--vpn-tx-buffer", a.old_tx_buffer]
+            extra += ["--vpn-tx-buffer", a.old_tx_buffer]
         if row == "old-udp":
-            extra = ["--udp-buffer", a.old_udp_buffer]
+            extra += ["--udp-buffer", a.old_udp_buffer]
         if row == "old-frag":
-            extra = ["--vm-mtu", str(OLD_FRAG_VM_MTU)]
+            extra += ["--vm-mtu", str(OLD_FRAG_VM_MTU)]
         dial = cmd(a, "dialer", [B] + log + ["dial"] + relay + [
             "--bind", f"udp://{a.dialer_ip}:0", "--to", ready["node_id"],
             "--channel", "vpn", "--connections", str(conns),
@@ -232,14 +275,19 @@ def shrink_log(path, keep=200):
 
 
 def run_new(a, row, direction, conns, work):
-    B = a.shipped if row == "shipped" else a.proposed
-    sets = shipped_sets() if row == "shipped" else proposed_sets(a.budget)
+    kernel = kernel_vm(row)
+    shipped = base_row(row) == "shipped"
+    B = a.shipped if shipped else a.proposed
+    sets = (shipped_sets(kernel) if shipped
+            else proposed_sets(a.budget, kernel))
+    agent = ["--kernel-agent", a.vm_agent] if kernel else []
     record = work / "listener.record"
     started = []
     try:
         listener = Proc(
             cmd(a, "listener", [B, "listen", "--bind", f"{a.listener_ip}:0",
-                                "--record-file", str(record), "--runs", "1"]),
+                                "--record-file", str(record), "--runs", "1"]
+                + agent),
             work / "listener.out", work / "listener.log")
         started.append(listener)
         listener.first_line()
@@ -309,6 +357,82 @@ def seconds_of(duration):
     return float(s)
 
 
+# The kernel's counters (nstat's names) that a run of a kernel VM keeps in
+# its figures: its retransmissions and how it recovered, and what tells of
+# the far end: SACK blocks it refused or that the receiver took back
+# (reneging), D-SACKs, zero windows; as receiver, segments out of order
+# and those it dropped.
+VM_COUNTERS = (
+    "Tcp.RetransSegs", "TcpExt.TCPTimeouts", "TcpExt.TCPLossProbes",
+    "TcpExt.TCPLossProbeRecovery", "TcpExt.TCPSackRecovery",
+    "TcpExt.TCPRenoRecovery", "TcpExt.TCPSackFailures",
+    "TcpExt.TCPLossFailures", "TcpExt.TCPSpuriousRTOs",
+    "TcpExt.TCPLostRetransmit", "TcpExt.TCPSACKReneging",
+    "TcpExt.TCPSACKDiscard", "TcpExt.TCPDSACKRecv",
+    "TcpExt.TCPDSACKIgnoredOld", "TcpExt.TCPDSACKIgnoredNoUndo",
+    "TcpExt.TCPWinProbe", "TcpExt.TCPOFOQueue", "TcpExt.TCPOFODrop",
+    "TcpExt.TCPRcvQDrop", "TcpExt.TCPBacklogDrop",
+    "TcpExt.TCPZeroWindowDrop", "TcpExt.TCPChallengeACK",
+    "TcpExt.TCPAbortOnData", "Tcp.InErrs", "Tcp.OutRsts")
+
+
+def vm_kernel(v):
+    """The kernel VM's records in a run's report: {"ready", "report",
+    "pump"} (ya-relay-measure: vpn.vm; smoltcp-experiments: the listener
+    node's kernel), or None for a stand-in."""
+    vm = (v.get("vpn") or {}).get("vm") or {}
+    if vm.get("kernel_vm"):
+        agent = vm.get("agent") or {}
+        return {"ready": agent.get("ready"), "report": agent.get("report"),
+                "pump": vm.get("pump")}
+    k = ((v.get("router") or {}).get("listener") or {}).get("kernel")
+    if k:
+        return {"ready": k.get("ready"), "report": k.get("agent"),
+                "pump": k.get("pump")}
+    return None
+
+
+def vm_facts(v):
+    """A kernel VM's facts of one run: its TCP's settings, the counters of
+    VM_COUNTERS (the run's delta in the VM's namespace), what its device
+    dropped, the agent's busiest thread, how many connections agreed on
+    SACK, and the most timeouts of one connection (TCP_INFO). None for a
+    stand-in."""
+    k = vm_kernel(v)
+    if k is None:
+        return None
+    ready, rep = k.get("ready") or {}, k.get("report") or {}
+    sysctl = ready.get("sysctl") or {}
+    counters = rep.get("counters") or {}
+    # The agent reports what changed (a counter that did not is left out);
+    # without its device record, the drops are unknown.
+    dev = rep.get("device")
+
+    def drops(name):
+        return dev.get(name, 0) if isinstance(dev, dict) else None
+
+    conns = [c.get("kernel") or c.get("vm_kernel") or c.get("receiver_kernel")
+             or c.get("sender_kernel") for c in v.get("conns") or []]
+    conns = [c for c in conns if c]
+    return {
+        "cc": sysctl.get("net.ipv4.tcp_congestion_control"),
+        "sack": sysctl.get("net.ipv4.tcp_sack"),
+        "sack_agreed": sum(1 for c in conns if c.get("sack")),
+        "conns_seen": len(conns),
+        "mss_clamp": ready.get("mss_clamp"),
+        "mtu": ready.get("mtu"),
+        "tx_queue_len": ready.get("tx_queue_len"),
+        "counters": {x.split(".", 1)[1]: counters.get(x, 0) for x in VM_COUNTERS}
+        if rep else None,
+        "rto_max": max((c.get("rto_timeouts") or 0 for c in conns),
+                       default=None),
+        "tap_tx_dropped": drops("tx_dropped"),
+        "tap_rx_dropped": drops("rx_dropped"),
+        "qdisc_drops": (rep.get("qdisc") or {}).get("drops"),
+        "agent_busiest": rep.get("max_thread_cores"),
+    }
+
+
 def figures(v):
     """The cell's figures of one run, from the dialer's report."""
     if not v.get("conns"):
@@ -373,6 +497,12 @@ def figures(v):
              for l in ((router.get(side) or {}).get("lanes") or [])]
 
     written = sum(c.get("sent_bytes") or 0 for c in v["conns"])
+    vm = vm_facts(v) or {}
+    vc_ = vm.get("counters") or {}
+    if vm and v.get("direction") == "download":
+        # The sniffer classifies no retransmission of Linux's as a timeout:
+        # the kernel's own count.
+        rto = vc_.get("TCPTimeouts")
     return {
         "total": total,
         # What the sending application wrote, per second of the run: above
@@ -412,6 +542,29 @@ def figures(v):
         "queue_drops_vm": sum(l.get("dropped") or 0 for l in
                               (router.get("listener") or {}).get("lanes") or [])
         if lanes else None,
+        "vm_kernel": bool(vm),
+        "vm_sack": (f"{vm.get('sack_agreed')}/{vm.get('conns_seen')}"
+                    if vm else None),
+        "vm_cc": vm.get("cc"),
+        "vm_retrans": vc_.get("RetransSegs"),
+        "vm_timeouts": vc_.get("TCPTimeouts"),
+        "vm_rto_max": vm.get("rto_max"),
+        "vm_loss_probes": vc_.get("TCPLossProbes"),
+        "vm_sack_recoveries": vc_.get("TCPSackRecovery"),
+        "vm_reno_recoveries": vc_.get("TCPRenoRecovery"),
+        "vm_spurious_rtos": vc_.get("TCPSpuriousRTOs"),
+        "vm_reneging": vc_.get("TCPSACKReneging"),
+        "vm_sack_discard": vc_.get("TCPSACKDiscard"),
+        "vm_dsack_recv": vc_.get("TCPDSACKRecv"),
+        "vm_ofo_queue": vc_.get("TCPOFOQueue"),
+        "vm_ofo_drop": (None if not vc_ else vc_.get("TCPOFODrop", 0)
+                        + vc_.get("TCPRcvQDrop", 0) + vc_.get("TCPBacklogDrop", 0)
+                        + vc_.get("TCPZeroWindowDrop", 0)),
+        "vm_tap_drops": (None if vm.get("tap_tx_dropped") is None and
+                         vm.get("tap_rx_dropped") is None
+                         else (vm.get("tap_tx_dropped") or 0)
+                         + (vm.get("tap_rx_dropped") or 0)),
+        "vm_agent_busiest": vm.get("agent_busiest"),
         "complete": bool(v.get("complete")),
         "error": v.get("error"),
     }
@@ -432,7 +585,8 @@ def fmt(xs, digits=3):
 
 
 ROW_ORDER = {"old": 0, "old-tx": 1, "old-udp": 2, "old-log": 3,
-             "old-frag": 4, "shipped": 5, "proposed": 6}
+             "shipped": 4, "proposed": 5, "old-standin": 6, "old-frag": 7,
+             "shipped-standin": 8, "proposed-standin": 9}
 
 
 def summarize(results, out):
@@ -504,10 +658,43 @@ def summary_text(results):
             f"{fmt(col('udp_max_req'))} / {fmt(col('udp_max_vm'))} | "
             f"{fmt(col('over_1472'))} | "
             f"{fmt(col('queue_drops_req'))} / {fmt(col('queue_drops_vm'))} |")
+    kern = ["The VM's kernel (rows with Linux as the VM; per run, the "
+            "counters of the VM's namespace: retransmitted segments, "
+            "timeouts, the most of one connection, tail loss probes, "
+            "recoveries with SACK and without, spurious timeouts, SACK "
+            "reneging, SACK blocks discarded, D-SACKs received, segments "
+            "queued out of order, segments dropped on receipt; frames the "
+            "TAP device dropped; the agent's busiest thread, cores):", "",
+            "| direction | row | conns | cc | SACK agreed | retransmits | "
+            "timeouts | most of one conn | loss probes | SACK / Reno "
+            "recoveries | spurious timeouts | reneging | SACK discarded | "
+            "D-SACKs | out of order | dropped | TAP drops | agent thread |",
+            "|" + "---|" * 18]
+    for k in keys:
+        row, d, n = k
+        ok = [f for f in groups[k] if f.get("vm_kernel")]
+        if not ok:
+            continue
+        col = lambda name: [f.get(name) for f in ok]  # noqa: E731
+        kern.append(
+            f"| {d} | {row} | {n} | "
+            f"{', '.join(sorted({str(x) for x in col('vm_cc')}))} | "
+            f"{', '.join(sorted({str(x) for x in col('vm_sack')}))} | "
+            f"{fmt(col('vm_retrans'))} | {fmt(col('vm_timeouts'))} | "
+            f"{fmt(col('vm_rto_max'))} | {fmt(col('vm_loss_probes'))} | "
+            f"{fmt(col('vm_sack_recoveries'))} / "
+            f"{fmt(col('vm_reno_recoveries'))} | "
+            f"{fmt(col('vm_spurious_rtos'))} | {fmt(col('vm_reneging'))} | "
+            f"{fmt(col('vm_sack_discard'))} | {fmt(col('vm_dsack_recv'))} | "
+            f"{fmt(col('vm_ofo_queue'))} | {fmt(col('vm_ofo_drop'))} | "
+            f"{fmt(col('vm_tap_drops'))} | "
+            f"{fmt(col('vm_agent_busiest'), 2)} |")
     errors = sorted({(k[0], k[1], k[2], f["error"]) for k, fs in groups.items()
                      for f in fs if f.get("error")})
     text = ("\n".join(rate) + "\n\n" + "\n".join(cost) + "\n\n"
             + "\n".join(where) + "\n")
+    if len(kern) > 3:
+        text += "\n" + "\n".join(kern) + "\n"
     if errors:
         text += "\nErrors:\n\n" + "\n".join(
             f"* {r}/{d}/{n}: {e}" for r, d, n, e in errors) + "\n"
@@ -527,6 +714,10 @@ def main():
     ap.add_argument("--conns", default="1,2,5,10,20")
     ap.add_argument("--directions", default="upload,download")
     ap.add_argument("--rows", default="old,shipped,proposed")
+    ap.add_argument("--vm-agent",
+                    help="the socket of the VM's kernel agent (smoltcp-"
+                    "experiments kernel-agent on a TAP device), for every "
+                    "row but the stand-in's")
     ap.add_argument("--budget", default="4MiB",
                     help="the proposed row's budget per pair (the path's "
                     "rate times its round trip plus its queue)")
@@ -554,15 +745,19 @@ def main():
     for r in rows:
         if r not in ROW_ORDER:
             sys.exit(f"unknown row {r}")
-        need = "ya_relay_measure" if r.startswith("old") else r
+        b = base_row(r)
+        need = "ya_relay_measure" if b.startswith("old") else b
         if not getattr(a, need):
             sys.exit(f"row {r} needs --{need.replace('_', '-')}")
+        if kernel_vm(r) and not a.vm_agent:
+            sys.exit(f"row {r} needs --vm-agent")
     conns = [int(x) for x in a.conns.split(",")]
     directions = a.directions.split(",")
     (a.out / "driver.json").write_text(json.dumps(
         {**{k: str(x) for k, x in vars(a).items()},
          "shipped_sets": shipped_sets(),
-         "proposed_sets": proposed_sets(a.budget)}, indent=1) + "\n")
+         "proposed_sets": proposed_sets(a.budget),
+         "standin_vm_sets": vm_sets(False)}, indent=1) + "\n")
     with open(res_file, "a") as rf:
         for i in range(a.runs):
             for d in directions:
@@ -570,7 +765,8 @@ def main():
                     for row in rows:
                         work = a.out / "work" / f"{row}-{d}-{n}-{i}"
                         work.mkdir(parents=True, exist_ok=True)
-                        run = run_old if row.startswith("old") else run_new
+                        run = (run_old if base_row(row).startswith("old")
+                               else run_new)
                         t0 = time.time()
                         try:
                             v = run(a, row, d, n, work)

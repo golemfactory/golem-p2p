@@ -3,13 +3,15 @@
 # libraries on real UDP sockets in network namespaces joined by veth pairs
 # through a router namespace, shaped with tc (docs/ya-relay-comparison.md,
 # section 10). Needs root (run through sudo -n), iproute2, ethtool,
-# iperf3 and the kernel modules sch_netem, sch_tbf, cls_basic and em_meta.
+# iperf3 and the kernel modules sch_netem, sch_tbf, cls_basic, em_meta and
+# tun.
 #
 # Usage: harness/relay-test/netns.sh COMMAND [ARGS]
 #   up            the namespaces, links, addresses and routes; every veth
 #                 end's offloads off; the socket buffer limits
 #                 ($RC_SOCKET_BUFFERS); on every veth end, filters that
-#                 count the packets longer than 1514, 3000 and 10000 bytes
+#                 count the packets longer than 1514, 3000 and 10000 bytes;
+#                 the VM's namespace and its TAP device (below)
 #   shape RATE RTT LOSS
 #                 shape the path between the two nodes for a cell, e.g.
 #                 `shape 100mbit 36ms 0.1%`
@@ -25,8 +27,9 @@
 #   stats         the raw counters, for relay_compare.py: per veth end
 #                 the qdiscs (JSON and text), the filters (text: tc's JSON
 #                 is not valid with an ematch) and the link (JSON), per
-#                 node /proc/net/snmp, and /proc/net/softnet_stat; each
-#                 part after a line `@@ NS DEV PART`
+#                 node /proc/net/snmp, and /proc/net/softnet_stat; the
+#                 VM's TAP device's qdisc and link; each part after a line
+#                 `@@ NS DEV PART`
 #   show          the addresses, routes, qdiscs, filters and offloads as
 #                 text (for the logs)
 #   down          remove the namespaces and the helper
@@ -41,8 +44,28 @@
 # The network (all addresses private to the runner):
 #
 #   rc-d (dialer, the requestor)  10.81.1.2 --+
-#   rc-l (listener, the VM)       10.81.2.2 --+-- rc-r (router)
+#   rc-l (listener, the VM's side) 10.81.2.2 -+-- rc-r (router)
 #   rc-s (ya-relay server)        10.81.3.2 --+
+#
+#   rc-v (the VM's kernel): a TAP device, vm0, and no link to the others
+#
+# The VM (docs/ya-relay-comparison.md, section 10): Linux's TCP in a
+# namespace of its own, behind a TAP device owned by the calling user
+# with the IP MTU of a VM's VPN interface (1220), the VM's addresses in
+# ya-relay-measure (192.168.8.2/24) and in smoltcp-experiments' router
+# scenario (node 1, 10.99.0.2/16), every offload off and IPv6 off. Its
+# TCP keeps the namespace's defaults (Cubic, SACK, RACK, tail loss
+# probes, buffer autotuning) except one: it keeps no metrics between
+# connections (net.ipv4.tcp_no_metrics_save = 1), so that a run does not
+# start with what the run before left (ssthresh, RTT). Its queue holds
+# 10 000 frames (txqueuelen): a TAP device never stops its queue and
+# drops what does not fit (tx_dropped), where a VM's frames wait in the
+# VM runtime's queue, which has no limit (docs/kernel-tcp-over-quic.md,
+# sections 6 and 12); a drop there makes a run not count. relay_compare.py
+# starts the agent that holds the device (smoltcp-experiments
+# kernel-agent) through the helper below, as the calling user, and stops
+# it by its PID; the listener's process takes the device from it for
+# each run.
 #
 # All shaping is in the router, on its link towards the receiving node:
 # netem (half the round trip and the loss; its limit large enough that it
@@ -83,7 +106,13 @@
 set -euo pipefail
 
 NODES=(d l s)
-ALL=(rc-d rc-l rc-s rc-r)
+ALL=(rc-d rc-l rc-s rc-r rc-v)
+# The VM's namespace and its TAP device.
+VM_NS=rc-v
+VM_DEV=vm0
+VM_MTU=1220
+VM_ADDRS=(192.168.8.2/24 10.99.0.2/16)
+VM_QUEUE=10000
 MTU=1500
 # The largest frame on a veth: the MTU and the Ethernet header.
 FRAME=$((MTU + 14))
@@ -204,7 +233,7 @@ buffers_value() {
 
 need_tools() {
   local t
-  for t in ip tc ethtool iperf3 ping ss python3 nsenter setcap; do
+  for t in ip tc ethtool iperf3 ping ss python3 nsenter setcap id; do
     command -v "$t" > /dev/null || fail "no $t on this runner"
   done
 }
@@ -228,7 +257,7 @@ up() {
   need_tools
   local v ns n a sub
   v=$(buffers_value)
-  for m in sch_netem sch_tbf cls_basic em_meta; do
+  for m in sch_netem sch_tbf cls_basic em_meta tun; do
     as_root modprobe "$m" 2> /dev/null || true
   done
   for ns in "${ALL[@]}"; do
@@ -254,6 +283,7 @@ up() {
     in_ns rc-r ip link set "to-$n" up
     in_ns "rc-$n" ip route add default via "10.81.$sub.1"
   done
+  vm_up
   local i
   while read -r ns dev; do
     offloads_off "$ns" "$dev"
@@ -297,6 +327,20 @@ up() {
   run "$NSENTER" --net=/run/netns/rc-d -- ip -br addr show dev eth0 \
     | grep -q 10.81.1.2 || fail "$NSENTER cannot enter rc-d"
   echo "namespaces up; socket buffer limits $v in every node's namespace"
+}
+
+# The VM's TAP device in its namespace, owned by the calling user (who
+# opens it there through the helper); no link to the other namespaces.
+vm_up() {
+  local a
+  in_ns "$VM_NS" sysctl -qw net.ipv4.tcp_no_metrics_save=1
+  in_ns "$VM_NS" ip tuntap add dev "$VM_DEV" mode tap user "$(id -u)" group "$(id -g)"
+  in_ns "$VM_NS" ip link set dev "$VM_DEV" mtu "$VM_MTU" txqueuelen "$VM_QUEUE"
+  for a in "${VM_ADDRS[@]}"; do
+    in_ns "$VM_NS" ip addr add "$a" dev "$VM_DEV"
+  done
+  in_ns "$VM_NS" ip link set dev "$VM_DEV" up
+  offloads_off "$VM_NS" "$VM_DEV"
 }
 
 shape() { # RATE RTT LOSS
@@ -445,6 +489,15 @@ stats() {
     echo "@@ rc-$n - snmp"
     in_ns "rc-$n" cat /proc/net/snmp 2>&1 || true
   done
+  # The VM's TAP device: its queue's drops (tx_dropped) are the agent's to
+  # judge per run; here they include what the device drops between runs,
+  # while no process has it open.
+  echo "@@ $VM_NS $VM_DEV qdisc"
+  in_ns "$VM_NS" tc -s -j qdisc show dev "$VM_DEV" 2>&1 || true
+  echo "@@ $VM_NS $VM_DEV qdisc-text"
+  in_ns "$VM_NS" tc -s qdisc show dev "$VM_DEV" 2>&1 || true
+  echo "@@ $VM_NS $VM_DEV link"
+  in_ns "$VM_NS" ip -s -j link show dev "$VM_DEV" 2>&1 || true
   # The kernel's per-CPU input queues (global): their drops are drops
   # outside the shaping.
   echo "@@ - - softnet"
@@ -464,10 +517,19 @@ show() {
     in_ns "$ns" tc -s filter show dev "$dev" egress
     in_ns "$ns" ethtool -k "$dev" | grep -E ': on' || true
   done < <(ends)
+  echo "== $VM_NS $VM_DEV"
+  in_ns "$VM_NS" ip -d -s link show dev "$VM_DEV"
+  in_ns "$VM_NS" tc -s qdisc show dev "$VM_DEV"
+  in_ns "$VM_NS" ethtool -k "$VM_DEV" | grep -E ': on' || true
+  in_ns "$VM_NS" sysctl net.ipv4.tcp_congestion_control net.ipv4.tcp_sack \
+    net.ipv4.tcp_recovery net.ipv4.tcp_no_metrics_save net.ipv4.tcp_rmem net.ipv4.tcp_wmem
 }
 
 down() {
   local ns
+  # The TAP device (it would go with its namespace, once no process holds
+  # it: relay_compare.py stops the agent at the end of each job).
+  in_ns "$VM_NS" ip tuntap del dev "$VM_DEV" mode tap 2> /dev/null || true
   for ns in "${ALL[@]}"; do
     as_root ip netns del "$ns" 2> /dev/null || true
   done

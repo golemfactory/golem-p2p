@@ -1,0 +1,14 @@
+100x36   base     --vm-mtu 1220 --conns 5        stalls  3/10 fullremove  0/10 corrupt  0/10: 0.057 0.056 2.875 0.056 4.414 4.089 4.351 4.719 5.339 5.117
+100x36   front    --vm-mtu 1220 --conns 5 --fix front stalls  0/10 fullremove  0/10 corrupt  0/10: 4.791 5.268 4.250 4.660 4.194 5.529 4.950 4.829 6.040 5.727
+100x36   overlap  --vm-mtu 1220 --conns 5 --fix overlap stalls  2/10 fullremove  0/10 corrupt  0/10: 4.972 4.705 4.858 2.783 5.173 4.263 5.955 3.926 2.324 4.294
+100x36   remove   --vm-mtu 1220 --conns 5 --fix remove stalls  3/10 fullremove  0/10 corrupt  0/10: 0.057 0.056 2.875 0.056 4.414 4.089 4.351 4.719 5.339 5.117
+100x36   both     --vm-mtu 1220 --conns 5 --fix front,overlap stalls  0/10 fullremove  0/10 corrupt  0/10: 3.567 4.547 4.097 4.482 4.787 4.285 4.013 4.666 4.176 4.222
+100x36   all3     --vm-mtu 1220 --conns 5 --fix front,overlap,remove stalls  0/10 fullremove  0/10 corrupt  0/10: 3.567 4.547 4.097 4.482 4.787 4.285 4.013 4.666 4.176 4.222
+100x36   rx014    --vm-mtu 1220 --conns 5 --receiver 014 stalls  0/10 fullremove  0/10 corrupt  0/10: 6.614 6.718 6.564 6.393 6.009 6.461 6.017 6.414 7.019 6.496
+100x90   base     --vm-mtu 1220 --conns 5        stalls  0/10 fullremove  0/10 corrupt  0/10: 2.221 2.135 2.023 2.315 2.509 1.930 2.147 2.335 2.315 2.281
+100x90   front    --vm-mtu 1220 --conns 5 --fix front stalls  0/10 fullremove  0/10 corrupt  0/10: 3.070 3.262 2.960 3.137 3.107 3.573 2.279 3.606 2.991 4.304
+100x90   overlap  --vm-mtu 1220 --conns 5 --fix overlap stalls  0/10 fullremove  0/10 corrupt  0/10: 4.470 5.392 4.884 3.512 4.671 4.165 4.022 6.103 5.344 3.916
+100x90   remove   --vm-mtu 1220 --conns 5 --fix remove stalls  0/10 fullremove  0/10 corrupt  0/10: 2.221 2.135 2.023 2.315 2.509 1.930 2.147 2.335 2.315 2.281
+100x90   both     --vm-mtu 1220 --conns 5 --fix front,overlap stalls  0/10 fullremove  0/10 corrupt  0/10: 4.321 3.958 5.259 3.673 4.470 4.456 4.307 3.704 4.135 4.104
+100x90   all3     --vm-mtu 1220 --conns 5 --fix front,overlap,remove stalls  0/10 fullremove  0/10 corrupt  0/10: 4.321 3.958 5.259 3.673 4.470 4.456 4.307 3.704 4.135 4.104
+100x90   rx014    --vm-mtu 1220 --conns 5 --receiver 014 stalls  0/10 fullremove  0/10 corrupt  0/10: 6.132 5.902 5.761 6.120 6.019 5.718 5.345 5.816 5.779 6.113

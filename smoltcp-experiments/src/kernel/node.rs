@@ -1,6 +1,13 @@
-//! `sim`'s side of a kernel node: the session with the node's agent, and
-//! the pump that moves IP packets between the node's TUN device and the
-//! carriers.
+//! `sim`'s side of a kernel node (and `listen`'s, for the router carrier's
+//! far end): the session with the node's agent, and the pump that moves IP
+//! packets between the node's device and the carriers.
+//!
+//! The device is a TUN device (IP packets) or a TAP device (Ethernet
+//! frames, a VM's interface). On a TAP device the pump takes the Ethernet
+//! header off what the kernel sends and puts one on what it writes (to the
+//! device's address, from `PEER_MAC`), and answers the kernel's address
+//! resolution for the peers' addresses with `PEER_MAC`; any other frame is
+//! counted (`not_ipv4`) and dropped.
 //!
 //! A packet the kernel sends goes to the peer owning its destination
 //! address, on the lane of its ports (the run's plan; anything else on lane
@@ -17,7 +24,7 @@
 use std::{
     collections::HashMap,
     net::Ipv4Addr,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::{Arc, atomic::Ordering},
     time::{Duration, Instant},
 };
@@ -49,15 +56,23 @@ pub fn namespace(i: usize) -> String {
     format!("gp2pk{i}")
 }
 
+/// The Ethernet address the pump answers for every peer on a TAP device
+/// (locally administered).
+const PEER_MAC: [u8; 6] = [0x02, 0x00, 0x00, 0x00, 0x00, 0x01];
+const ETHER_HEADER: usize = 14;
+
 /// An agent ready for the run: the plan is in, the device open.
 pub struct Session {
     node: usize,
     tun: TunQueue,
+    /// A TAP device: its Ethernet address.
+    tap: Option<[u8; 6]>,
     lines: Lines<BufReader<OwnedReadHalf>>,
     wr: OwnedWriteHalf,
     open: Open,
     ready: Value,
-    dir: PathBuf,
+    /// The agent's socket.
+    path: PathBuf,
 }
 
 impl Session {
@@ -67,15 +82,23 @@ impl Session {
         let dir = PathBuf::from(std::env::var_os("GP2PK_DIR").context(
             "a kernel node needs GP2PK_DIR, the directory of the agents of kernel-netns.sh",
         )?);
-        let ns = namespace(node);
-        let path = dir.join(format!("{ns}.sock"));
-        let s = UnixStream::connect(&path).await.with_context(|| {
-            format!(
-                "no agent at {} (kernel-netns.sh up {} --bin ...)",
-                path.display(),
-                node + 1
-            )
-        })?;
+        let path = dir.join(format!("{}.sock", namespace(node)));
+        Self::open_at(&path, node, plan, sample)
+            .await
+            .with_context(|| format!("(kernel-netns.sh up {} --bin ...)", node + 1))
+    }
+
+    /// The same with the agent's socket at `path` (`listen --kernel-agent`).
+    pub async fn open_at(
+        path: &Path,
+        node: usize,
+        plan: &NodePlan,
+        sample: Duration,
+    ) -> anyhow::Result<Session> {
+        let ns = path.display();
+        let s = UnixStream::connect(path)
+            .await
+            .with_context(|| format!("no agent at {}", path.display()))?;
         let (rd, mut wr) = s.into_split();
         let open = Open {
             node,
@@ -92,6 +115,7 @@ impl Session {
             nodelay: !plan.tcp.nagle,
             sample,
             mss_clamp: None,
+            accept_any: false,
         };
         write_line(&mut wr, &ToAgent::Open(Box::new(open.clone()))).await?;
         // The device comes first, alone (or the news that it does not).
@@ -103,17 +127,37 @@ impl Session {
             _ => bail!("the agent of {ns} did not answer"),
         };
         let fd = fd.with_context(|| format!("the agent of {ns} sent no device"))?;
-        let tun = TunQueue::new(fd).context("the TUN descriptor")?;
+        let tun = TunQueue::new(fd).context("the device's descriptor")?;
+        let tap = match ready["tap"].as_bool() {
+            Some(true) => Some(
+                ready["mac"]
+                    .as_str()
+                    .and_then(parse_mac)
+                    .context("the agent gave no Ethernet address of its TAP device")?,
+            ),
+            _ => None,
+        };
         Ok(Session {
             node,
             tun,
+            tap,
             lines,
             wr,
             open,
             ready,
-            dir,
+            path: path.to_path_buf(),
         })
     }
+}
+
+/// `aa:bb:cc:dd:ee:ff`.
+fn parse_mac(s: &str) -> Option<[u8; 6]> {
+    let mut m = [0u8; 6];
+    let mut parts = s.split(':');
+    for b in &mut m {
+        *b = u8::from_str_radix(parts.next()?, 16).ok()?;
+    }
+    parts.next().is_none().then_some(m)
 }
 
 /// The pump's counters.
@@ -126,6 +170,12 @@ struct PumpStats {
     bytes_to_kernel: u64,
     /// Not IPv4, or to an address no node has.
     unroutable: u64,
+    /// A TAP device: the kernel's address resolution answered, and frames
+    /// that were neither IPv4 nor such a request.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    arp_replies: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    not_ipv4: Option<u64>,
     /// Times a packet found its link's queue full and the device was not
     /// read until there was room, and the time that took in all, and the
     /// longest.
@@ -151,11 +201,12 @@ pub async fn run_node(
     let Session {
         node: index,
         tun,
+        tap,
         mut lines,
         mut wr,
         open,
         ready,
-        dir,
+        path,
     } = session;
     let mut out = NodeOutcome::default();
     let in_us = t0
@@ -209,7 +260,7 @@ pub async fn run_node(
     });
 
     let clock = Instant::now();
-    let mut pump = Pump::new(&node, &plan, tun);
+    let mut pump = Pump::new(&node, &plan, tun, tap);
     let waited = pump.run(stop).await;
     out.idle_s = waited.as_secs_f64();
     out.busy_s = clock.elapsed().saturating_sub(waited).as_secs_f64();
@@ -224,7 +275,7 @@ pub async fn run_node(
     let (conns, report) = match result {
         Ok(r) => r,
         Err(e) => {
-            out.error = Some(format!("the agent of {}: {e}", namespace(index)));
+            out.error = Some(format!("the agent at {}: {e}", path.display()));
             (
                 open.conns
                     .iter()
@@ -249,8 +300,9 @@ pub async fn run_node(
     }
     out.lanes = pump.lanes.into_values().collect();
     out.kernel = Some(json!({
-        "namespace": namespace(index),
-        "agents_dir": dir.file_name().map(|d| d.to_string_lossy().into_owned()),
+        "node": index,
+        // The socket's name (kernel-netns.sh's: the namespace's).
+        "agent_socket": path.file_name().map(|d| d.to_string_lossy().into_owned()),
         "ready": ready,
         "pump": pump.stats,
         "agent": report,
@@ -267,6 +319,8 @@ enum Ev {
 struct Pump {
     node: Arc<NodeShared>,
     tun: TunQueue,
+    /// A TAP device: its address, and a frame being built.
+    tap: Option<([u8; 6], Vec<u8>)>,
     /// Node of each address.
     routes: HashMap<Ipv4Addr, usize>,
     /// Lane by (peer address, local port, remote port).
@@ -284,16 +338,22 @@ struct Pump {
 }
 
 impl Pump {
-    fn new(node: &Arc<NodeShared>, plan: &NodePlan, tun: TunQueue) -> Self {
+    fn new(node: &Arc<NodeShared>, plan: &NodePlan, tun: TunQueue, tap: Option<[u8; 6]>) -> Self {
         let mut routes = HashMap::new();
         let mut lane_of = HashMap::new();
         for c in &plan.conns {
             routes.insert(c.peer_addr, c.peer);
             lane_of.insert((c.peer_addr, c.local_port, c.remote_port), c.lane);
         }
+        let stats = PumpStats {
+            arp_replies: tap.map(|_| 0),
+            not_ipv4: tap.map(|_| 0),
+            ..PumpStats::default()
+        };
         Pump {
             node: node.clone(),
             tun,
+            tap: tap.map(|m| (m, Vec::with_capacity(65536 + ETHER_HEADER))),
             routes,
             lane_of,
             links: HashMap::new(),
@@ -303,7 +363,7 @@ impl Pump {
             held: None,
             sniffer: Sniffer::new(TcpStack::Kernel),
             lanes: HashMap::new(),
-            stats: PumpStats::default(),
+            stats,
             buf: vec![0u8; 65536 + 4],
         }
     }
@@ -393,9 +453,10 @@ impl Pump {
                     self.outbound();
                 }
                 self.sniffer.inbound(p);
-                let r = match self.tun.try_send(&p[..]) {
+                let frame = framed(&mut self.tap, p);
+                let r = match self.tun.try_send(frame) {
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                        self.tun.send(&p[..]).await
+                        self.tun.send(frame).await
                     }
                     r => r,
                 };
@@ -451,10 +512,26 @@ impl Pump {
         any
     }
 
-    /// One packet the kernel sent: to its peer's link (held if full).
+    /// One packet (or frame) the kernel sent: to its peer's link (held if
+    /// full).
     fn route(&mut self, p: &[u8]) {
         self.stats.packets_from_kernel += 1;
         self.stats.bytes_from_kernel += p.len() as u64;
+        let p = if self.tap.is_none() {
+            p
+        } else {
+            match p.get(12..14) {
+                Some([0x08, 0x00]) => &p[ETHER_HEADER..],
+                Some([0x08, 0x06]) => {
+                    self.answer_arp(p);
+                    return;
+                }
+                _ => {
+                    *self.stats.not_ipv4.get_or_insert(0) += 1;
+                    return;
+                }
+            }
+        };
         if p.len() < 20 || p[0] >> 4 != 4 {
             self.stats.unroutable += 1;
             return;
@@ -502,5 +579,105 @@ impl Pump {
         let dropped = link.out.push([b], !backpressure) as u64;
         self.lane_stats(peer, lane).dropped += dropped;
         self.stats.dropped += dropped;
+    }
+
+    /// The kernel asks for a peer's Ethernet address: `PEER_MAC`. Anything
+    /// else in ARP counts as `not_ipv4`.
+    fn answer_arp(&mut self, f: &[u8]) {
+        match arp_reply(f, |ip| self.routes.contains_key(&ip)) {
+            Some(r) => {
+                if self.tun.try_send(&r).is_err() {
+                    self.stats.write_errors += 1;
+                }
+                *self.stats.arp_replies.get_or_insert(0) += 1;
+            }
+            None => *self.stats.not_ipv4.get_or_insert(0) += 1,
+        }
+    }
+}
+
+/// `p` as the device takes it: on a TAP device behind an Ethernet header to
+/// the device, from `PEER_MAC`.
+fn framed<'a>(tap: &'a mut Option<([u8; 6], Vec<u8>)>, p: &'a [u8]) -> &'a [u8] {
+    match tap {
+        None => p,
+        Some((mac, buf)) => {
+            buf.clear();
+            buf.extend_from_slice(mac);
+            buf.extend_from_slice(&PEER_MAC);
+            buf.extend_from_slice(&[0x08, 0x00]);
+            buf.extend_from_slice(p);
+            buf
+        }
+    }
+}
+
+/// The reply to an Ethernet frame `f` with an ARP request for an IPv4
+/// address `ours` accepts: that address is at `PEER_MAC`.
+fn arp_reply(f: &[u8], ours: impl Fn(Ipv4Addr) -> bool) -> Option<Vec<u8>> {
+    let a = f.get(ETHER_HEADER..ETHER_HEADER + 28)?;
+    // Ethernet, IPv4, 6 and 4 bytes of address, a request.
+    if a[..8] != [0, 1, 8, 0, 6, 4, 0, 1] {
+        return None;
+    }
+    let (sha, spa, tpa) = (&a[8..14], &a[14..18], &a[24..28]);
+    if !ours(Ipv4Addr::new(tpa[0], tpa[1], tpa[2], tpa[3])) {
+        return None;
+    }
+    let mut r = Vec::with_capacity(ETHER_HEADER + 28);
+    r.extend_from_slice(sha);
+    r.extend_from_slice(&PEER_MAC);
+    r.extend_from_slice(&[0x08, 0x06, 0, 1, 8, 0, 6, 4, 0, 2]);
+    r.extend_from_slice(&PEER_MAC);
+    r.extend_from_slice(tpa);
+    r.extend_from_slice(sha);
+    r.extend_from_slice(spa);
+    Some(r)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macs_parse() {
+        assert_eq!(parse_mac("02:00:0a:ff:00:01"), Some([2, 0, 10, 255, 0, 1]));
+        assert_eq!(parse_mac("02:00:0a:ff:00"), None);
+        assert_eq!(parse_mac("02:00:0a:ff:00:01:02"), None);
+    }
+
+    #[test]
+    fn frames_carry_ipv4_to_the_device() {
+        let mut tap = Some(([2, 0, 0, 0, 0, 9], Vec::new()));
+        let f = framed(&mut tap, &[0x45, 0, 0, 20]).to_vec();
+        assert_eq!(&f[..6], &[2, 0, 0, 0, 0, 9]);
+        assert_eq!(&f[6..12], &PEER_MAC);
+        assert_eq!(&f[12..], &[0x08, 0x00, 0x45, 0, 0, 20]);
+        assert_eq!(framed(&mut None, &[1, 2]), &[1, 2]);
+    }
+
+    #[test]
+    fn arp_requests_for_peers_are_answered() {
+        let kernel = [2, 0, 0, 0, 0, 9];
+        let mut req = vec![0xff; 6];
+        req.extend_from_slice(&kernel);
+        req.extend_from_slice(&[0x08, 0x06, 0, 1, 8, 0, 6, 4, 0, 1]);
+        req.extend_from_slice(&kernel);
+        req.extend_from_slice(&[10, 99, 0, 2]);
+        req.extend_from_slice(&[0; 6]);
+        req.extend_from_slice(&[10, 99, 0, 1]);
+        let peer = |ip: Ipv4Addr| ip == Ipv4Addr::new(10, 99, 0, 1);
+        let r = arp_reply(&req, peer).unwrap();
+        assert_eq!(&r[..6], &kernel);
+        assert_eq!(&r[6..12], &PEER_MAC);
+        assert_eq!(&r[12..22], &[0x08, 0x06, 0, 1, 8, 0, 6, 4, 0, 2]);
+        assert_eq!(&r[22..28], &PEER_MAC);
+        assert_eq!(&r[28..32], &[10, 99, 0, 1]);
+        assert_eq!(&r[32..38], &kernel);
+        assert_eq!(&r[38..42], &[10, 99, 0, 2]);
+        // Not a peer's address, or not a request: no answer.
+        assert!(arp_reply(&req, |_| false).is_none());
+        req[21] = 2;
+        assert!(arp_reply(&req, peer).is_none());
     }
 }

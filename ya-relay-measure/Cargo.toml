@@ -39,6 +39,10 @@ serde_json = "1"
 tokio = { version = "1", features = ["rt", "net", "time", "macros", "io-util", "signal", "sync"] }
 url = "2"
 socket2 = "0.5"
+# `--vm kernel`: the TAP device's descriptor from the VM's agent
+# (SCM_RIGHTS), and its frames (as smoltcp-experiments' kernel node).
+rustix = { version = "1.1", features = ["net"] }
+tokio-tun = "1"
 # The VPN's TCP stack as yagna main links it for its requestor
 # (`core/vpn`): ya-relay-stack 0.5.0 at the revision yagna pins, on
 # `ya-smoltcp` 0.1.0 (smoltcp 0.8.1). Its own name: the client above has a

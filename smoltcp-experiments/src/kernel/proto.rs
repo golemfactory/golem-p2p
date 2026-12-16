@@ -1,6 +1,8 @@
-//! What `sim` and a kernel agent say over the agent's Unix socket: one
-//! JSON object per line, and one byte carrying the TUN descriptor
-//! (`SCM_RIGHTS`) before `Ready`.
+//! What `sim` (or `listen`, or `ya-relay-measure`'s listener) and a kernel
+//! agent say over the agent's Unix socket: one JSON object per line, and
+//! one byte carrying the device's descriptor (`SCM_RIGHTS`) before `Ready`.
+//! `ya-relay-measure` (`src/vmkernel.rs`) has its own copy of the client's
+//! side; the test `open_of_ya_relay_measure` below keeps the two in step.
 
 use std::{
     io::{self, IoSlice, IoSliceMut},
@@ -45,6 +47,12 @@ pub struct Open {
     /// above the run's).
     #[serde(default)]
     pub mss_clamp: Option<u32>,
+    /// A server connection takes the next connection accepted on its port,
+    /// whatever the client's port (which the plan then does not know: a
+    /// client whose stack picks its own ports). Default: the client's
+    /// address and port must be the plan's.
+    #[serde(default)]
+    pub accept_any: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -195,5 +203,32 @@ mod tests {
         assert_eq!(&x, b"x");
         drop(a);
         assert!(read_line::<FromAgent>(&mut lines).await.unwrap().is_none());
+    }
+
+    /// The plan `ya-relay-measure`'s listener sends for its VM (a copy of
+    /// the line its test `open_line` makes): five connections that send
+    /// from port 5001 for 30 s to clients whose ports the plan does not
+    /// know.
+    pub(crate) const YA_RELAY_MEASURE_OPEN: &str = r#"{"Open":{"node":1,"addr":"192.168.8.2","mtu":1220,"conns":[{"slot":0,"transfer":0,"index":0,"peer":0,"peer_addr":"192.168.8.1","lane":0,"client":false,"local_port":5001,"remote_port":0,"start":{"secs":0,"nanos":0},"end":{"secs":30,"nanos":0},"work":{"Send":{"amount":18446744073709551615}}},{"slot":1,"transfer":0,"index":1,"peer":0,"peer_addr":"192.168.8.1","lane":0,"client":false,"local_port":5001,"remote_port":0,"start":{"secs":0,"nanos":0},"end":{"secs":30,"nanos":0},"work":"Receive"}],"verify":false,"stall":{"secs":0,"nanos":200000000},"cc":null,"nodelay":false,"sample":{"secs":0,"nanos":100000000},"accept_any":true}}"#;
+
+    #[test]
+    fn open_of_ya_relay_measure() {
+        let m: ToAgent = serde_json::from_str(YA_RELAY_MEASURE_OPEN).unwrap();
+        let ToAgent::Open(o) = m else {
+            panic!("not an Open")
+        };
+        assert!(o.accept_any);
+        assert_eq!((o.node, o.mtu, o.conns.len()), (1, 1220, 2));
+        let c = &o.conns[0];
+        assert_eq!(c.peer_addr, Ipv4Addr::new(192, 168, 8, 1));
+        assert_eq!((c.local_port, c.remote_port, c.client), (5001, 0, false));
+        assert_eq!(c.end, Duration::from_secs(30));
+        assert!(matches!(
+            c.work,
+            crate::router::Work::Send { amount: u64::MAX }
+        ));
+        assert!(matches!(o.conns[1].work, crate::router::Work::Receive));
+        assert_eq!(o.sample, Duration::from_millis(100));
+        assert!(o.cc.is_none() && !o.nodelay && o.mss_clamp.is_none());
     }
 }
