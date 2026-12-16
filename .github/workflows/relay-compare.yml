@@ -118,7 +118,8 @@ jobs:
         run: |
           # ya-relay-proto's build script needs protoc.
           if ! command -v protoc > /dev/null; then
-            sudo -n apt-get update -qq
+            # One unreachable third-party package source must not fail the job.
+            sudo -n apt-get update -qq || echo "apt-get update: some sources failed; going on"
             sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq protobuf-compiler > /dev/null
           fi
           protoc --version
@@ -177,7 +178,8 @@ jobs:
           echo "OUT=$RUNNER_TEMP/out/$RC_NET" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/out/$RC_NET"
           if ! command -v iperf3 > /dev/null || ! command -v ethtool > /dev/null; then
-            sudo -n apt-get update -qq
+            # One unreachable third-party package source must not fail the job.
+            sudo -n apt-get update -qq || echo "apt-get update: some sources failed; going on"
             sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iperf3 ethtool > /dev/null
           fi
           cat "$RUNNER_TEMP/bin/BUILD-INFO"
