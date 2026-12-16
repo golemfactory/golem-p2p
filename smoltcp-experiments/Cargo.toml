@@ -17,8 +17,13 @@ path = "src/main.rs"
 # network namespace behind a TUN device (see kernel-netns.sh, which needs
 # root). Linux only; off by default.
 kernel = ["dep:tokio-tun", "dep:rustix", "dep:socket2"]
+# The counting global allocator (alloc-count/) for the memory measurements
+# of `mem-run` and `mem-host` (docs/memory-tuning.md): live heap and its
+# peak. Off by default.
+alloc-count = ["dep:alloc-count"]
 
 [dependencies]
+alloc-count = { path = "alloc-count", optional = true }
 golem-p2p = { workspace = true, features = ["http-directory"] }
 # The `sim` mode: all nodes of a scenario on a simulated network in this
 # process.

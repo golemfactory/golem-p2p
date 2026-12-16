@@ -16,6 +16,7 @@ mod carrier;
 mod kernel;
 mod link;
 mod local;
+mod mem;
 mod node;
 mod raw;
 mod report;
@@ -37,6 +38,12 @@ use serde_json::json;
 // The stack whose rules `sniffer` applies.
 use crate::scenario::TcpStack;
 use crate::spec::{Carrier, Cc, Direction, Requests, RunSpec, Tcp};
+
+// The `alloc-count` feature: every allocation counted, for the memory
+// measurements of `mem-run` (mem/probe.rs). The system allocator below.
+#[cfg(feature = "alloc-count")]
+#[global_allocator]
+static ALLOC: alloc_count::Counting = alloc_count::Counting;
 
 #[derive(Parser)]
 #[command(version, about = "smoltcp over golem-p2p: throughput experiments")]
@@ -112,6 +119,16 @@ enum Cmd {
         #[command(flatten)]
         run: RunArgs,
     },
+    /// Memory per connection, the providers: endpoints that serve
+    /// `mem-run`, one `ready` line each on stdout (docs/memory-tuning.md).
+    MemHost(mem::host::HostArgs),
+    /// Memory per connection, the requestor: connects to `mem-host`'s
+    /// providers, runs the workload in phases and prints one JSON record
+    /// with its memory at every step (docs/memory-tuning.md).
+    MemRun(Box<mem::run::RunArgs>),
+    /// Checks the counting allocator (feature `alloc-count`) against
+    /// allocations of known size; exit 0 if it counts them exactly.
+    MemCheck,
     /// A whole scenario in this process: nodes on a simulated network, each
     /// with a smoltcp interface, their packets carried over golem-p2p
     /// between them, and TCP transfers between the nodes. One JSON line per
@@ -410,6 +427,15 @@ async fn run(cmd: Cmd) -> anyhow::Result<bool> {
             node::dial(&dial, specs).await
         }
         Cmd::Sim(args) => sim::run(&args).await,
+        Cmd::MemHost(args) => mem::host::run(&args).await,
+        Cmd::MemRun(args) => mem::run::run(&args).await,
+        Cmd::MemCheck => {
+            let check = mem::probe::allocator_check().ok_or_else(|| {
+                anyhow::anyhow!("this build has no counting allocator (feature alloc-count)")
+            })?;
+            println!("{check}");
+            Ok(check["ok"] == json!(true))
+        }
         #[cfg(all(feature = "kernel", target_os = "linux"))]
         Cmd::KernelAgent(args) => {
             kernel::run_agent(&args).await?;

@@ -577,6 +577,9 @@ pub struct NodeShared {
     tasks: Mutex<Vec<JoinHandle<()>>>,
     /// Connections with a datagram reader (by stable ID).
     reading: Mutex<HashSet<usize>>,
+    /// Datagram links sample their counters every millisecond
+    /// (`DatagramWait`); off for the memory measurements (`mem`).
+    sample_waits: AtomicBool,
 }
 
 impl NodeShared {
@@ -602,7 +605,14 @@ impl NodeShared {
             wake: Arc::new(Notify::new()),
             tasks: Mutex::new(Vec::new()),
             reading: Mutex::new(HashSet::new()),
+            sample_waits: AtomicBool::new(true),
         })
+    }
+
+    /// Datagram links made from now on do not sample their counters: no
+    /// timer per link and no samples held (`DatagramWait` stays empty).
+    pub fn without_wait_samples(&self) {
+        self.sample_waits.store(false, Ordering::Relaxed);
     }
 
     fn spawn(&self, f: impl Future<Output = ()> + Send + 'static) {
@@ -1079,7 +1089,9 @@ async fn datagram_writer(node: Arc<NodeShared>, link: Arc<PairLink>, drop_at: Op
             return;
         }
     };
-    tokio::spawn(sample_waits(link.clone(), conn.clone()));
+    if node.sample_waits.load(Ordering::Relaxed) {
+        tokio::spawn(sample_waits(link.clone(), conn.clone()));
+    }
     let ic = conn.iroh_connection().clone();
     let margin = node.dgram.margin;
     let to_stream = node.dgram.oversized == Oversized::Stream;

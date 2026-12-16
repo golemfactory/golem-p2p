@@ -77,6 +77,11 @@ pub struct ConnPlan {
     /// The socket's receive and send buffer (smoltcp nodes; `tcp.buffers`).
     #[serde(default)]
     pub buffers: (usize, usize),
+    /// Requester: its first request, from the start of the run (default:
+    /// as soon as the connection is established); the connection is idle
+    /// until then (`mem-run`'s phases).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_request: Option<Duration>,
 }
 
 /// What this end of a connection does.
@@ -1345,7 +1350,9 @@ fn step<S: NodeStack>(
                 c.remaining = amount;
                 c.out.first_s = at(now);
             }
-            Work::Requester { .. } => c.rr.next_at = Some(now),
+            Work::Requester { .. } => {
+                c.rr.next_at = Some(c.plan.first_request.map_or(now, |d| now.max(t0 + d)));
+            }
             _ => {}
         }
     }

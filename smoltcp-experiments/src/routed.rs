@@ -108,7 +108,7 @@ pub fn scenario(spec: &RunSpec) -> anyhow::Result<Scenario> {
 /// (`run_bound`): the largest datagram at QUIC's initial path MTU, or at
 /// the path MTU now (`carrier.mtu = "path"`), less one byte; and the facts
 /// it came from.
-fn datagram_floor(sc: &Scenario, conn: &Connection) -> anyhow::Result<(usize, Value)> {
+pub(crate) fn datagram_floor(sc: &Scenario, conn: &Connection) -> anyhow::Result<(usize, Value)> {
     let ic = conn.iroh_connection();
     let max = ic
         .max_datagram_size()

@@ -255,6 +255,7 @@ pub(crate) fn plan_seeded(
                     None
                 },
                 buffers: sc.tcp_of(client).socket_buffers(on_pair),
+                first_request: None,
             };
             per_node[server].push(ConnPlan {
                 peer: client,

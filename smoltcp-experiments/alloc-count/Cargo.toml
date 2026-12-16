@@ -1,0 +1,11 @@
+[package]
+name = "alloc-count"
+description = "A counting global allocator for smoltcp-experiments' memory measurements (the system allocator, with live and peak bytes)"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+license.workspace = true
+publish = false
+
+[dependencies]

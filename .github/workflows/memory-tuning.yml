@@ -1,0 +1,245 @@
+# Memory per connection against throughput (docs/memory-tuning.md): how
+# little memory a requestor's connection to a provider can hold, and what
+# each setting costs in throughput at round trips of 5 to 300 ms. Started
+# by hand only.
+#
+# The network is relay-compare's (harness/relay-test/netns.sh, called
+# unchanged): network namespaces joined through a router namespace, netem
+# for half the round trip on the router's link towards each node and tbf
+# under it for the rate, direct paths only, checked before the runs of each
+# network (ping, iperf3). The requestor (smoltcp-experiments mem-run: one
+# golem-p2p endpoint, smoltcp 0.14.0 as released, the VPN's packets in QUIC
+# datagrams) runs in the dialer's namespace, the provider (mem-host) in the
+# listener's, and the provider's VM is Linux: the kernel's TCP in the VM's
+# namespace behind a TAP device of the VM's MTU (1220), held by the
+# binary's kernel agent. The requestor's process counts its heap (the
+# counting allocator, feature alloc-count) and reads its resident set at
+# every step and phase.
+#
+# A cell is one of the requestor's settings on one network; its run: an
+# idle TCP connection that then sends a request a second, a bulk upload
+# and a bulk download, each on a TCP connection of its own
+# (harness/memory-tuning/mem_tuning.py). Presets: `smoke`, one job, two
+# settings on two networks, 5 s transfers, to prove that every part runs;
+# `grid`, the settings' ladder on six round trips, one job per network,
+# 30 s transfers. One run per cell; a run that does not count or misses
+# the criterion runs once more.
+#
+#   gh workflow run memory-tuning.yml -f preset=smoke
+#   gh workflow run memory-tuning.yml -f preset=grid
+#   gh workflow run memory-tuning.yml -f preset=grid \
+#     -f settings=256k,256k-quic-default,256k-drecv-16k -f nets="100mbit/36ms/0%"
+name: Memory tuning
+
+on:
+  workflow_dispatch:
+    inputs:
+      preset:
+        description: "smoke: 2 settings on 2 networks in one job, 5 s transfers; grid: the ladder (1seg to 4m and yagna) on 6 round trips at 100 Mbit/s, one job per network, 30 s transfers"
+        type: choice
+        options: [smoke, grid]
+        default: smoke
+      settings:
+        description: "Settings instead of the preset's, comma-separated: 1seg, 2seg, 16k, 32k, 64k, 128k, 256k, 1m, 4m, yagna, 256k-quic-default, 256k-dsend-16k, 256k-drecv-16k, 256k-queue-4k, 256k-tx-16k"
+        type: string
+        default: ""
+      nets:
+        description: "Networks instead of the preset's, space-separated RATE/RTT/LOSS, e.g. 100mbit/36ms/0% 500mbit/36ms/0%"
+        type: string
+        default: ""
+      duration:
+        description: "Seconds of each bulk transfer instead of the preset's"
+        type: string
+        default: ""
+      socket_buffers:
+        description: "net.core.rmem_max, wmem_max, rmem_default, wmem_default: stock (212992) or 8MiB"
+        type: choice
+        options: [stock, 8MiB]
+        default: stock
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+concurrency:
+  group: memory-tuning-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+  # golem-p2p's toolchain, pinned as in the other workflows.
+  RUST_TOOLCHAIN: "1.96.0"
+  MT_PRESET: ${{ inputs.preset }}
+  MT_SETTINGS: ${{ inputs.settings }}
+  MT_NETS: ${{ inputs.nets }}
+  MT_DURATION: ${{ inputs.duration }}
+  RC_SOCKET_BUFFERS: ${{ inputs.socket_buffers }}
+
+jobs:
+  plan:
+    name: Plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      jobs: ${{ steps.plan.outputs.jobs }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Jobs and runs
+        id: plan
+        run: >-
+          python3 harness/memory-tuning/mem_tuning.py plan --preset "$MT_PRESET"
+          --settings "$MT_SETTINGS" --nets "$MT_NETS" --duration "$MT_DURATION"
+          --github-output "$GITHUB_OUTPUT" | tee -a "$GITHUB_STEP_SUMMARY"
+
+  build:
+    name: Build
+    needs: plan
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Install Rust
+        run: |
+          rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
+          rustup default "$RUST_TOOLCHAIN"
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          shared-key: memory-tuning
+      - name: smoltcp as released
+        run: |
+          # The lock file's smoltcp must be the crates.io release.
+          python3 - <<'PY'
+          import re
+          lock = open("Cargo.lock").read()
+          pkgs = [p for p in lock.split("[[package]]") if re.search(r'^name = "smoltcp"$', p, re.M)]
+          sources = [re.search(r'^source = "(.*)"$', p, re.M) for p in pkgs]
+          print([s and s[1] for s in sources])
+          ok = sources and all(s and s[1] == "registry+https://github.com/rust-lang/crates.io-index"
+                               for s in sources)
+          raise SystemExit(0 if ok else "smoltcp does not come from crates.io")
+          PY
+      - name: Build smoltcp-experiments with the counting allocator
+        # As relay-compare's row shipped-014 builds it (smoltcp's own feature
+        # for 32 out-of-order ranges, the VM's kernel agent), with the
+        # counting allocator.
+        run: |
+          cargo build --release --locked -p smoltcp-experiments \
+            --features kernel,alloc-count,smoltcp/assembler-max-segment-count-32
+          mkdir -p "$RUNNER_TEMP/bin"
+          cp target/release/smoltcp-experiments "$RUNNER_TEMP/bin/"
+      - name: The allocator counts what it is given
+        run: |
+          cargo test --release --locked -p alloc-count
+          "$RUNNER_TEMP/bin/smoltcp-experiments" mem-check
+      - name: Versions
+        run: |
+          {
+            rustc --version
+            grep -A2 '^name = "smoltcp"$' Cargo.lock | tr '\n' ' '
+            echo
+            sha256sum "$RUNNER_TEMP/bin/smoltcp-experiments" | sed "s|$RUNNER_TEMP/bin/||"
+          } | tee "$RUNNER_TEMP/bin/BUILD-INFO"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: memory-tuning-bin
+          path: ${{ runner.temp }}/bin
+          if-no-files-found: error
+          retention-days: 7
+
+  measure:
+    name: ${{ matrix.job }}
+    needs: [plan, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        job: ${{ fromJSON(needs.plan.outputs.jobs) }}
+    env:
+      MT_JOB: ${{ matrix.job }}
+      # The requestor on two of the runner's four cores, the provider and
+      # the VM's agent on the other two.
+      MT_REQUESTOR_CPUS: "0,1"
+      MT_PROVIDER_CPUS: "2,3"
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: memory-tuning-bin
+          path: ${{ runner.temp }}/bin
+      - name: Tools
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/smoltcp-experiments"
+          echo "OUT=$RUNNER_TEMP/out/$MT_JOB" >> "$GITHUB_ENV"
+          mkdir -p "$RUNNER_TEMP/out/$MT_JOB"
+          if ! command -v iperf3 > /dev/null || ! command -v ethtool > /dev/null; then
+            # One unreachable third-party package source must not fail the job.
+            sudo -n apt-get update -qq || echo "apt-get update: some sources failed; going on"
+            sudo -n env DEBIAN_FRONTEND=noninteractive apt-get install -y -qq iperf3 ethtool > /dev/null
+          fi
+          cat "$RUNNER_TEMP/bin/BUILD-INFO"
+      - name: Namespaces
+        run: |
+          harness/relay-test/netns.sh up 2>&1 | tee "$OUT/netns-up.txt"
+          harness/relay-test/netns.sh show 2>&1 | tee "$OUT/netns-show-up.txt"
+      - name: Runner (CPU, cores, socket buffer limits)
+        run: python3 harness/relay-test/relay_compare.py environment --out "$OUT" | tee -a "$GITHUB_STEP_SUMMARY"
+      - name: Measure
+        run: >-
+          python3 harness/memory-tuning/mem_tuning.py run --preset "$MT_PRESET"
+          --settings "$MT_SETTINGS" --nets "$MT_NETS" --duration "$MT_DURATION"
+          --job "$MT_JOB" --bin "$RUNNER_TEMP/bin/smoltcp-experiments" --out "$OUT"
+      - name: Job summary
+        if: ${{ always() }}
+        run: |
+          python3 harness/memory-tuning/mem_tuning.py merge --in "$OUT" \
+            --out "$RUNNER_TEMP/job-summary" > /dev/null || true
+          head -c 200000 "$RUNNER_TEMP/job-summary/summary.md" >> "$GITHUB_STEP_SUMMARY" || true
+      - name: Remove the namespaces
+        if: ${{ always() }}
+        run: |
+          harness/relay-test/netns.sh show > "$OUT/netns-show-end.txt" 2>&1 || true
+          harness/relay-test/netns.sh down
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        if: ${{ always() }}
+        with:
+          name: memory-tuning-job-${{ matrix.job }}
+          path: ${{ runner.temp }}/out
+          if-no-files-found: warn
+          retention-days: 30
+
+  merge:
+    name: Merge
+    needs: [plan, measure]
+    if: ${{ !cancelled() && needs.plan.result == 'success' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: memory-tuning-job-*
+          path: ${{ runner.temp }}/jobs
+      - name: The grid
+        run: |
+          python3 harness/memory-tuning/mem_tuning.py merge --in "$RUNNER_TEMP/jobs" \
+            --out "$RUNNER_TEMP/merged" > /dev/null
+          # The step summary takes at most 1 MiB.
+          head -c 1000000 "$RUNNER_TEMP/merged/summary.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: memory-tuning-merged
+          path: ${{ runner.temp }}/merged
+          if-no-files-found: error
+          retention-days: 30
