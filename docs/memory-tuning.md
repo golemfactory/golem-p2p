@@ -131,6 +131,11 @@ Knobs, each one change from 256k, in no preset (input `settings`):
 buffer 16 KiB), `256k-queue-4k` (the carrier's queue), `256k-tx-16k` (the
 TCP send buffer 16 KiB).
 
+The grid's rungs with smoltcp's own congestion control on, the one change
+from the rung (`tcp.cc`): `512k-cubic` to `8m-cubic` and `512k-reno` to
+`8m-reno` (preset `grid-cc`). Every other setting has it off: QUIC's
+congestion control alone decides what leaves.
+
 Ceilings beside each rate are computed: the line's goodput (the rate
 times 1121 / 1228, the segment's share of the frame on the line) or the
 window over the round trip (the receive buffer for downloads, the send
@@ -169,6 +174,7 @@ median) does not apply.
 |---|---|---|---|---|---|
 | `smoke` | 1 | 100 Mbit/s at 5 and 150 ms | 2seg, yagna | 5 s each way | 4 (at most 8) |
 | `grid` | 7, one per network | 100 Mbit/s at 0, 5, 20, 36, 90, 150, 300 ms | 512k to 8m (5) | 30 s each way | 35 (at most 70) |
+| `grid-cc` | 7, one per network | as `grid` | 512k to 8m with smoltcp's congestion control on: `-cubic` and `-reno` (10) | 30 s each way | 70 (at most 140) |
 
 At 0 ms the line has no delay and the shaper's queue is its least, two
 frames (`netns.sh`: one bandwidth-delay product, at least two frames):
