@@ -170,18 +170,21 @@ for _floor in (0, 10, 20):
 # them within one send budget of 1 MiB.
 # `rx512k-xN`: the same with receive buffers of 512 KiB (the sizes chosen
 # for the VPN: 512 KiB to receive, a send budget of 1 MiB).
-CONNS, CONNS_512K = [], []
-for _name, _rx, _list in (("1m", MiB, CONNS), ("rx512k", 512 * KiB, CONNS_512K)):
+# `rx200k-tx400k-xN`: receive buffers of 200 KiB, a send budget of 400 KiB.
+CONNS, CONNS_512K, CONNS_200K = [], [], []
+for _name, _rx, _tx, _list in (("1m", MiB, MiB, CONNS),
+                               ("rx512k", 512 * KiB, MiB, CONNS_512K),
+                               ("rx200k-tx400k", 200 * KiB, 400 * KiB, CONNS_200K)):
     for _n in (1, 2, 4, 8, 16):
         SETTINGS[f"{_name}-x{_n}"] = {
-            "sets": BASE + ['tcp.buffers="shared-send"', "tcp.budget=1MiB",
+            "sets": BASE + ['tcp.buffers="shared-send"', f"tcp.budget={_tx // KiB}KiB",
                             f"tcp.rx-buffer={_rx}"],
-            "rx": _rx, "tx": MiB, "quic": dict(QUIC_DEFAULT), "conns": _n}
+            "rx": _rx, "tx": _tx, "quic": dict(QUIC_DEFAULT), "conns": _n}
         _list.append(f"{_name}-x{_n}")
 
 LADDER_NAMES = [n for n, _ in LADDER] + ["yagna"]
 KNOBS = ["256k-quic-default", "256k-dsend-16k", "256k-drecv-16k", "256k-queue-4k",
-         "256k-tx-16k"] + TCP_CC + PACE + CONNS + CONNS_512K
+         "256k-tx-16k"] + TCP_CC + PACE + CONNS + CONNS_512K + CONNS_200K
 NETS = [f"100mbit/{r}ms/0%" for r in (0, 5, 20, 36, 90, 150, 300)]
 # Lines as devices make them: the queue holds at least 1000 frames (a
 # network card's default), so a short line delays a burst and does not
@@ -215,6 +218,9 @@ PRESETS = {
     "conns": {"settings": CONNS, "nets": REAL, "bulk_s": 30, "job_per_net": True},
     # The same with receive buffers of 512 KiB each.
     "conns-512k": {"settings": CONNS_512K, "nets": REAL, "bulk_s": 30,
+                   "job_per_net": True},
+    # The same with 200 KiB to receive each and a send budget of 400 KiB.
+    "conns-200k": {"settings": CONNS_200K, "nets": REAL, "bulk_s": 30,
                    "job_per_net": True},
     # yagna's sizes (4 MiB to receive, a send budget of 512 KiB) with
     # smoltcp's congestion control off and with its Cubic on.

@@ -35,9 +35,9 @@ on:
   workflow_dispatch:
     inputs:
       preset:
-        description: "smoke: 2 settings on 2 networks in one job, 5 s transfers; grid: 5 settings (512k to 8m, each of a socket's two buffers) on 7 round trips (0 to 300 ms) at 100 Mbit/s, one job per network, 30 s transfers; grid-cc: the grid with smoltcp's congestion control on (Cubic and Reno, 10 settings); yagna-cc: yagna's sizes with it off and with Cubic; real: yagna's sizes on 9 lines whose queue holds at least 1000 frames (a local network, a poor wireless link, the grid's round trips); grid-real: the grid's 5 buffer sizes on those 9 lines; conns: 1, 2, 4, 8 and 16 connections at once on those lines, 1 MiB to receive each and one send budget of 1 MiB; conns-512k: the same with 512 KiB to receive each"
+        description: "smoke: 2 settings on 2 networks in one job, 5 s transfers; grid: 5 settings (512k to 8m, each of a socket's two buffers) on 7 round trips (0 to 300 ms) at 100 Mbit/s, one job per network, 30 s transfers; grid-cc: the grid with smoltcp's congestion control on (Cubic and Reno, 10 settings); yagna-cc: yagna's sizes with it off and with Cubic; real: yagna's sizes on 9 lines whose queue holds at least 1000 frames (a local network, a poor wireless link, the grid's round trips); grid-real: the grid's 5 buffer sizes on those 9 lines; conns: 1, 2, 4, 8 and 16 connections at once on those lines, 1 MiB to receive each and one send budget of 1 MiB; conns-512k: the same with 512 KiB to receive each; conns-200k: 200 KiB to receive each and a send budget of 400 KiB"
         type: choice
-        options: [smoke, grid, grid-cc, yagna-cc, real, grid-real, conns, conns-512k]
+        options: [smoke, grid, grid-cc, yagna-cc, real, grid-real, conns, conns-512k, conns-200k]
         default: smoke
       settings:
         description: "Settings instead of the preset's, comma-separated: 1seg, 2seg, 8k, 16k, 32k, 64k, 128k, 256k, 512k, 1m, 2m, 4m, 8m, yagna, 256k-quic-default, 256k-dsend-16k, 256k-drecv-16k, 256k-queue-4k, 256k-tx-16k, and 512k-cubic to 8m-cubic, 512k-reno to 8m-reno, yagna-cubic, yagna-pace0, yagna-pace10, yagna-pace20"
