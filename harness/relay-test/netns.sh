@@ -11,7 +11,8 @@
 #                 end's offloads off; the socket buffer limits
 #                 ($RC_SOCKET_BUFFERS); on every veth end, filters that
 #                 count the packets longer than 1514, 3000 and 10000 bytes;
-#                 the VM's namespace and its TAP device (below)
+#                 the VM's namespace and its TAP device (below), which the
+#                 calling user must find and open through the helper
 #   shape RATE RTT LOSS
 #                 shape the path between the two nodes for a cell, e.g.
 #                 `shape 100mbit 36ms 0.1%`
@@ -31,7 +32,8 @@
 #                 VM's TAP device's qdisc and link; each part after a line
 #                 `@@ NS DEV PART`
 #   show          the addresses, routes, qdiscs, filters and offloads as
-#                 text (for the logs)
+#                 text (for the logs); the VM's device, and its namespace
+#                 as a process started through the helper sees it
 #   down          remove the namespaces and the helper
 #
 # The measuring processes run as the calling user, not as root: `up`
@@ -39,7 +41,12 @@
 # ($RC_NSENTER, with the capability CAP_SYS_ADMIN and nothing else); a
 # process started through it (`$RC_NSENTER --net=/run/netns/rc-d -- CMD`)
 # joins the namespace and runs CMD with the user's own rights, as its own
-# process, so that the caller can stop it by its PID.
+# process, so that the caller can stop it by its PID. It joins the
+# network namespace only: CMD keeps the caller's mount namespace, and with
+# it a sysfs whose /sys/class/net lists the root namespace's devices, not
+# the node's. Netlink (ip), /proc/net, /proc/sys/net and ioctls show the
+# node's namespace; a process started through the helper must find its
+# devices there (`show` prints both views of the VM's namespace).
 #
 # The network (all addresses private to the runner):
 #
@@ -65,7 +72,8 @@
 # starts the agent that holds the device (smoltcp-experiments
 # kernel-agent) through the helper below, as the calling user, and stops
 # it by its PID; the listener's process takes the device from it for
-# each run.
+# each run. `up` fails unless the calling user, through the helper, finds
+# the device in the VM's namespace and can open it as a TAP device.
 #
 # All shaping is in the router, on its link towards the receiving node:
 # netem (half the round trip and the loss; its limit large enough that it
@@ -326,7 +334,25 @@ up() {
   as_root setcap cap_sys_admin+ep "$NSENTER"
   run "$NSENTER" --net=/run/netns/rc-d -- ip -br addr show dev eth0 \
     | grep -q 10.81.1.2 || fail "$NSENTER cannot enter rc-d"
+  vm_check
   echo "namespaces up; socket buffer limits $v in every node's namespace"
+}
+
+# The VM's device as its agent will need it: the calling user, through the
+# helper, finds it in the VM's namespace (netlink) and opens it as a TAP
+# device (TUNSETIFF, IFF_TAP | IFF_NO_PI; it stays when closed, as it
+# persists). Without both no kernel row can run: `up` fails here.
+vm_check() {
+  local enter=("$NSENTER" "--net=/run/netns/$VM_NS" --)
+  run "${enter[@]}" ip -d link show dev "$VM_DEV" \
+    || fail "the calling user does not find $VM_DEV in $VM_NS through $NSENTER"
+  run "${enter[@]}" python3 -c '
+import fcntl, os, struct, sys
+fd = os.open("/dev/net/tun", os.O_RDWR)
+fcntl.ioctl(fd, 0x400454CA, struct.pack("16sH22x", sys.argv[1].encode(), 0x1002))
+os.close(fd)
+' "$VM_DEV" || fail "the calling user cannot open $VM_DEV in $VM_NS through $NSENTER"
+  echo "$VM_NS: $VM_DEV found and opened as a TAP device by $(id -un) through $NSENTER"
 }
 
 # The VM's TAP device in its namespace, owned by the calling user (who
@@ -523,6 +549,21 @@ show() {
   in_ns "$VM_NS" ethtool -k "$VM_DEV" | grep -E ': on' || true
   in_ns "$VM_NS" sysctl net.ipv4.tcp_congestion_control net.ipv4.tcp_sack \
     net.ipv4.tcp_recovery net.ipv4.tcp_no_metrics_save net.ipv4.tcp_rmem net.ipv4.tcp_wmem
+  # Where the VM's agent runs: the namespaces as root sees them, then what a
+  # process started through the helper sees (as the calling user): its
+  # namespaces, the devices netlink shows it and those sysfs shows it.
+  echo "== $VM_NS: namespaces"
+  echo "$VM_NS: $(in_ns "$VM_NS" readlink /proc/self/ns/net)"
+  echo "this script: $(readlink /proc/self/ns/net) $(readlink /proc/self/ns/mnt)"
+  if [ -x "$NSENTER" ]; then
+    echo "== $VM_NS through $NSENTER, as $(id -un)"
+    # shellcheck disable=SC2016 # expanded by the shell in the namespace
+    run "$NSENTER" --net="/run/netns/$VM_NS" -- sh -c '
+      echo "user: $(id)"
+      echo "namespaces: $(readlink /proc/self/ns/net) $(readlink /proc/self/ns/mnt)"
+      echo "netlink: $(ip -o link show | cut -d: -f2 | tr -d " " | tr "\n" " ")"
+      echo "/sys/class/net: $(ls /sys/class/net | tr "\n" " ")"' || true
+  fi
 }
 
 down() {

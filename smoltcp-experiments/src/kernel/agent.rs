@@ -1,6 +1,8 @@
 //! The agent of a kernel node (`smoltcp-experiments kernel-agent`): runs in
 //! the node's network namespace as the normal user, started by
-//! `kernel-netns.sh up`, and serves `sim`'s runs one at a time.
+//! `kernel-netns.sh up` (or the comparison's driver), and serves `sim`'s
+//! runs one at a time. At its start it logs its user and namespaces and
+//! opens its device once; if it cannot, it stops there.
 //!
 //! Per run it opens the device (TUN, or TAP: Ethernet frames, for a VM's
 //! interface), listens, passes the device to `sim` (or `listen`, or
@@ -48,7 +50,7 @@ use crate::{
 #[derive(clap::Args, Debug, Clone)]
 pub struct AgentArgs {
     /// The TUN or TAP device, in this process's network namespace (which
-    /// of the two: its `tun_flags`).
+    /// of the two: its link information, as `ip -d link` shows it).
     #[arg(long)]
     pub device: String,
     /// The Unix socket to serve `sim` (or a listener) on.
@@ -59,8 +61,10 @@ pub struct AgentArgs {
     pub pid_file: Option<PathBuf>,
 }
 
-/// Serves runs until killed.
+/// Serves runs until killed; first makes sure that it can open its
+/// device (if not: an error, before the socket and the pid file exist).
 pub async fn run_agent(a: &AgentArgs) -> anyhow::Result<()> {
+    check_device(&a.device).context("the kernel agent cannot use its device")?;
     let _ = std::fs::remove_file(&a.socket);
     let listener = UnixListener::bind(&a.socket)
         .with_context(|| format!("listening on {}", a.socket.display()))?;
@@ -235,21 +239,160 @@ impl Shared {
     }
 }
 
-/// The device's counters (`/sys/class/net/<dev>/statistics`).
-fn dev_stats(dev: &str) -> BTreeMap<String, i64> {
-    let mut out = BTreeMap::new();
-    if let Ok(dir) = std::fs::read_dir(format!("/sys/class/net/{dev}/statistics")) {
-        for e in dir.flatten() {
-            if let (Some(n), Ok(v)) = (
-                e.file_name().to_str().map(str::to_string),
-                std::fs::read_to_string(e.path()),
-            ) && let Ok(v) = v.trim().parse()
-            {
-                out.insert(n, v);
-            }
-        }
+// The device is looked up where this process's network namespace has it:
+// netlink (`ip`), `/proc/net`, `/proc/sys/net`, ioctls. Never in sysfs:
+// `/sys/class/net` lists the network namespace of whoever mounted sysfs,
+// and a process that joined the namespace with `nsenter --net` alone (the
+// comparison's helper, harness/relay-test/netns.sh) still has the root
+// namespace's sysfs, where the device is not.
+
+/// This process's namespace of `kind` (`net:[4026532...]`).
+fn own_ns(kind: &str) -> String {
+    std::fs::read_link(format!("/proc/self/ns/{kind}"))
+        .map_or_else(|e| format!("? ({e})"), |p| p.display().to_string())
+}
+
+/// The device as this network namespace has it (`ip -d -j link show`).
+fn link(dev: &str) -> anyhow::Result<Value> {
+    let o = std::process::Command::new("ip")
+        .args(["-d", "-j", "link", "show", "dev", dev])
+        .output()
+        .context("running ip (iproute2) to find the device")?;
+    if !o.status.success() {
+        bail!(
+            "no device {dev} in this process's network namespace ({}): {}",
+            own_ns("net"),
+            String::from_utf8_lossy(&o.stderr).trim()
+        );
     }
-    out
+    let v: Value = serde_json::from_slice(&o.stdout).context("ip's JSON")?;
+    v.as_array()
+        .and_then(|a| a.first())
+        .cloned()
+        .with_context(|| format!("ip showed no device {dev}"))
+}
+
+/// Whether the device of `link` is a TAP (`Some(true)`) or a TUN
+/// (`Some(false)`) device; `None`: neither.
+fn tun_kind(link: &Value) -> Option<bool> {
+    let info = &link["linkinfo"];
+    (info["info_kind"] == "tun").then(|| info["info_data"]["type"] == "tap")
+}
+
+/// The facts of `link` for the records: kind, owner, MTU, queue, state.
+fn link_facts(link: &Value) -> Value {
+    let d = &link["linkinfo"]["info_data"];
+    json!({
+        "kind": link["linkinfo"]["info_kind"],
+        "type": d["type"],
+        "user": d["user"],
+        "group": d["group"],
+        "persist": d["persist"],
+        "pi": d["pi"],
+        "vnet_hdr": d["vnet_hdr"],
+        "multi_queue": d["multi_queue"],
+        "mtu": link["mtu"],
+        "txqlen": link["txqlen"],
+        "address": link["address"],
+        "operstate": link["operstate"],
+    })
+}
+
+/// sysfs's names of `/proc/net/dev`'s columns. There `rx_dropped`
+/// includes `rx_missed_errors`, `rx_frame_errors` the length, overrun and
+/// CRC errors, `tx_carrier_errors` the aborted, window and heartbeat
+/// errors (none of which a TAP device counts).
+const NET_DEV: [&str; 16] = [
+    "rx_bytes",
+    "rx_packets",
+    "rx_errors",
+    "rx_dropped",
+    "rx_fifo_errors",
+    "rx_frame_errors",
+    "rx_compressed",
+    "multicast",
+    "tx_bytes",
+    "tx_packets",
+    "tx_errors",
+    "tx_dropped",
+    "tx_fifo_errors",
+    "collisions",
+    "tx_carrier_errors",
+    "tx_compressed",
+];
+
+/// The device's counters (`/proc/net/dev`, the reading process's network
+/// namespace); `None`: the device is not there.
+fn dev_stats(dev: &str) -> Option<BTreeMap<String, i64>> {
+    parse_net_dev(&std::fs::read_to_string("/proc/net/dev").ok()?, dev)
+}
+
+fn parse_net_dev(text: &str, dev: &str) -> Option<BTreeMap<String, i64>> {
+    let (_, rest) = text
+        .lines()
+        .filter_map(|l| l.split_once(':'))
+        .find(|(n, _)| n.trim() == dev)?;
+    NET_DEV
+        .iter()
+        .zip(rest.split_whitespace())
+        .map(|(k, v)| Some((k.to_string(), v.parse().ok()?)))
+        .collect()
+}
+
+/// The agent's start: who it runs as, its namespaces, its device as this
+/// network namespace has it and as sysfs does, then one opening of the
+/// device (closed at once), all on stderr. An agent that cannot open its
+/// device stops here, before any run.
+fn check_device(dev: &str) -> anyhow::Result<()> {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let field = |k: &str| {
+        status
+            .lines()
+            .find_map(|l| l.strip_prefix(k))
+            .map_or("?".to_string(), |v| {
+                v.split_whitespace().collect::<Vec<_>>().join(" ")
+            })
+    };
+    eprintln!(
+        "kernel agent: pid {}, uid {}, gid {}, effective capabilities {}; namespaces {} {}",
+        std::process::id(),
+        field("Uid:"),
+        field("Gid:"),
+        field("CapEff:"),
+        own_ns("net"),
+        own_ns("mnt"),
+    );
+    let sysfs = match std::fs::read_dir("/sys/class/net") {
+        Ok(d) => {
+            let mut n: Vec<String> = d
+                .flatten()
+                .map(|e| e.file_name().to_string_lossy().into_owned())
+                .collect();
+            n.sort();
+            let more = n.len().saturating_sub(24);
+            n.truncate(24);
+            if more > 0 {
+                n.push(format!("and {more} more"));
+            }
+            n.join(" ")
+        }
+        Err(e) => format!("? ({e})"),
+    };
+    eprintln!(
+        "kernel agent: /sys/class/net (the namespace that mounted sysfs; not read for {dev}): {sysfs}"
+    );
+    let l = link(dev)?;
+    eprintln!(
+        "kernel agent: {dev} in this network namespace: {}",
+        link_facts(&l)
+    );
+    let tap = tun_kind(&l).with_context(|| format!("{dev} is not a TUN or TAP device"))?;
+    drop(open_tun(dev, tap)?);
+    eprintln!(
+        "kernel agent: {dev} opened as a {} device and closed again",
+        if tap { "TAP" } else { "TUN" }
+    );
+    Ok(())
 }
 
 fn read_trim(path: &str) -> Option<String> {
@@ -337,14 +480,6 @@ fn sysctls() -> BTreeMap<String, String> {
     out
 }
 
-/// Whether `dev` is a TAP device (`IFF_TAP` in its `tun_flags`); `None`:
-/// not a TUN or TAP device.
-fn is_tap(dev: &str) -> Option<bool> {
-    let f = read_trim(&format!("/sys/class/net/{dev}/tun_flags"))?;
-    let f = u32::from_str_radix(f.trim_start_matches("0x"), 16).ok()?;
-    Some(f & 0x0002 != 0)
-}
-
 /// Opens the TUN or TAP device for passing on (as a plain descriptor).
 fn open_tun(dev: &str, tap: bool) -> anyhow::Result<OwnedFd> {
     let mut b = tokio_tun::Tun::builder().name(dev);
@@ -382,47 +517,66 @@ async fn session(s: UnixStream, a: &AgentArgs) -> anyhow::Result<()> {
         bail!("expected the run's plan");
     };
     let mut open = *open;
-    let tap = is_tap(&a.device).unwrap_or(false);
-    let prepared = match prepare(&open, a, tap).await {
-        Ok(p) => open_tun(&a.device, tap).map(|fd| (p, fd)),
+    let prepared = match prepare(&open, a).await {
+        Ok(p) => open_tun(&a.device, p.tap).map(|fd| (p, fd)),
         Err(e) => Err(e),
     };
-    let ((listeners, info, before, mss_clamp), fd) = match prepared {
+    let (p, fd) = match prepared {
         Ok(p) => p,
         Err(e) => {
+            eprintln!("kernel agent: run refused: {e:#}");
             send_no_fd(&mut wr).await?;
             write_line(&mut wr, &FromAgent::Failed(format!("{e:#}"))).await?;
             return Ok(());
         }
     };
-    open.mss_clamp = mss_clamp;
+    open.mss_clamp = p.mss_clamp;
     send_fd(wr.as_ref(), fd.as_fd()).await?;
     drop(fd);
-    write_line(&mut wr, &FromAgent::Ready(info)).await?;
+    write_line(&mut wr, &FromAgent::Ready(p.info)).await?;
     let in_us = match read_line(&mut lines).await? {
         Some(ToAgent::Start { in_us }) => in_us,
         _ => return Ok(()),
     };
     let t0 = Instant::now() + Duration::from_micros(in_us);
-    run(open, listeners, before, t0, &a.device, &mut lines, &mut wr).await
+    run(
+        open,
+        p.listeners,
+        p.before,
+        t0,
+        &a.device,
+        &mut lines,
+        &mut wr,
+    )
+    .await
 }
 
 /// The counters before the run.
 struct Before {
     counters: BTreeMap<String, i64>,
-    dev: BTreeMap<String, i64>,
+    /// `None`: the device's counters could not be read.
+    dev: Option<BTreeMap<String, i64>>,
     qdisc: Value,
 }
 
-async fn prepare(
-    open: &Open,
-    a: &AgentArgs,
+/// A run's preparation: its listeners, the Ready facts, the counters
+/// before it, the MSS its sockets are clamped to, and whether the device
+/// is a TAP device.
+struct Prepared {
+    listeners: Vec<(u16, TcpListener)>,
+    info: Value,
+    before: Before,
+    mss_clamp: Option<u32>,
     tap: bool,
-) -> anyhow::Result<(Vec<(u16, TcpListener)>, Value, Before, Option<u32>)> {
+}
+
+async fn prepare(open: &Open, a: &AgentArgs) -> anyhow::Result<Prepared> {
     let dev = &a.device;
-    let mtu: usize = read_trim(&format!("/sys/class/net/{dev}/mtu"))
-        .and_then(|m| m.parse().ok())
-        .with_context(|| format!("no device {dev} in this namespace"))?;
+    let l = link(dev)?;
+    let tap = tun_kind(&l).with_context(|| format!("{dev} is not a TUN or TAP device"))?;
+    let mtu = l["mtu"]
+        .as_u64()
+        .with_context(|| format!("ip gave no MTU of {dev}"))? as usize;
     // A device MTU above the run's (the datagram carrier's floor, say):
     // the sockets' MSS is clamped to the run's MTU instead.
     if mtu < open.mtu {
@@ -467,14 +621,16 @@ async fn prepare(
     let info = json!({
         "device": dev,
         "tap": tap,
-        "mac": tap.then(|| read_trim(&format!("/sys/class/net/{dev}/address"))),
+        "mac": if tap { l["address"].clone() } else { Value::Null },
+        "link": link_facts(&l),
+        "netns": own_ns("net"),
         "features_on": features_on(dev),
         // 1, or no file: no IPv6 on the device.
         "ipv6_disabled": read_trim(&format!("/proc/sys/net/ipv6/conf/{dev}/disable_ipv6")),
         "accept_any": open.accept_any,
         "mtu": mtu,
         "mss_clamp": mss_clamp,
-        "tx_queue_len": read_trim(&format!("/sys/class/net/{dev}/tx_queue_len")),
+        "tx_queue_len": l["txqlen"],
         "qdisc": root_qdisc(&q).map(|r| r["kind"].clone()),
         "qdisc_options": root_qdisc(&q).map(|r| r["options"].clone()),
         "kernel": read_trim("/proc/sys/kernel/osrelease"),
@@ -485,7 +641,13 @@ async fn prepare(
         dev: dev_stats(dev),
         qdisc: q,
     };
-    Ok((listeners, info, before, mss_clamp))
+    Ok(Prepared {
+        listeners,
+        info,
+        before,
+        mss_clamp,
+        tap,
+    })
 }
 
 /// The run: the workload from `t0` until `Stop`, then the result.
@@ -653,7 +815,11 @@ async fn run(
         c.kernel = sh.kernel_tcp(i);
     }
     let counters = diag::delta(&before.counters, &diag::counters());
-    let devd = diag::delta(&before.dev, &dev_stats(dev));
+    // `null`: not read (no drops can be told).
+    let devd = match (&before.dev, dev_stats(dev)) {
+        (Some(b), Some(a)) => json!(diag::delta(b, &a)),
+        _ => Value::Null,
+    };
     let q = qdisc(dev).await;
     let (qlen_max, backlog_max) = *qmax.lock().expect("poisoned");
     let qd = |v: &Value, k: &str| root_qdisc(v).and_then(|r| r[k].as_i64()).unwrap_or(0);
@@ -980,5 +1146,63 @@ async fn wait_fin_acked(sh: &Shared, diag: &mut Diag, i: usize) -> Result<(), St
             Err(e) => return Err(e.to_string()),
         }
         tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn device_counters_from_proc_net_dev() {
+        let text = "Inter-|   Receive                                                |  Transmit
+ face |bytes    packets errs drop fifo frame compressed multicast|bytes    packets errs drop fifo colls carrier compressed
+    lo:    1200      12    0    0    0     0          0         0     1200      12    0    0    0     0       0          0
+   vm0:12345678  9000    0    2    0     0          0         0 87654321    8000    0   17    0     0       0          0
+";
+        let s = parse_net_dev(text, "vm0").expect("vm0 is there");
+        assert_eq!(s["rx_bytes"], 12_345_678);
+        assert_eq!(s["rx_dropped"], 2);
+        assert_eq!(s["tx_packets"], 8000);
+        assert_eq!(s["tx_dropped"], 17);
+        assert_eq!(s.len(), NET_DEV.len());
+        assert!(parse_net_dev(text, "vm1").is_none());
+        assert!(parse_net_dev(text, "m0").is_none());
+    }
+
+    #[test]
+    fn device_kind_from_ip_link() {
+        // `ip -d -j link show dev vm0` (iproute2 6.1) of a TAP device made
+        // by `ip tuntap add dev vm0 mode tap user runner group runner`.
+        let tap: Value = serde_json::from_str(
+            r#"{"ifindex":2,"ifname":"vm0","flags":["NO-CARRIER","BROADCAST","MULTICAST","UP"],
+            "mtu":1220,"qdisc":"fq_codel","operstate":"DOWN","txqlen":10000,"link_type":"ether",
+            "address":"16:9b:6e:1f:4c:39","linkinfo":{"info_kind":"tun","info_data":{"type":"tap",
+            "pi":false,"vnet_hdr":false,"multi_queue":false,"persist":true,"user":"runner",
+            "group":"runner"}}}"#,
+        )
+        .expect("JSON");
+        assert_eq!(tun_kind(&tap), Some(true));
+        let f = link_facts(&tap);
+        assert_eq!(f["user"], "runner");
+        assert_eq!(f["mtu"], 1220);
+        assert_eq!(f["address"], "16:9b:6e:1f:4c:39");
+        let mut tun = tap.clone();
+        tun["linkinfo"]["info_data"]["type"] = json!("tun");
+        assert_eq!(tun_kind(&tun), Some(false));
+        let veth: Value =
+            serde_json::from_str(r#"{"ifname":"eth0","mtu":1500,"linkinfo":{"info_kind":"veth"}}"#)
+                .expect("JSON");
+        assert_eq!(tun_kind(&veth), None);
+        let lo: Value = serde_json::from_str(r#"{"ifname":"lo","mtu":65536}"#).expect("JSON");
+        assert_eq!(tun_kind(&lo), None);
+    }
+
+    #[test]
+    fn a_missing_device_is_named_with_the_namespace() {
+        let e = link("rc-no-such-device0").expect_err("no such device");
+        let e = format!("{e:#}");
+        assert!(e.contains("no device rc-no-such-device0"), "{e}");
+        assert!(e.contains("net:["), "{e}");
     }
 }

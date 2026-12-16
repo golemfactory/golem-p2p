@@ -44,11 +44,13 @@ Linux, so that everything but the kernel's part runs.
 """
 
 import argparse
+import array
 import csv
 import json
 import os
 import re
 import shutil
+import socket
 import statistics
 import subprocess
 import sys
@@ -450,6 +452,32 @@ def run_job(a):
     out = a.out
     out.mkdir(parents=True, exist_ok=True)
     rate, rtt, loss = mine[0]["rate"], mine[0]["rtt"], mine[0]["loss"]
+    a.cpus = os.environ.get("RC_CPUS") or f"0-{os.cpu_count() - 1}"
+    wraps(a)
+    todo = [k for c in mine for k in keys_of(c)]
+    # The VM's agent before anything else: a job whose kernel rows cannot
+    # run stops here, before the check and the runs.
+    agent, a.vm_agent = None, None
+    if any(k[0] == "vpn" and vc.kernel_vm(k[1]) for k in todo):
+        try:
+            agent = start_vm_agent(a, out)
+            probe_vm_agent(a, out)
+        except (RuntimeError, OSError) as e:
+            if agent:
+                stop_vm_agent(agent)
+            sys.exit(f"relay_compare: the job stops before measuring: {e}")
+    try:
+        measure_job(a, mine, todo, runs, duration, (rate, rtt, loss))
+    finally:
+        if agent:
+            stop_vm_agent(agent)
+    (out / "show-after.txt").write_text(netns("show", check=False).stdout)
+
+
+def measure_job(a, mine, todo, runs, duration, shape):
+    """The job's check, then its runs (run_job's part with the agent up)."""
+    out = a.out
+    rate, rtt, loss = shape
     (out / "shape.json").write_text(netns("shape", rate, rtt, loss).stdout)
     # The network's counters around the check: kernel TCP's batches at the
     # nodes' links and what reached the router.
@@ -462,13 +490,11 @@ def run_job(a):
     print(f"check: {chk.stdout.strip()}", file=sys.stderr, flush=True)
     (out / "show-before.txt").write_text(netns("show", check=False).stdout)
     a.duration = duration
-    a.cpus = os.environ.get("RC_CPUS") or f"0-{os.cpu_count() - 1}"
     # The proposed row's budget per pair: the path's bytes, rate times
     # round trip plus the bottleneck's queue (one more). The old-tx row's
     # send buffer: one bandwidth-delay product.
     a.budget = kib(2 * bdp_bytes(rate, rtt))
     a.old_tx_buffer = kib(max(128 << 10, bdp_bytes(rate, rtt)))
-    wraps(a)
     (out / "settings.json").write_text(json.dumps({
         "net": a.net, "cells": [c["text"] for c in mine], "runs": runs,
         "duration": duration, "budget": a.budget,
@@ -478,28 +504,16 @@ def run_job(a):
         "standin_vm_sets": vc.vm_sets(False),
         "vm_agent": "fake (loopback)" if LOOPBACK else "kernel-agent"},
         indent=1) + "\n")
-    todo = [k for c in mine for k in keys_of(c)]
     results = []
-    agent, a.vm_agent = None, None
-    if any(k[0] == "vpn" and vc.kernel_vm(k[1]) for k in todo):
-        agent = start_vm_agent(a, out)
-    try:
-        with open(out / "results.jsonl", "a") as rf:
-            for i in range(runs):
-                for key in todo:
-                    results.append(one_run(a, key, i, (rate, rtt, loss), rf))
-            # Validity rule 5 (docs/ya-relay-comparison.md, section 10):
-            # where the runs of a row are not within 20 % of their median,
-            # one more.
+    with open(out / "results.jsonl", "a") as rf:
+        for i in range(runs):
             for key in todo:
-                if spread_too_wide([v for v in results if v["key"] == list(key)]):
-                    results.append(one_run(a, key, runs, (rate, rtt, loss), rf))
-    finally:
-        if agent:
-            proc, tmp = agent
-            proc.stop()
-            shutil.rmtree(tmp, ignore_errors=True)
-    (out / "show-after.txt").write_text(netns("show", check=False).stdout)
+                results.append(one_run(a, key, i, (rate, rtt, loss), rf))
+        # Validity rule 5 (docs/ya-relay-comparison.md, section 10): where
+        # the runs of a row are not within 20 % of their median, one more.
+        for key in todo:
+            if spread_too_wide([v for v in results if v["key"] == list(key)]):
+                results.append(one_run(a, key, runs, (rate, rtt, loss), rf))
 
 
 def start_vm_agent(a, out):
@@ -507,7 +521,9 @@ def start_vm_agent(a, out):
     the shipped build's kernel-agent on netns.sh's TAP device, or on
     loopback ya-relay-measure's stand-in for it. Its socket in a short
     temporary directory (a Unix socket's path is short); a.vm_agent names
-    it. The process and the directory, for the end of the job."""
+    it. The process and the directory, for the end of the job. The agent
+    opens its device once at its start and exits if it cannot: then this
+    raises, with the agent's log."""
     tmp = Path(tempfile.mkdtemp(prefix="rc-vm-"))
     sock, pid = tmp / "agent.sock", tmp / "agent.pid"
     if LOOPBACK:
@@ -523,14 +539,73 @@ def start_vm_agent(a, out):
         if p.p.poll() is not None:
             break
         time.sleep(0.1)
-    if not sock.exists():
-        p.stop()
-        shutil.rmtree(tmp, ignore_errors=True)
-        tail = (out / "vm-agent.log").read_text()[-400:]
-        raise RuntimeError(f"the VM's agent did not start: {tail}")
+    if not sock.exists() or p.p.poll() is not None:
+        code = p.p.poll()
+        stop_vm_agent((p, tmp))
+        log = (out / "vm-agent.log").read_text().strip()
+        why = "it exited with status " + str(code) if code is not None \
+            else "no socket within 20 s"
+        raise RuntimeError(f"the VM's agent did not start ({why}); its log:\n{log[-2000:]}")
     a.vm_agent = str(sock)
     print(f"VM agent: pid {p.pid}, {' '.join(args[:2])}", file=sys.stderr, flush=True)
     return p, tmp
+
+
+def stop_vm_agent(agent):
+    proc, tmp = agent
+    proc.stop()
+    shutil.rmtree(tmp, ignore_errors=True)
+
+
+# The VM's addresses as the rows' plans have them: ya-relay-measure's VM
+# (rows old*) and smoltcp-experiments' router scenario, node 1 (shipped,
+# proposed), both on the VM's device, at its MTU.
+VM_PLAN_ADDRS = ("192.168.8.2", "10.99.0.2")
+VM_MTU = 1220
+
+
+def probe_vm_agent(a, out):
+    """Asks the agent for its device as a row's listener does, once per
+    address of VM_PLAN_ADDRS: a plan without connections, then the
+    descriptor and Ready (the run then ends unstarted). The answers go to
+    vm-agent-probe.json; an agent that refuses, or sends no descriptor,
+    raises with its words."""
+    answers = {}
+    for addr in VM_PLAN_ADDRS:
+        plan = {"Open": {
+            "node": 1, "addr": addr, "mtu": VM_MTU, "conns": [],
+            "verify": False, "stall": {"secs": 0, "nanos": 200_000_000},
+            "cc": None, "nodelay": False,
+            "sample": {"secs": 0, "nanos": 100_000_000}, "accept_any": True}}
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as s:
+            s.settimeout(20)
+            try:
+                s.connect(a.vm_agent)
+                s.sendall(json.dumps(plan).encode() + b"\n")
+                byte, anc, _, _ = s.recvmsg(1, socket.CMSG_SPACE(4))
+                fds = array.array("i")
+                for level, kind, data in anc:
+                    if level == socket.SOL_SOCKET and kind == socket.SCM_RIGHTS:
+                        fds.frombytes(data[:len(data) - len(data) % fds.itemsize])
+                for fd in fds:
+                    os.close(fd)
+                line = s.makefile("rb").readline()
+            except OSError as e:
+                raise RuntimeError(f"the VM's agent did not answer at {addr}: {e}")
+        try:
+            answer = json.loads(line)
+        except ValueError:
+            answer = {"Failed": f"no answer ({line[:200]!r})"}
+        answers[addr] = answer
+        if "Ready" not in answer or byte != b"F" or not fds:
+            (out / "vm-agent-probe.json").write_text(json.dumps(answers) + "\n")
+            why = answer.get("Failed") or answer
+            raise RuntimeError(f"the VM's agent cannot serve a run at {addr}: {why}")
+    (out / "vm-agent-probe.json").write_text(json.dumps(answers) + "\n")
+    r = answers[VM_PLAN_ADDRS[0]]["Ready"]
+    print(f"VM agent: device {r.get('device', '-')}, tap {r.get('tap')}, "
+          f"mtu {r.get('mtu')}, link {json.dumps(r.get('link'))}",
+          file=sys.stderr, flush=True)
 
 
 # Linux's ipfrag_time for a new namespace (seconds), and a margin.

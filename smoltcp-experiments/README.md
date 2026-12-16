@@ -378,7 +378,13 @@ no offloads), gives it node K's default address (`10.99.0.K+1/16`) and
 brings it up, turns IPv6 off and sets `net.ipv4.tcp_no_metrics_save = 1`
 (each run starts without what earlier connections left); nothing else
 differs from the kernel's defaults. Then it starts `smoltcp-experiments
-kernel-agent` in the namespace as the calling user. `set K|all KEY=VALUE`
+kernel-agent` in the namespace as the calling user. The agent finds its
+device through netlink (`ip -d -j link show`) and `/proc/net/dev`, never
+sysfs, whose `/sys/class/net` lists the namespace of whoever mounted it:
+so it may join the namespace with `nsenter --net` alone, as the shaped
+network of `harness/relay-test` starts it. At its start it logs its user
+and namespaces and opens its device once; if it cannot, it exits before
+it listens. `set K|all KEY=VALUE`
 changes the device's MTU, its queue length (`txqueuelen`), its queue
 discipline (`qdisc`: built in or already loaded; the script never loads a
 module), `tcp_rmem`, `tcp_wmem` and the congestion control (one the kernel

@@ -342,8 +342,12 @@ def dial_and_collect(a, dial, work, listener):
     listener.wait(15)
     v = last_json(work / "dialer.out")
     if v is None:
-        tail = (work / "dialer.log").read_text()[-400:]
-        raise RuntimeError(f"dialer exit {code}: {tail}")
+        # Its own error line if it has one (on one line: the summaries
+        # list the first), else its log's end.
+        log = (work / "dialer.log").read_text()
+        errors = [x for x in log.splitlines() if x.startswith("error:")]
+        why = errors[-1] if errors else " | ".join(log[-400:].splitlines())
+        raise RuntimeError(f"dialer exit {code}: {why}")
     v["dialer_exit"] = code
     v["udp_sockets"] = socks
     return v

@@ -1088,6 +1088,19 @@ names. As built (source, unless marked):
   reports the run's change of the namespace's counters (what `nstat`
   shows), of the device's (`tx_dropped`, `rx_dropped`) and of its queue
   discipline's, the namespace's TCP settings and its own threads' CPU.
+  The helper joins the network namespace only, so the agent keeps the
+  root namespace's sysfs, which does not list `vm0` (below): it finds the
+  device through netlink (`ip -d -j link show`) and reads its counters
+  from `/proc/net/dev`, both of which show its own namespace.
+* *Before any measuring.* `netns.sh up` fails unless the runner's user,
+  through the helper, finds `vm0` in `rc-v` and opens it as a TAP device.
+  The agent, at its start, logs its user, capabilities and namespaces,
+  the device as netlink and as sysfs show it, and opens the device once;
+  if it cannot, it exits. `relay_compare.py` starts it before the job's
+  check and then asks it for the device as a row's listener does, once
+  for each of the two addresses (a plan without connections; the answers
+  are kept as `vm-agent-probe.json`). If the agent exits or refuses, the
+  job stops there, with the agent's log, and measures nothing.
 * *`ya-relay-measure`*: `dial --vm kernel`, `listen --vm-agent SOCKET`
   (`src/vmkernel.rs`). The requestor's stack picks its own client ports,
   so each of the agent's connections takes the next connection on its
@@ -1111,9 +1124,35 @@ names. As built (source, unless marked):
   the summary has a table of the VM's kernel per row (below), and the
   device's drops make a run not count (rule 3, below).
 
-Not covered by a run yet: everything above that needs the namespaces.
-This machine cannot make them, so the smoke run is the first test of the
-device, the agent in its namespace and Linux's part. On loopback
+**What the first smoke run with Linux as the VM found** (measured, unless
+marked). Every run of a kernel row was refused at its start: the agent
+answered "no device vm0 in this namespace". In the old rows the
+dialer's error line said the same; the summary showed only the line
+before it (it now shows the error line). The stand-in rows and the bulk
+rows ran as before: all complete, none marked. The device was there:
+`netns.sh show` listed `vm0` in `rc-v`, a persistent TAP device owned by
+the runner's user, MTU 1220, queue 10 000, up and without carrier (no
+one held it). The agent was in `rc-v`'s network namespace: the job's
+environment, read through the same helper, has that namespace's
+`net.ipv4.tcp_no_metrics_save = 1`, which only `rc-v` sets. The agent read
+the device's MTU, type, address, queue length and counters from
+`/sys/class/net/vm0`. sysfs lists the network devices of the namespace
+of the process that mounted it (source: Linux, `fs/sysfs/mount.c`, the
+mount's namespace tag); `ip netns exec` mounts a new sysfs for that
+reason (source: iproute2, `lib/namespace.c`, `netns_switch`), and the
+helper, `nsenter --net`, does not. So the agent saw the root namespace's
+devices there and no `vm0` (inferred; `kernel-netns.sh`, which starts the
+agent through `ip netns exec`, never met it). The fix: the agent no
+longer reads sysfs (above), and the checks before any measuring (above)
+stop a job whose VM cannot run. Its next test is the next smoke run.
+
+Not covered by a run yet: the agent's opening of the device in its
+namespace and everything after it. This machine cannot make the
+namespaces, so the smoke run is the first test of the device, the agent
+in its namespace and Linux's part. Here the agent's start without its
+device (it exits, naming its namespace), the driver's stop before
+measuring and its probe against an agent that refuses have run
+(measured). On loopback
 (`RC_LOOPBACK=1`), `ya-relay-measure fake-vm-agent` stands in for the
 agent: it speaks the agent's protocol and passes one end of a socket pair
 (a frame per datagram) instead of the device, with the smoltcp stand-in
@@ -1145,22 +1184,23 @@ probes as the sender of downloads, which decides whether the old
 receiver's defects (10.2) matter for yagna, and Linux as the receiver
 of uploads.
 
-**Tested so far**: two smoke runs and two full runs of the workflow,
+**Tested so far**: three smoke runs and two full runs of the workflow,
 which ran every part (the namespaces, the offloads, the counting filters,
 netem with tbf under it in the router, the entering helper, iperf3, every
-row and the merge); the network script with shellcheck and a dry run of its
-commands; the workflow with actionlint and zizmor; and the driver end to end
-on loopback (`RC_LOOPBACK=1`, the network script replaced by a stand-in that
-prints the counters as tc and ip print them). The second full run tested
-the changes made after the first: the new check (valid on all ten
-networks), the corrected balance, the reassembly counters, the VM's
-interface (no old run made a fragment, every `old-frag` run did) and
-`run.grace` (every run complete). The wait after `old-frag` runs has run
-only on loopback, where there are no fragments to wait for, and its
-waiting and its limit with counters made up for the test; the next run
-with the row is its test on a runner. Linux as the VM has run only on
-loopback, with the agent's stand-in (above): the VM's namespace, its
-device and the agent there have not run yet.
+row and the merge) but Linux as the VM; the network script with shellcheck
+and a dry run of its commands; the workflow with actionlint and zizmor;
+and the driver end to end on loopback (`RC_LOOPBACK=1`, the network script
+replaced by a stand-in that prints the counters as tc and ip print them).
+The second full run tested the changes made after the first: the new check
+(valid on all ten networks), the corrected balance, the reassembly
+counters, the VM's interface (no old run made a fragment, every `old-frag`
+run did) and `run.grace` (every run complete). The wait after `old-frag`
+runs has run only on loopback, where there are no fragments to wait for,
+and its waiting and its limit with counters made up for the test; the next
+run with the row is its test on a runner. Linux as the VM has run on a
+runner once, in a smoke run where the agent could not find its device
+(above), and otherwise only on loopback, with the agent's stand-in: the
+VM's TCP has not carried a run yet.
 
 **What it leaves out**: yagna itself above the libraries (GSB, the
 websocket of the VPN, the exe unit), relayed paths, NATs and real paths,
