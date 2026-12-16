@@ -1230,7 +1230,8 @@ As built (source, unless marked):
 
 * *The VM.* `netns.sh up` makes a fifth namespace, `rc-v`, with no link
   to the others and a TAP device, `vm0`, owned by the runner's user: IP
-  MTU 1220, a queue (`txqueuelen`) of 100 000 frames (10 000 up to the
+  MTU 1220, a queue (`txqueuelen`) of as many frames as the runner's
+  kernel takes, up to 100 000 (`up` prints the figure; 10 000 up to the
   third run, in which no row filled it), the VM's address in
   both tools (192.168.8.2/24 for `ya-relay-measure`, 10.99.0.2/16 for
   node 1 of `smoltcp-experiments`' router scenario), every offload off
@@ -1347,8 +1348,8 @@ frame from its socket when it takes it, so neither the queue discipline
 nor TCP Small Queues hold the VM's TCP back
 (`docs/kernel-tcp-over-quic.md`, section 6); a real VM's frames wait in
 the VM runtime's queue, which has no limit (that document, section 12),
-and the device's queue stands for it (100 000 frames since the fourth
-run: a row without a receive limit can leave more than 10 000 waiting
+and the device's queue stands for it (longer than 10 000 frames since
+the fourth run: a row without a receive limit can leave more than 10 000 waiting
 when its carrier pushes back, which in a real VM is waiting, not loss).
 When it is full, as when
 golem-p2p's listener stops reading while its carrier is full, the device
