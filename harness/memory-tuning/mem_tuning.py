@@ -143,7 +143,7 @@ SETTINGS["256k-tx-16k"] = own(_k, 16 * KiB, matched(_k))
 LADDER_NAMES = [n for n, _ in LADDER] + ["yagna"]
 KNOBS = ["256k-quic-default", "256k-dsend-16k", "256k-drecv-16k", "256k-queue-4k",
          "256k-tx-16k"]
-NETS = [f"100mbit/{r}ms/0%" for r in (5, 20, 36, 90, 150, 300)]
+NETS = [f"100mbit/{r}ms/0%" for r in (0, 5, 20, 36, 90, 150, 300)]
 
 PRESETS = {
     # Proves every part: two settings (the smallest that holds a segment
@@ -152,8 +152,9 @@ PRESETS = {
     "smoke": {"settings": ["2seg", "yagna"],
               "nets": ["100mbit/5ms/0%", "100mbit/150ms/0%"],
               "bulk_s": 5, "job_per_net": False},
-    # The grid: its rungs on six round trips at 100 Mbit/s, one job per
-    # network, 30 s each way.
+    # The grid: its rungs on seven round trips at 100 Mbit/s, one job per
+    # network, 30 s each way. At 0 ms the line has no delay and its queue
+    # is the shaper's least, two frames.
     "grid": {"settings": GRID, "nets": NETS, "bulk_s": 30, "job_per_net": True},
 }
 
@@ -500,6 +501,9 @@ def ceilings(rec):
         rtt = float(rec["rtt"][:-2]) / 1000
     except (KeyError, TypeError, ValueError):
         return None, None
+    if rtt <= 0:
+        # No delay: no window limits the rate.
+        return round(line, 2), round(line, 2)
     return (round(min(line, d.get("tx", 0) * 8 / rtt / 1e6), 2),
             round(min(line, d.get("rx", 0) * 8 / rtt / 1e6), 2))
 

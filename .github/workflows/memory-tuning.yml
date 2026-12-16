@@ -35,7 +35,7 @@ on:
   workflow_dispatch:
     inputs:
       preset:
-        description: "smoke: 2 settings on 2 networks in one job, 5 s transfers; grid: 5 settings (512k to 8m, each of a socket's two buffers) on 6 round trips at 100 Mbit/s, one job per network, 30 s transfers"
+        description: "smoke: 2 settings on 2 networks in one job, 5 s transfers; grid: 5 settings (512k to 8m, each of a socket's two buffers) on 7 round trips (0 to 300 ms) at 100 Mbit/s, one job per network, 30 s transfers"
         type: choice
         options: [smoke, grid]
         default: smoke

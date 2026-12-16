@@ -168,7 +168,12 @@ median) does not apply.
 | preset | jobs | networks | settings | transfers | runs |
 |---|---|---|---|---|---|
 | `smoke` | 1 | 100 Mbit/s at 5 and 150 ms | 2seg, yagna | 5 s each way | 4 (at most 8) |
-| `grid` | 6, one per network | 100 Mbit/s at 5, 20, 36, 90, 150, 300 ms | 512k to 8m (5) | 30 s each way | 30 (at most 60) |
+| `grid` | 7, one per network | 100 Mbit/s at 0, 5, 20, 36, 90, 150, 300 ms | 512k to 8m (5) | 30 s each way | 35 (at most 70) |
+
+At 0 ms the line has no delay and the shaper's queue is its least, two
+frames (`netns.sh`: one bandwidth-delay product, at least two frames):
+a line that holds almost nothing, not a local network with its own
+queues. The ceiling there is the line's goodput.
 
 `mem_tuning.py plan` prints each job's runs and minutes. Inputs
 `settings`, `nets` and `duration` replace the preset's; `nets` takes any
