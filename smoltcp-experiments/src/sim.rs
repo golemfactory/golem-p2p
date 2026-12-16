@@ -854,6 +854,7 @@ async fn run_bound(
             margin: datagram_margin(send_buffer),
             oversized: sc.carrier.oversized,
             read_rate: sc.carrier.read_rate()?,
+            pace: sc.carrier.pace()?,
         };
         let s = NodeShared::new(
             i,
@@ -1957,6 +1958,24 @@ mod tests {
         let w = &v["pairs"][0]["carrier"][0]["datagram_wait"];
         assert!(w["samples"].as_u64().unwrap() > 0, "{w}");
         assert!(w["quic"]["packets"].as_u64().unwrap() > 0, "{w}");
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+    async fn three_nodes_datagram_paced() {
+        let v = check_with(
+            THREE,
+            "datagram",
+            &["carrier.pace=true", "carrier.pace-floor=20ms"],
+        )
+        .await;
+        // Each writer took its packets' credit at a rate from QUIC.
+        for pair in v["pairs"].as_array().unwrap() {
+            for link in pair["carrier"].as_array().unwrap() {
+                let p = &link["pace"];
+                assert!(p["rates"].as_u64().unwrap() > 0, "{p}");
+                assert!(p["rate_mbit"].as_f64().unwrap() > 0.0, "{p}");
+            }
+        }
     }
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]

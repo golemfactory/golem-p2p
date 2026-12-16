@@ -136,6 +136,16 @@ from the rung (`tcp.cc`): `512k-cubic` to `8m-cubic` and `512k-reno` to
 `8m-reno` (preset `grid-cc`). Every other setting has it off: QUIC's
 congestion control alone decides what leaves.
 
+The requestor's carrier can pace what it hands to QUIC (`carrier.pace`,
+off by default): credit comes at QUIC's congestion window per round trip
+of the selected path, the round trip taken as at least `carrier.pace-floor`,
+and at most two full datagrams of credit are kept (`carrier.pace-burst`)
+beyond what the rate brings in a millisecond. Settings `yagna-pace0`,
+`yagna-pace10` and `yagna-pace20` are yagna's sizes with the pacer and a
+floor of 0, 10 and 20 ms; they are in no preset. A run's records hold the
+pacer's waits and the rate, window and round trip it worked with, per
+phase (`phase_records[].pace`); the summary does not show them.
+
 Ceilings beside each rate are computed: the line's goodput (the rate
 times 1121 / 1228, the segment's share of the frame on the line) or the
 window over the round trip (the receive buffer for downloads, the send

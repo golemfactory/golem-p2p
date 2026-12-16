@@ -153,9 +153,20 @@ SETTINGS["yagna-cubic"] = {**SETTINGS["yagna"],
                            "sets": SETTINGS["yagna"]["sets"] + ["tcp.cc=cubic"]}
 TCP_CC.append("yagna-cubic")
 
+# yagna's sizes with the requestor's carrier pacing what it hands to QUIC
+# (`carrier.pace`): at QUIC's window per round trip, the round trip at
+# least 0, 10 or 20 ms, a credit of two datagrams (the default).
+PACE = []
+for _floor in (0, 10, 20):
+    SETTINGS[f"yagna-pace{_floor}"] = {
+        **SETTINGS["yagna"],
+        "sets": SETTINGS["yagna"]["sets"] + ["carrier.pace=true",
+                                             f"carrier.pace-floor={_floor}ms"]}
+    PACE.append(f"yagna-pace{_floor}")
+
 LADDER_NAMES = [n for n, _ in LADDER] + ["yagna"]
 KNOBS = ["256k-quic-default", "256k-dsend-16k", "256k-drecv-16k", "256k-queue-4k",
-         "256k-tx-16k"] + TCP_CC
+         "256k-tx-16k"] + TCP_CC + PACE
 NETS = [f"100mbit/{r}ms/0%" for r in (0, 5, 20, 36, 90, 150, 300)]
 
 PRESETS = {

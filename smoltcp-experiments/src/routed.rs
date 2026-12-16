@@ -185,6 +185,7 @@ impl Prepared {
             margin: datagram_margin(1 << 20),
             oversized: sc.carrier.oversized,
             read_rate: sc.carrier.read_rate()?,
+            pace: sc.carrier.pace()?,
         };
         let shared = NodeShared::new(
             me,

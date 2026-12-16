@@ -173,6 +173,10 @@ async fn step(
                 margin: datagram_margin(1 << 20),
                 oversized: sc.carrier.oversized,
                 read_rate: sc.carrier.read_rate()?,
+                // The pacer (`carrier.pace`) paces the requestor's carrier
+                // only: this one carries the VM's ACKs of the uploads and
+                // its downloads, which the kernel's TCP paces itself.
+                pace: None,
             };
             let shared = NodeShared::new(
                 node,

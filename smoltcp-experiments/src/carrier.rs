@@ -84,6 +84,8 @@ pub struct DatagramOptions {
     /// The most bytes per second the reader takes from QUIC (a slow
     /// reader); `None`: as fast as the stack takes them.
     pub read_rate: Option<u64>,
+    /// The writer's pacer (`datagram` only); `None`: off.
+    pub pace: Option<Pace>,
 }
 
 impl Default for DatagramOptions {
@@ -92,7 +94,246 @@ impl Default for DatagramOptions {
             margin: DATAGRAM_MARGIN,
             oversized: Oversized::Drop,
             read_rate: None,
+            pace: None,
         }
+    }
+}
+
+/// The datagram writer's pacer (`carrier.pace`): the packets it hands to
+/// QUIC, retransmissions and ACKs alike, in order, take credit that comes
+/// at QUIC's congestion window per round trip of the selected path, the
+/// round trip at least `floor`. The credit kept is at most `burst` full
+/// datagrams plus what the rate brings in a millisecond: the timer wakes
+/// on whole milliseconds, and with less the timer, not the rate, would
+/// limit the writer (two datagrams a millisecond, 19 Mbit/s). An idle
+/// writer saves no more, and a late wake brings no more. One pacer per
+/// QUIC connection, shared by its writers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Pace {
+    pub floor: std::time::Duration,
+    pub burst: u32,
+}
+
+/// What a datagram takes in QUIC's congestion window beyond the packet it
+/// carries: the short header, the DATAGRAM frame and the AEAD tag (about
+/// 25 bytes). The pacer charges each packet that much more.
+const DATAGRAM_FRAMING: usize = 25;
+
+/// The granularity of the pacer's timer (tokio's).
+const PACE_TICK: std::time::Duration = std::time::Duration::from_millis(1);
+
+/// The pacer's rate, bytes per second: the window over the round trip, the
+/// round trip at least `floor`. `None` without a window, or without a
+/// round trip and a floor (before QUIC measured one).
+fn pace_rate(cwnd: u64, rtt: std::time::Duration, floor: std::time::Duration) -> Option<f64> {
+    let d = rtt.max(floor);
+    if cwnd == 0 || d.is_zero() {
+        return None;
+    }
+    Some(cwnd as f64 / d.as_secs_f64())
+}
+
+/// The most credit a pacer keeps at `rate` (bytes): `burst` datagrams of
+/// `full` bytes and a timer tick's worth of the rate.
+fn pace_cap(burst: u32, full: usize, rate: f64) -> f64 {
+    f64::from(burst) * full as f64 + rate * PACE_TICK.as_secs_f64()
+}
+
+/// A pacer's credit in bytes.
+#[derive(Debug, Default)]
+struct Credit {
+    bytes: f64,
+    /// When it was last brought up to date; `None` before the first use
+    /// (it starts full).
+    at: Option<std::time::Instant>,
+}
+
+impl Credit {
+    /// Adds what `rate` (bytes per second) brought since the last call,
+    /// keeping at most `cap`.
+    fn refill(&mut self, now: std::time::Instant, rate: f64, cap: f64) {
+        self.bytes = match self.at {
+            None => cap,
+            Some(at) => {
+                let earned = rate * now.saturating_duration_since(at).as_secs_f64();
+                (self.bytes + earned).min(cap)
+            }
+        };
+        self.at = Some(now);
+    }
+
+    /// Takes the credit of the leading `charges` it covers, in order (none
+    /// past the first it does not cover); returns how many.
+    fn take(&mut self, charges: impl IntoIterator<Item = usize>) -> usize {
+        let mut n = 0;
+        for c in charges {
+            if self.bytes < c as f64 {
+                break;
+            }
+            self.bytes -= c as f64;
+            n += 1;
+        }
+        n
+    }
+
+    /// Returns `bytes` taken but not used.
+    fn give_back(&mut self, bytes: usize) {
+        self.bytes += bytes as f64;
+    }
+
+    /// How long until the credit covers `charge` at `rate`.
+    fn wait_for(&self, charge: usize, rate: f64) -> std::time::Duration {
+        let short = charge as f64 - self.bytes;
+        if short <= 0.0 {
+            return std::time::Duration::ZERO;
+        }
+        std::time::Duration::from_secs_f64(short / rate)
+    }
+}
+
+/// The selected path's congestion window and round trip, as QUIC reports
+/// them (`Quic::of`).
+fn selected_path(ic: &golem_p2p::iroh::endpoint::Connection) -> Option<(u64, std::time::Duration)> {
+    let paths = ic.paths();
+    let p = paths.iter().find(|p| p.is_selected())?.stats();
+    Some((p.cwnd, p.rtt))
+}
+
+/// One QUIC connection's pacer ([`Pace`]): the credit its writers share,
+/// and its counters.
+pub struct ConnPacer {
+    pace: Pace,
+    /// A full datagram's charge: the carrier's largest packet and the
+    /// framing.
+    full: usize,
+    credit: Mutex<Credit>,
+    waits: AtomicU64,
+    waited_ns: AtomicU64,
+    /// Packets let through without credit: QUIC gave no rate.
+    unpaced: AtomicU64,
+    /// The rate (bytes per second), window and round trip (ns) of the last
+    /// computation, and how many there were.
+    rate: AtomicU64,
+    cwnd: AtomicU64,
+    rtt_ns: AtomicU64,
+    rates: AtomicU64,
+}
+
+/// A snapshot of a pacer's counters.
+#[derive(Debug, Clone, Copy, Default, Serialize)]
+pub struct PaceStats {
+    /// Times the writer waited for credit, and the time it waited (ms).
+    pub waits: u64,
+    pub waited_ms: f64,
+    /// Packets let through without credit (QUIC gave no rate).
+    pub unpaced: u64,
+    /// The last rate (Mbit/s), window (bytes) and round trip (ms) it
+    /// worked with, and how many times it computed one.
+    pub rate_mbit: f64,
+    pub cwnd: u64,
+    pub rtt_ms: f64,
+    pub rates: u64,
+}
+
+impl PaceStats {
+    /// Counters added up (the last values: the largest).
+    pub fn sum(all: impl IntoIterator<Item = PaceStats>) -> Self {
+        all.into_iter()
+            .fold(PaceStats::default(), |a, s| PaceStats {
+                waits: a.waits + s.waits,
+                waited_ms: a.waited_ms + s.waited_ms,
+                unpaced: a.unpaced + s.unpaced,
+                rate_mbit: a.rate_mbit.max(s.rate_mbit),
+                cwnd: a.cwnd.max(s.cwnd),
+                rtt_ms: a.rtt_ms.max(s.rtt_ms),
+                rates: a.rates + s.rates,
+            })
+    }
+}
+
+impl ConnPacer {
+    fn new(pace: Pace, mtu: usize) -> Self {
+        Self {
+            pace,
+            full: mtu + DATAGRAM_FRAMING,
+            credit: Mutex::new(Credit::default()),
+            waits: AtomicU64::new(0),
+            waited_ns: AtomicU64::new(0),
+            unpaced: AtomicU64::new(0),
+            rate: AtomicU64::new(0),
+            cwnd: AtomicU64::new(0),
+            rtt_ns: AtomicU64::new(0),
+            rates: AtomicU64::new(0),
+        }
+    }
+
+    pub fn stats(&self) -> PaceStats {
+        let l = |a: &AtomicU64| a.load(Ordering::Relaxed);
+        let r = |x: f64, d: f64| (x * d).round() / d;
+        PaceStats {
+            waits: l(&self.waits),
+            waited_ms: r(l(&self.waited_ns) as f64 / 1e6, 1e3),
+            unpaced: l(&self.unpaced),
+            rate_mbit: r(l(&self.rate) as f64 * 8.0 / 1e6, 1e3),
+            cwnd: l(&self.cwnd),
+            rtt_ms: r(l(&self.rtt_ns) as f64 / 1e6, 1e3),
+            rates: l(&self.rates),
+        }
+    }
+
+    /// Waits until the credit covers the first of `packets` (which is no
+    /// larger than QUIC's datagram limit `max`), then takes the credit of
+    /// as many of them as it covers, in order, up to the first larger than
+    /// `max`. Returns how many (at least one), and whether they took
+    /// credit: without a rate from QUIC all of them go, uncharged.
+    async fn admit(
+        &self,
+        ic: &golem_p2p::iroh::endpoint::Connection,
+        packets: &[Bytes],
+        max: usize,
+    ) -> (usize, bool) {
+        let charges = || {
+            packets
+                .iter()
+                .take_while(|p| p.len() <= max)
+                .map(|p| p.len() + DATAGRAM_FRAMING)
+        };
+        let first = charges().next().unwrap_or(self.full);
+        loop {
+            let path = selected_path(ic);
+            let rate = path.and_then(|(cwnd, rtt)| pace_rate(cwnd, rtt, self.pace.floor));
+            let (Some((cwnd, rtt)), Some(rate)) = (path, rate) else {
+                self.unpaced
+                    .fetch_add(packets.len() as u64, Ordering::Relaxed);
+                return (packets.len(), false);
+            };
+            self.rate.store(rate as u64, Ordering::Relaxed);
+            self.cwnd.store(cwnd, Ordering::Relaxed);
+            self.rtt_ns.store(rtt.as_nanos() as u64, Ordering::Relaxed);
+            self.rates.fetch_add(1, Ordering::Relaxed);
+            let wait = {
+                let mut c = self.credit.lock().expect("poisoned");
+                let now = std::time::Instant::now();
+                let cap = pace_cap(self.pace.burst, self.full, rate).max(first as f64);
+                c.refill(now, rate, cap);
+                let n = c.take(charges());
+                if n > 0 {
+                    return (n, true);
+                }
+                c.wait_for(first, rate)
+            };
+            self.waits.fetch_add(1, Ordering::Relaxed);
+            let t = std::time::Instant::now();
+            tokio::time::sleep(wait).await;
+            self.waited_ns
+                .fetch_add(t.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        }
+    }
+
+    /// Returns the credit of packets admitted but not handed to QUIC.
+    fn give_back(&self, packets: &[Bytes]) {
+        let b = packets.iter().map(|p| p.len() + DATAGRAM_FRAMING).sum();
+        self.credit.lock().expect("poisoned").give_back(b);
     }
 }
 
@@ -333,6 +574,9 @@ pub struct CarrierStats {
     pub in_queue: QueueStats,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub datagram_wait: Option<DatagramWait>,
+    /// The pacer of the link's connection, if on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub pace: Option<PaceStats>,
     pub error: Option<String>,
 }
 
@@ -480,6 +724,8 @@ pub struct PairLink {
     error: Mutex<Option<String>>,
     /// Datagram carriers: the sampled counters.
     waits: Mutex<Vec<WaitSample>>,
+    /// The datagram writer's pacer, if on.
+    pacer: Mutex<Option<Arc<ConnPacer>>>,
 }
 
 impl PairLink {
@@ -551,6 +797,12 @@ impl PairLink {
             out_queue: self.out.stats(),
             in_queue: self.inq.stats(),
             datagram_wait: DatagramWait::of(&self.waits.lock().expect("poisoned")),
+            pace: self
+                .pacer
+                .lock()
+                .expect("poisoned")
+                .as_ref()
+                .map(|p| p.stats()),
             error: self.error.lock().expect("poisoned").clone(),
         }
     }
@@ -580,6 +832,8 @@ pub struct NodeShared {
     /// Datagram links sample their counters every millisecond
     /// (`DatagramWait`); off for the memory measurements (`mem`).
     sample_waits: AtomicBool,
+    /// The datagram writers' pacers, one per connection (by stable ID).
+    pacers: Mutex<HashMap<usize, Arc<ConnPacer>>>,
 }
 
 impl NodeShared {
@@ -606,7 +860,24 @@ impl NodeShared {
             tasks: Mutex::new(Vec::new()),
             reading: Mutex::new(HashSet::new()),
             sample_waits: AtomicBool::new(true),
+            pacers: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// The pacer of `conn` (`dgram.pace`), made by its first writer.
+    fn pacer(&self, conn: &Connection, pace: Pace) -> Arc<ConnPacer> {
+        self.pacers
+            .lock()
+            .expect("poisoned")
+            .entry(conn.stable_id())
+            .or_insert_with(|| Arc::new(ConnPacer::new(pace, self.mtu)))
+            .clone()
+    }
+
+    /// The pacers' counters added up; `None` while there is none.
+    pub fn pace_stats(&self) -> Option<PaceStats> {
+        let p = self.pacers.lock().expect("poisoned");
+        (!p.is_empty()).then(|| PaceStats::sum(p.values().map(|c| c.stats())))
     }
 
     /// Datagram links made from now on do not sample their counters: no
@@ -676,6 +947,7 @@ impl NodeShared {
             writer: Mutex::new((None, Some(tx))),
             error: Mutex::new(None),
             waits: Mutex::new(Vec::new()),
+            pacer: Mutex::new(None),
         });
         links.insert((peer, lane), link.clone());
         drop(links);
@@ -1095,6 +1367,15 @@ async fn datagram_writer(node: Arc<NodeShared>, link: Arc<PairLink>, drop_at: Op
     let ic = conn.iroh_connection().clone();
     let margin = node.dgram.margin;
     let to_stream = node.dgram.oversized == Oversized::Stream;
+    // The pacer paces what waits for room, not what `drop_at` drops.
+    let pacer = match (node.dgram.pace, drop_at) {
+        (Some(pace), None) => {
+            let p = node.pacer(&conn, pace);
+            *link.pacer.lock().expect("poisoned") = Some(p.clone());
+            Some(p)
+        }
+        _ => None,
+    };
     let mut oversized = OversizedStream {
         stream: None,
         failed: false,
@@ -1156,13 +1437,19 @@ async fn datagram_writer(node: Arc<NodeShared>, link: Arc<PairLink>, drop_at: Op
                 rest = &rest[1..];
                 continue;
             }
+            // With the pacer: as many as its credit covers (at least this
+            // one, once it does).
+            let (paced, charged) = match &pacer {
+                Some(p) => p.admit(&ic, rest, max).await,
+                None => (rest.len(), false),
+            };
             // As many as fit into the send buffer without displacing
             // queued datagrams, in one call (`send_many_datagrams` drops the
             // oldest to make room); else wait for room for one.
             let space = send_room(&ic, &link, margin);
             let mut k = 0;
             let mut used = 0;
-            while k < rest.len()
+            while k < paced
                 && rest[k].len() <= max
                 && used + rest[k].len() + DATAGRAM_OVERHEAD <= space
             {
@@ -1189,6 +1476,11 @@ async fn datagram_writer(node: Arc<NodeShared>, link: Arc<PairLink>, drop_at: Op
                 }
                 r
             };
+            // The credit of what was admitted and not handed goes back.
+            if charged && let Some(p) = &pacer {
+                let handed = *r.as_ref().unwrap_or(&0);
+                p.give_back(&rest[handed..paced]);
+            }
             match r {
                 Ok(k) => {
                     sent_bytes += rest[..k].iter().map(|p| p.len() as u64).sum::<u64>();
@@ -1301,6 +1593,94 @@ mod tests {
         assert_eq!((w.packets, w.left), (3, 0));
         assert_eq!((w.p50_ms, w.max_ms), (1.0, 1.0));
         assert_eq!(fifo_waits(&[]).packets, 0);
+    }
+
+    #[test]
+    fn pace_rate_and_cap() {
+        let ms = std::time::Duration::from_millis;
+        // QUIC's initial window over 5 ms, or over a floor of 20 ms.
+        assert_eq!(pace_rate(12_000, ms(5), ms(0)), Some(2_400_000.0));
+        assert_eq!(pace_rate(12_000, ms(5), ms(20)), Some(600_000.0));
+        assert_eq!(pace_rate(12_000, ms(36), ms(20)), Some(12_000.0 / 0.036));
+        // No window, or no round trip and no floor: no rate.
+        assert_eq!(pace_rate(0, ms(5), ms(20)), None);
+        assert_eq!(pace_rate(12_000, ms(0), ms(0)), None);
+        assert_eq!(pace_rate(12_000, ms(0), ms(20)), Some(600_000.0));
+        // Two datagrams of the carrier's MTU (1161) and their framing, and
+        // a millisecond of the rate.
+        let full = 1161 + DATAGRAM_FRAMING;
+        assert_eq!(pace_cap(2, full, 600_000.0), (2 * 1186 + 600) as f64);
+    }
+
+    #[test]
+    fn credit_is_taken_in_order_and_capped() {
+        let t0 = std::time::Instant::now();
+        let at = |us: u64| t0 + std::time::Duration::from_micros(us);
+        let (rate, cap) = (1_000_000.0, 3000.0);
+        let mut c = Credit::default();
+        // It starts full.
+        c.refill(at(0), rate, cap);
+        assert_eq!(c.bytes, 3000.0);
+        // In order: the third does not fit, so neither does the fourth.
+        assert_eq!(c.take([1000, 1000, 1500, 100]), 2);
+        assert_eq!(c.bytes, 1000.0);
+        // 1 ms brings 1000 bytes; 500 µs more are needed for 2500.
+        c.refill(at(1000), rate, cap);
+        assert_eq!(c.bytes, 2000.0);
+        assert_eq!(c.take([2500]), 0);
+        assert_eq!(
+            c.wait_for(2500, rate),
+            std::time::Duration::from_micros(500)
+        );
+        assert_eq!(c.wait_for(1500, rate), std::time::Duration::ZERO);
+        // What was taken and not used goes back.
+        assert_eq!(c.take([1500]), 1);
+        c.give_back(1500);
+        assert_eq!(c.bytes, 2000.0);
+        // Idle for a second, or a wake 50 ms late: never more than the cap.
+        c.refill(at(1_001_000), rate, cap);
+        assert_eq!(c.bytes, 3000.0);
+        assert_eq!(c.take([3000]), 1);
+        c.refill(at(1_051_000), rate, cap);
+        assert_eq!(c.bytes, 3000.0);
+        // A clock that went back brings nothing.
+        c.refill(at(1_000_000), rate, cap);
+        assert_eq!(c.bytes, 3000.0);
+    }
+
+    /// A writer that always has packets, waking on whole milliseconds (the
+    /// timer's granularity): the share of the rate it reaches with a credit
+    /// of `burst` datagrams, with or without a millisecond of the rate.
+    fn paced_share(rate: f64, burst: u32, tick: bool) -> f64 {
+        let full = 1161 + DATAGRAM_FRAMING;
+        let cap = if tick {
+            pace_cap(burst, full, rate)
+        } else {
+            f64::from(burst) * full as f64
+        };
+        let t0 = std::time::Instant::now();
+        let mut c = Credit::default();
+        let mut sent = 0usize;
+        // One second: each wake takes what the credit covers, then the
+        // timer fires at the next whole millisecond.
+        for ms in 0..1000u64 {
+            c.refill(t0 + std::time::Duration::from_millis(ms), rate, cap);
+            sent += c.take(std::iter::repeat_n(full, 1000)) * full;
+        }
+        sent as f64 / rate
+    }
+
+    #[test]
+    fn credit_keeps_up_with_a_millisecond_timer() {
+        // 100 Mbit/s and 4.8 Mbit/s (12 kB over 20 ms).
+        for rate in [12_500_000.0, 600_000.0] {
+            let share = paced_share(rate, 2, true);
+            assert!(share > 0.95 && share < 1.05, "{rate}: {share}");
+        }
+        // Two datagrams a millisecond at most without the tick's worth:
+        // 19 Mbit/s of 100.
+        let share = paced_share(12_500_000.0, 2, false);
+        assert!(share < 0.2, "{share}");
     }
 
     #[test]

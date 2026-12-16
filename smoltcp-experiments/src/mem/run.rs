@@ -35,7 +35,7 @@ use super::{
     probe::{self, Snapshot},
 };
 use crate::{
-    carrier::{DatagramOptions, NodeShared, datagram_margin},
+    carrier::{DatagramOptions, NodeShared, PaceStats, datagram_margin},
     report::round,
     router::{self, ConnOutcome, ConnPlan, Meter, NodeOutcome, NodePlan, Work},
     spec,
@@ -281,6 +281,43 @@ struct PhaseRecord {
     quic: Quic,
     /// The process's CPU in the phase, its busiest thread's share.
     cpu: Option<crate::report::Cpu>,
+    /// The carrier's pacer in the phase, if on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pace: Option<PacePhase>,
+}
+
+/// The carrier's pacers (`carrier.pace`) in a phase: their waits, and the
+/// rate, window and round trip they worked with, read every
+/// `PACE_READING` (the readings at which a pacer had computed a rate since
+/// the one before).
+#[derive(Debug, Clone, Serialize)]
+struct PacePhase {
+    waits: u64,
+    waited_ms: f64,
+    unpaced: u64,
+    readings: usize,
+    rate_mbit: Value,
+    cwnd: Value,
+    rtt_ms: Value,
+}
+
+/// How often the phases read the carrier's pacers.
+const PACE_READING: Duration = Duration::from_millis(100);
+
+impl PacePhase {
+    fn of(before: Option<PaceStats>, after: PaceStats, readings: &[PaceStats]) -> Self {
+        let b = before.unwrap_or_default();
+        let of = |f: fn(&PaceStats) -> f64| spread(&readings.iter().map(f).collect::<Vec<_>>());
+        PacePhase {
+            waits: after.waits.saturating_sub(b.waits),
+            waited_ms: round(after.waited_ms - b.waited_ms, 3),
+            unpaced: after.unpaced.saturating_sub(b.unpaced),
+            readings: readings.len(),
+            rate_mbit: of(|r| r.rate_mbit),
+            cwnd: of(|r| r.cwnd as f64),
+            rtt_ms: of(|r| r.rtt_ms),
+        }
+    }
 }
 
 /// Phases after the first are read from this long before their planned
@@ -299,7 +336,8 @@ fn boundary(t0: Instant, s: f64) -> Instant {
 }
 
 /// Reads the process at each phase boundary (`boundary`) and every
-/// `every`, until the last (open) phase ends with `closing`.
+/// `every`, until the last (open) phase ends with `closing`; with
+/// `pacing`, that node's carrier pacers every `PACE_READING` too.
 async fn sample_phases(
     origin: Instant,
     t0: Instant,
@@ -307,19 +345,35 @@ async fn sample_phases(
     conns: Vec<Connection>,
     every: Duration,
     mut closing: oneshot::Receiver<()>,
+    pacing: Option<Arc<NodeShared>>,
 ) -> (Vec<PhaseRecord>, Vec<(f64, Option<u64>, Option<u64>)>) {
     let mut records = Vec::new();
     let mut series = Vec::new();
     let mut next_sample = t0;
     for p in phases {
         tokio::time::sleep_until(boundary(t0, p.start_s).into()).await;
+        // The pacers' readings: room made before the phase's first reading
+        // of the process.
+        let mut readings: Vec<PaceStats> = match (&pacing, p.end_s) {
+            (None, _) => Vec::new(),
+            (Some(_), Some(e)) => Vec::with_capacity(
+                ((e - p.start_s).max(0.0) / PACE_READING.as_secs_f64()) as usize + 2,
+            ),
+            (Some(_), None) => Vec::with_capacity(64),
+        };
         probe::reset_peaks();
         let at_start = probe::snapshot(origin);
         let meter = crate::report::CpuMeter::start();
         let q0 = Quic::sum(&conns);
+        let pace0 = pacing.as_ref().and_then(|s| s.pace_stats());
+        let mut rates = pace0.map_or(0, |s| s.rates);
+        let mut next_pace = Instant::now() + PACE_READING;
         let end = p.end_s.map(|e| boundary(t0, e));
         loop {
-            let wake = end.map_or(next_sample, |e| e.min(next_sample));
+            let mut wake = end.map_or(next_sample, |e| e.min(next_sample));
+            if pacing.is_some() {
+                wake = wake.min(next_pace);
+            }
             let ended = tokio::select! {
                 _ = tokio::time::sleep_until(wake.into()) => end.is_some_and(|e| Instant::now() >= e),
                 _ = &mut closing, if end.is_none() => true,
@@ -329,6 +383,19 @@ async fn sample_phases(
                 series.push((round(t0.elapsed().as_secs_f64(), 3), s.heap, s.rss_kib));
                 while next_sample <= Instant::now() {
                     next_sample += every;
+                }
+            }
+            if let Some(shared) = &pacing
+                && Instant::now() >= next_pace
+            {
+                if let Some(r) = shared.pace_stats()
+                    && r.rates > rates
+                {
+                    rates = r.rates;
+                    readings.push(r);
+                }
+                while next_pace <= Instant::now() {
+                    next_pace += PACE_READING;
                 }
             }
             if ended {
@@ -344,6 +411,10 @@ async fn sample_phases(
             at_end,
             quic: Quic::sum(&conns).since(&q0),
             cpu: meter.read(),
+            pace: pacing
+                .as_ref()
+                .and_then(|s| s.pace_stats())
+                .map(|after| PacePhase::of(pace0, after, &readings)),
         });
     }
     (records, series)
@@ -426,6 +497,7 @@ pub async fn run(args: &RunArgs) -> anyhow::Result<bool> {
         margin: datagram_margin(tuning.datagram_send_buffer.unwrap_or(1 << 20)),
         oversized: sc.carrier.oversized,
         read_rate: sc.carrier.read_rate()?,
+        pace: sc.carrier.pace()?,
     };
     let mut all_ids = vec![me];
     all_ids.extend(&ids);
@@ -538,6 +610,7 @@ pub async fn run(args: &RunArgs) -> anyhow::Result<bool> {
         conns.clone(),
         args.sample,
         closing_rx,
+        dgram.pace.map(|_| shared.clone()),
     ));
     let task = tokio::spawn(router::run(
         shared.clone(),

@@ -40,7 +40,7 @@ on:
         options: [smoke, grid, grid-cc, yagna-cc]
         default: smoke
       settings:
-        description: "Settings instead of the preset's, comma-separated: 1seg, 2seg, 8k, 16k, 32k, 64k, 128k, 256k, 512k, 1m, 2m, 4m, 8m, yagna, 256k-quic-default, 256k-dsend-16k, 256k-drecv-16k, 256k-queue-4k, 256k-tx-16k, and 512k-cubic to 8m-cubic, 512k-reno to 8m-reno, yagna-cubic"
+        description: "Settings instead of the preset's, comma-separated: 1seg, 2seg, 8k, 16k, 32k, 64k, 128k, 256k, 512k, 1m, 2m, 4m, 8m, yagna, 256k-quic-default, 256k-dsend-16k, 256k-drecv-16k, 256k-queue-4k, 256k-tx-16k, and 512k-cubic to 8m-cubic, 512k-reno to 8m-reno, yagna-cubic, yagna-pace0, yagna-pace10, yagna-pace20"
         type: string
         default: ""
       nets:

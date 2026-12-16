@@ -24,6 +24,8 @@ use golem_p2p_sim::{
 };
 use serde::{Deserialize, Deserializer, Serialize, de};
 
+use crate::carrier::Pace;
+
 /// The whole scenario, after defaults and overrides.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, rename_all = "kebab-case")]
@@ -528,6 +530,19 @@ pub struct CarrierConfig {
     /// (`"100mbit"`; a slow reader). Default: as fast as the stack takes.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub read_rate: Option<String>,
+    /// The datagram carrier (with back-pressure): pace what the writer
+    /// hands to QUIC at QUIC's congestion window per round trip of the
+    /// selected path (`carrier::Pace`). Off by default.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub pace: bool,
+    /// The least round trip the pacer divides by (`"20ms"`). Default 0:
+    /// the measured round trip.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace_floor: Option<String>,
+    /// The pacer's credit at most, in full datagrams (beyond what the rate
+    /// brings in a millisecond). Default 2.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pace_burst: Option<u32>,
 }
 
 impl Default for CarrierConfig {
@@ -539,6 +554,9 @@ impl Default for CarrierConfig {
             mtu: MtuPolicy::Initial,
             oversized: Oversized::Drop,
             read_rate: None,
+            pace: false,
+            pace_floor: None,
+            pace_burst: None,
         }
     }
 }
@@ -591,6 +609,29 @@ impl CarrierConfig {
             units::Rate::Bps(b) => Ok(Some((b / 8).max(1))),
             units::Rate::Unlimited => Ok(None),
         }
+    }
+
+    /// The datagram carrier's pacer, if on (`pace`, `pace-floor`,
+    /// `pace-burst`).
+    pub fn pace(&self) -> anyhow::Result<Option<Pace>> {
+        if !self.pace {
+            ensure!(
+                self.pace_floor.is_none() && self.pace_burst.is_none(),
+                "carrier.pace-floor and carrier.pace-burst need carrier.pace = true"
+            );
+            return Ok(None);
+        }
+        ensure!(
+            self.kind == CarrierKind::Datagram,
+            "carrier.pace applies to the datagram carrier (kind \"datagram\") only"
+        );
+        let floor = match &self.pace_floor {
+            Some(f) => parse_duration(f)?,
+            None => Duration::ZERO,
+        };
+        let burst = self.pace_burst.unwrap_or(2);
+        ensure!(burst >= 1, "carrier.pace-burst: at least 1 datagram");
+        Ok(Some(Pace { floor, burst }))
     }
 
     pub fn limit(&self) -> anyhow::Result<Limit> {
@@ -1180,6 +1221,7 @@ impl Scenario {
         self.tcp.check()?;
         self.carrier.limit()?;
         self.carrier.read_rate()?;
+        self.carrier.pace()?;
         self.quic.tuning()?;
         if self.carrier.kind.is_datagram() {
             ensure!(
@@ -1458,6 +1500,59 @@ mod tests {
             ],
         );
         assert!(sc.is_err() || sc.unwrap().network.topology(Path::new(".")).is_err());
+    }
+
+    #[test]
+    fn carrier_pacer_settings() {
+        let dgram = || "carrier.kind=\"datagram\"".to_string();
+        let sc = parse(PAIR, &[dgram()]).unwrap();
+        assert_eq!(sc.carrier.pace().unwrap(), None);
+        for floor in [None, Some("carrier.pace-floor=0ms")] {
+            let mut sets = vec![dgram(), "carrier.pace=true".to_string()];
+            sets.extend(floor.map(String::from));
+            let sc = parse(PAIR, &sets).unwrap();
+            assert_eq!(
+                sc.carrier.pace().unwrap(),
+                Some(Pace {
+                    floor: Duration::ZERO,
+                    burst: 2
+                })
+            );
+        }
+        let sc = parse(
+            PAIR,
+            &[
+                dgram(),
+                "carrier.pace=true".into(),
+                "carrier.pace-floor=20ms".into(),
+                "carrier.pace-burst=4".into(),
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            sc.carrier.pace().unwrap(),
+            Some(Pace {
+                floor: Duration::from_millis(20),
+                burst: 4
+            })
+        );
+        // Not without the switch, the datagram carrier only (with
+        // back-pressure), a credit of a datagram at least.
+        for sets in [
+            vec![dgram(), "carrier.pace-floor=20ms".into()],
+            vec!["carrier.pace=true".into()],
+            vec![
+                "carrier.kind=\"datagram-drop\"".into(),
+                "carrier.pace=true".into(),
+            ],
+            vec![
+                dgram(),
+                "carrier.pace=true".into(),
+                "carrier.pace-burst=0".into(),
+            ],
+        ] {
+            assert!(parse(PAIR, &sets).is_err(), "{sets:?}");
+        }
     }
 
     #[test]
