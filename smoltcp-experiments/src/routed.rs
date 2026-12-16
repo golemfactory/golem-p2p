@@ -160,7 +160,12 @@ impl Prepared {
     ) -> anyhow::Result<Self> {
         let sc = scenario(spec)?;
         let datagram = sc.carrier.kind.is_datagram();
-        let mut mtu = sc.tcp.mtu;
+        // The carrier's MTU: the larger interface of the two ends, at most
+        // the dialer's choice and the largest datagram. Each end's own
+        // interface is its `tcp.mtu` within it: a node may set its own (a
+        // VM whose runtime sets its interface), and the MSS each end
+        // advertises keeps the other's segments within it.
+        let mut mtu = sc.max_mtu();
         if let Some(m) = spec.router.as_ref().and_then(|r| r.mtu) {
             mtu = mtu.min(m);
         }
@@ -194,7 +199,7 @@ impl Prepared {
         let plan = NodePlan {
             addr: sc.nodes[me].addr.expect("filled in"),
             tcp: sc.tcp_of(me),
-            mtu,
+            mtu: sc.iface_mtu(me, mtu),
             conns: std::mem::take(&mut per_node[me]),
             verify: sc.run.verify,
             stall: sc.run.stall,
@@ -213,9 +218,10 @@ impl Prepared {
         })
     }
 
-    /// The IP MTU of this end's interface.
+    /// The carrier's MTU, the largest IP packet of either end; the
+    /// listener takes it as the dialer's choice.
     pub fn mtu(&self) -> usize {
-        self.plan.mtu
+        self.shared.mtu
     }
 
     /// The carriers, for the listener's accept loop.

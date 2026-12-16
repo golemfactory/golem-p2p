@@ -26,6 +26,8 @@ yagna pins and builds with the toolchain ya-relay pins
 stack (ya-relay-stack 0.5.0 at the revision yagna pins, smoltcp 0.8.1)
 inside one direct session, their packets on the unreliable channel as
 yagna's net service sends them, against a stand-in for the VM
-(`src/vpn.rs`; section 11 of the document). `vpn_compare.py` sweeps the
-connection count for it and for golem-p2p (`smoltcp-experiments`, router
-carrier) and summarizes each cell (`python3 vpn_compare.py --help`).
+(`src/vpn.rs`; section 11 of the document) whose interface has the IP MTU
+the VM runtime gives a VM, 1220 (`--vm-mtu` changes it). `vpn_compare.py`
+sweeps the connection count for it and for golem-p2p
+(`smoltcp-experiments`, router carrier) and summarizes each cell
+(`python3 vpn_compare.py --help`).

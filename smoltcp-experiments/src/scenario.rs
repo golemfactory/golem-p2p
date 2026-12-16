@@ -143,7 +143,9 @@ pub struct LossModel {
 #[serde(default, deny_unknown_fields, rename_all = "kebab-case")]
 pub struct Tcp {
     /// IP MTU of the interfaces (the MSS is 40 bytes less). With the
-    /// datagram carrier it is lowered to the largest QUIC datagram.
+    /// datagram carrier it is lowered to the largest QUIC datagram. A node
+    /// may have its own (`node.N.tcp.mtu`); its segments then fit the
+    /// smaller of its own and its peer's MSS.
     pub mtu: usize,
     /// Receive and transmit buffer of every TCP socket (unless the two
     /// below are given).
@@ -1304,6 +1306,21 @@ impl Scenario {
             .expect("the node's TCP settings were checked")
     }
 
+    /// The largest interface MTU of the nodes: the carriers' limit, before
+    /// a router's or a datagram's lowers it.
+    pub fn max_mtu(&self) -> usize {
+        (0..self.nodes.len())
+            .map(|i| self.tcp_of(i).mtu)
+            .max()
+            .unwrap_or(self.tcp.mtu)
+    }
+
+    /// The IP MTU of node `i`'s interface where the carriers take packets
+    /// of at most `carrier` bytes: its own `tcp.mtu` within that.
+    pub fn iface_mtu(&self, i: usize, carrier: usize) -> usize {
+        self.tcp_of(i).mtu.min(carrier)
+    }
+
     fn try_tcp_of(&self, i: usize) -> anyhow::Result<Tcp> {
         let mut t = self.tcp.clone();
         if let Some(over) = &self.nodes[i].tcp {
@@ -1384,6 +1401,21 @@ mod tests {
         assert!(matches!(sc.network.link().unwrap(), LinkOverrides { .. }));
         assert_eq!(sc.transfers[0].duration, Duration::from_secs(5));
         assert_eq!(sc.end(), Duration::from_secs(5));
+    }
+
+    #[test]
+    fn nodes_may_have_their_own_mtu() {
+        // A VM whose runtime sets its interface, next to the requestor.
+        let nodes = format!("{PAIR}\n[[node]]\nname = \"a\"\n[[node]]\nname = \"b\"\n");
+        let sc = parse(
+            &nodes,
+            &["tcp.mtu=1386".into(), "node.1.tcp.mtu=1220".into()],
+        )
+        .unwrap();
+        assert_eq!(sc.max_mtu(), 1386);
+        assert_eq!((sc.iface_mtu(0, 1386), sc.iface_mtu(1, 1386)), (1386, 1220));
+        assert_eq!((sc.iface_mtu(0, 1161), sc.iface_mtu(1, 1161)), (1161, 1161));
+        assert!(parse(&nodes, &["node.1.tcp.mtu=500".into()]).is_err());
     }
 
     #[test]

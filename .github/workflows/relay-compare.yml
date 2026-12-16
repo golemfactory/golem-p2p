@@ -15,15 +15,18 @@
 # The cells (harness/relay-test/relay_compare.py): `bulk`, one bulk upload
 # with requests beside it, ya-relay's transfer channel against one
 # golem-p2p stream; `vpn`, TCP connections inside one direct connection as
-# yagna's VPN makes them: the old stack (ya-relay-measure --channel vpn),
+# yagna's VPN makes them, to a VM stand-in whose interface has the MTU of
+# real VMs (1220): the old stack (ya-relay-measure --channel vpn),
 # the VPN as yagna's golem-p2p branch ships it and as proposed
 # (smoltcp-experiments --carrier router), upload and download, 1 to 20
 # connections. Cells on one network run in one job, one run at a time,
-# after a check of the shaping: the round trip (ping) and kernel TCP
-# (iperf3, Cubic), a gate without loss and a yardstick with it.
+# after a check of the shaping: the round trip (ping) and what the line
+# carries (iperf3, UDP above the rate), the gate, and kernel TCP beside it
+# (iperf3, Cubic, 30 s), a yardstick.
 #
 #   gh workflow run relay-compare.yml -f preset=smoke
 #   gh workflow run relay-compare.yml -f preset=first
+#   gh workflow run relay-compare.yml -f preset=second
 #   gh workflow run relay-compare.yml -f preset=none \
 #     -f cells="vpn@100mbit/90ms/0%@1,5,20@old,old-tx"
 name: Relay compare
@@ -32,9 +35,9 @@ on:
   workflow_dispatch:
     inputs:
       preset:
-        description: "smoke: 100 Mbit/s and 36 ms, with and without loss, 5 s runs, one run each; first: the cells of section 10; none: only `cells`"
+        description: "smoke: a few cells of four networks, 5 s runs, one run each; first: the cells of section 10; second: its VPN cells again and the networks whose check failed; none: only `cells`"
         type: choice
-        options: [smoke, first, none]
+        options: [smoke, first, second, none]
         default: smoke
       cells:
         description: "More cells, separated by spaces: GROUP@RATE/RTT/LOSS[@CONNS][@ROWS], e.g. vpn@100mbit/90ms/0%@5@old,old-tx"

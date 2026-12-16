@@ -13,12 +13,15 @@
 #   shape RATE RTT LOSS
 #                 shape the path between the two nodes for a cell, e.g.
 #                 `shape 100mbit 36ms 0.1%`
-#   check RATE RTT LOSS
-#                 the round trip (ping) and a kernel TCP transfer (iperf3,
-#                 Cubic, 10 s each way) on the shaped path; JSON on stdout;
-#                 exit 3 if the shaping is not what it says (the median
-#                 round trip off by more than 1 ms, or, without loss,
-#                 kernel TCP below 90 % of the rate either way)
+#   check RATE RTT LOSS [DIR]
+#                 the shaped path: the round trip (ping); what the line
+#                 carries each way (iperf3, UDP offered at 110 % of the
+#                 rate, 10 s); kernel TCP beside it (iperf3, Cubic, 30 s
+#                 each way, windows up to 64 MiB in the nodes' namespaces;
+#                 not a gate). JSON on stdout, iperf3's own records in DIR
+#                 if given; exit 3 if the shaping is not what it says (the
+#                 median round trip off by more than 1 ms, or the line's
+#                 rate either way not within -10 % and +5 % of the rate)
 #   stats         the raw counters, for relay_compare.py: per veth end
 #                 the qdiscs (JSON and text), the filters (text: tc's JSON
 #                 is not valid with an ematch) and the link (JSON), per
@@ -93,6 +96,11 @@ SIZES=("$FRAME" 3000 10000)
 # of 4 MiB in flight, about 60 000 full packets.
 NETEM_LIMIT=100000
 IPERF_PORT=5201
+# The check's UDP datagrams (a frame of 1442 bytes) and kernel TCP's
+# largest windows (64 MiB: twice the path and its queue at 500 Mbit/s and
+# 150 ms, with room for the kernel's bookkeeping).
+UDP_LEN=1400
+TCP_WINDOW_MAX=67108864
 NSENTER=${RC_NSENTER:-/usr/local/sbin/rc-nsenter}
 
 fail() {
@@ -313,59 +321,105 @@ shape() { # RATE RTT LOSS
   echo "{\"rate_bps\": $bps, \"rtt_us\": $rtt, \"loss_pct\": $loss, \"one_way_us\": $half, \"queue_bytes\": $q, \"burst_bytes\": $b, \"netem_limit\": $NETEM_LIMIT, \"shaped_at\": [\"rc-r to-d\", \"rc-r to-l\"]}"
 }
 
-check() { # RATE RTT LOSS
-  local bps rtt loss
+# iperf3 between the nodes, the listener serving: OUT ARGS... (the
+# client's arguments; JSON into OUT).
+iperf_pair() {
+  local out=$1
+  shift
+  in_ns rc-l iperf3 -s -1 -B "$(addr_of l)" -p "$IPERF_PORT" > /dev/null 2>&1 &
+  local srv=$!
+  sleep 1
+  in_ns rc-d iperf3 -c "$(addr_of l)" -p "$IPERF_PORT" -J "$@" > "$out" || true
+  wait "$srv" || true
+}
+
+check() { # RATE RTT LOSS [DIR]
+  local bps rtt loss dir=${4:-}
   bps=$(parse_rate "$1")
   rtt=$(parse_rtt "$2")
   loss=$(parse_loss "$3")
-  local dir
-  dir=$(mktemp -d)
-  # shellcheck disable=SC2064 # expand now: the directory is this call's
-  trap "rm -rf '$dir'" RETURN
+  if [ -z "$dir" ]; then
+    dir=$(mktemp -d)
+    # shellcheck disable=SC2064 # expand now: the directory is this call's
+    trap "rm -rf '$dir'" RETURN
+  else
+    mkdir -p "$dir"
+  fi
   # The first packet waits for address resolution: one ping before, not
   # counted, and the median of the 20 after it as the gate.
   in_ns rc-d ping -c 1 -W 2 "$(addr_of l)" > "$dir/ping-first.txt" || true
   in_ns rc-d ping -c 20 -i 0.2 "$(addr_of l)" > "$dir/ping.txt" || true
-  in_ns rc-l iperf3 -s -1 -B "$(addr_of l)" -p "$IPERF_PORT" > /dev/null 2>&1 &
-  local srv=$!
-  sleep 1
-  in_ns rc-d iperf3 -c "$(addr_of l)" -p "$IPERF_PORT" -t 10 -C cubic -J > "$dir/up.json" || true
-  wait "$srv" || true
-  in_ns rc-l iperf3 -s -1 -B "$(addr_of l)" -p "$IPERF_PORT" > /dev/null 2>&1 &
-  srv=$!
-  sleep 1
-  in_ns rc-d iperf3 -c "$(addr_of l)" -p "$IPERF_PORT" -t 10 -C cubic -R -J > "$dir/down.json" || true
-  wait "$srv" || true
-  python3 - "$dir" "$bps" "$rtt" "$loss" << 'PY'
+  # The line: UDP offered at 110 % of the rate (four streams, so that no
+  # one socket has to take it all), datagrams that fill no more than a
+  # frame. The shaper's queue fills and what arrives is what the line
+  # carries; netem's loss comes before the queue and takes nothing from it.
+  local each=$((bps * 11 / 40))
+  iperf_pair "$dir/line-up.json" -u -b "$each" -l "$UDP_LEN" -P 4 -t 10
+  iperf_pair "$dir/line-down.json" -u -b "$each" -l "$UDP_LEN" -P 4 -t 10 -R
+  # Kernel TCP beside the runs, not a gate: Cubic for as long as a run,
+  # with windows that do not limit it (the runner's default maxima, 4 to 6
+  # MiB, hold less than the path and its queue at 500 Mbit/s and 90 ms).
+  local n
+  for n in d l; do
+    in_ns "rc-$n" sysctl -qw net.ipv4.tcp_rmem="4096 131072 $TCP_WINDOW_MAX"
+    in_ns "rc-$n" sysctl -qw net.ipv4.tcp_wmem="4096 16384 $TCP_WINDOW_MAX"
+  done
+  iperf_pair "$dir/tcp-up.json" -C cubic -t 30
+  iperf_pair "$dir/tcp-down.json" -C cubic -t 30 -R
+  python3 - "$dir" "$bps" "$rtt" "$loss" "$UDP_LEN" "$TCP_WINDOW_MAX" << 'PY'
 import json, re, statistics, sys
 d, bps, rtt_us, loss = sys.argv[1], int(sys.argv[2]), int(sys.argv[3]), float(sys.argv[4])
+udp_len, window = int(sys.argv[5]), int(sys.argv[6])
+# A datagram's frame: its payload and the UDP, IP and Ethernet headers.
+frame = udp_len + 8 + 20 + 14
 def times(name):
     try:
         return [float(x) for x in re.findall(r"time=([\d.]+) ms", open(f"{d}/{name}").read())]
     except OSError:
         return []
+def end_of(name):
+    try:
+        return json.load(open(f"{d}/{name}"))
+    except (OSError, ValueError) as err:
+        return {"error": str(err)}
 first, ts = times("ping-first.txt"), times("ping.txt")
 rtt = {"replies": len(ts), "min": min(ts), "median": round(statistics.median(ts), 3),
        "avg": round(statistics.mean(ts), 3), "max": max(ts),
        "first": first[0] if first else None} if ts else None
-out = {"rate_bps": bps, "rtt_ms": rtt_us / 1000, "loss_pct": loss, "ping_ms": rtt}
+out = {"rate_bps": bps, "rtt_ms": rtt_us / 1000, "loss_pct": loss, "ping_ms": rtt,
+       "line": {}, "tcp": {}, "tcp_window_max": window}
 problems = []
 if not rtt or abs(rtt["median"] - rtt_us / 1000) > 1.0:
     problems.append(f"round trip (median) {rtt and rtt['median']} ms, not {rtt_us / 1000} ms within 1 ms")
 for way in ("up", "down"):
+    j = end_of(f"line-{way}.json")
     try:
-        j = json.load(open(f"{d}/{way}.json"))
+        r = j["end"]["sum_received"]
+        # What the line carried, in its own bits (frames).
+        wire = r["bits_per_second"] * frame / udp_len
+        out["line"][way] = {"bits_per_second": round(wire), "share": round(wire / bps, 3),
+                            "payload_bits_per_second": round(r["bits_per_second"]),
+                            "lost_percent": r.get("lost_percent")}
+    except (KeyError, TypeError) as err:
+        out["line"][way] = {"error": j.get("error") or f"{type(err).__name__}: {err}"}
+        wire = 0
+    if not 0.9 * bps <= wire <= 1.05 * bps:
+        problems.append(f"the line {way} carried {wire / 1e6:.1f} Mbit/s, "
+                        f"not {bps / 1e6:g} within -10 % and +5 %")
+    j = end_of(f"tcp-{way}.json")
+    try:
         e = j["end"]
-        got = e["sum_received"]["bits_per_second"]
-        out[way] = {"bits_per_second": round(got), "share": round(got / bps, 3),
-                    "retransmits": e["sum_sent"].get("retransmits"),
-                    "cc": e.get("receiver_tcp_congestion") or e.get("sender_tcp_congestion")}
-    except (OSError, KeyError, ValueError) as err:
-        out[way] = {"error": str(err)}
-        got = 0
-    if loss == 0 and got < 0.9 * bps:
-        problems.append(f"kernel TCP {way} {got / 1e6:.1f} Mbit/s, below 90 % of {bps / 1e6:g}")
-out["gate"] = "loss" if loss else "rate"
+        ivs = [i["sum"]["bits_per_second"] for i in j.get("intervals") or []]
+        out["tcp"][way] = {
+            "bits_per_second": round(e["sum_received"]["bits_per_second"]),
+            "share": round(e["sum_received"]["bits_per_second"] / bps, 3),
+            # The last 20 one-second intervals: after the ramp.
+            "late_bits_per_second": round(statistics.mean(ivs[10:])) if len(ivs) > 10 else None,
+            "retransmits": e["sum_sent"].get("retransmits"),
+            "cc": e.get("receiver_tcp_congestion") or e.get("sender_tcp_congestion")}
+    except (KeyError, TypeError) as err:
+        out["tcp"][way] = {"error": j.get("error") or f"{type(err).__name__}: {err}"}
+out["gate"] = "line"
 out["valid"] = not problems
 out["problems"] = problems
 print(json.dumps(out))
@@ -423,7 +477,7 @@ down() {
 case ${1:-} in
   up) up ;;
   shape) shape "${2:?rate}" "${3:?round trip}" "${4:?loss}" ;;
-  check) check "${2:?rate}" "${3:?round trip}" "${4:?loss}" ;;
+  check) check "${2:?rate}" "${3:?round trip}" "${4:?loss}" "${5:-}" ;;
   stats) stats ;;
   show) show ;;
   down) down ;;

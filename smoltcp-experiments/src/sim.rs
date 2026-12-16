@@ -792,7 +792,10 @@ async fn run_bound(
     // MTU, noq-proto drops every queued datagram that is not strictly
     // smaller than the new limit (`drop_oversized`), so datagrams of exactly
     // the floor would all be lost (up to its whole send buffer at once).
-    let mut mtu = sc.tcp.mtu;
+    // A node may set its own `tcp.mtu` (a VM whose runtime sets its
+    // interface): the carriers take the largest, each interface its own
+    // within that limit.
+    let mut mtu = sc.max_mtu();
     let mut dgram_info = Vec::new();
     if datagram {
         let settle_start = Instant::now();
@@ -866,7 +869,7 @@ async fn run_bound(
         .map(|i| NodePlan {
             addr: sc.nodes[i].addr.expect("filled in"),
             tcp: sc.tcp_of(i),
-            mtu,
+            mtu: sc.iface_mtu(i, mtu),
             conns: std::mem::take(&mut per_node[i]),
             verify: sc.run.verify,
             stall: sc.run.stall,

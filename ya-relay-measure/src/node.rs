@@ -155,6 +155,14 @@ pub struct RunArgs {
     /// `socket.rs`, `default_tcp_tx`; yagna main has no setting for it).
     #[arg(long, value_parser = parse_bytes)]
     pub vpn_tx_buffer: Option<u64>,
+    /// VPN runs: the IP MTU of the VM's interface (default 1220, as
+    /// ya-runtime-vm sets it; its Ethernet frames are 14 bytes more). The
+    /// requestor's stack keeps yagna's (frames of 1400 bytes, IP MTU 1386),
+    /// and each end's segments fit the MSS the other advertises. At 1386
+    /// both ends send frames of 1400 bytes, whose messages IP splits into
+    /// two fragments on a path with an MTU of 1500.
+    #[arg(long)]
+    pub vm_mtu: Option<usize>,
     /// Measure request latency: the dialer sends a request on the reliable
     /// channel and the listener answers it, one request at a time, a new
     /// one every `--request-interval` (at once if the answer came later).
@@ -194,6 +202,8 @@ pub struct RunSpec {
     pub connections: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub vpn_tx_buffer: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub vm_mtu: Option<usize>,
 }
 
 fn one() -> usize {
@@ -215,6 +225,7 @@ impl RunArgs {
             datagram: self.datagram as usize,
             connections: self.connections,
             vpn_tx_buffer: self.vpn_tx_buffer.map(|b| b as usize),
+            vm_mtu: self.vm_mtu,
             requests: self.requests.then_some(Requests {
                 size: self.request_size,
                 response_size: self.response_size,
@@ -251,7 +262,17 @@ impl RunSpec {
         {
             return Err("vpn-tx-buffer: VPN runs only, 16 KiB to 256 MiB".into());
         }
+        if let Some(m) = self.vm_mtu
+            && (!self.vpn() || !(576..=1386).contains(&m))
+        {
+            return Err("vm-mtu: VPN runs only, 576 to 1386".into());
+        }
         Ok(())
+    }
+
+    /// The IP MTU of the VM's interface in a VPN run.
+    pub fn vm_ip_mtu(&self) -> usize {
+        self.vm_mtu.unwrap_or(vpn::VM_IP_MTU)
     }
 
     fn vpn(&self) -> bool {
@@ -801,7 +822,7 @@ async fn serve_run(
     }
     // The VM stand-in listens before the dialer may connect.
     let vm = match spec.vpn() {
-        true => Some(vpn::Vm::new(spec.connections)?),
+        true => Some(vpn::Vm::new(spec.connections, spec.vm_ip_mtu())?),
         false => None,
     };
     eprintln!(
@@ -1106,6 +1127,8 @@ fn report(
         "direction": spec.direction,
         "connections": if spec.vpn() { spec.connections } else { usize::from(spec.bulk()) },
         "vpn_tx_buffer": spec.vpn_tx_buffer,
+        "requestor_ip_mtu": spec.vpn().then(vpn::requestor_ip_mtu),
+        "vm_ip_mtu": spec.vpn().then(|| spec.vm_ip_mtu()),
         "duration_s": spec.duration_s,
         "amount": spec.amount,
         "chunk": spec.chunk,

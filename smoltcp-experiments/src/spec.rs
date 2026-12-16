@@ -131,8 +131,9 @@ pub struct RouterSpec {
     /// Scenario settings as `sim` takes them (`--set KEY=VALUE`); node 0 is
     /// the dialer, node 1 the listener.
     pub sets: Vec<String>,
-    /// The IP MTU of both ends, the dialer's choice (with datagrams: the
-    /// largest datagram, as `sim` takes it).
+    /// The carrier's MTU, the dialer's choice: the largest IP packet of
+    /// either end (with datagrams: at most the largest datagram, as `sim`
+    /// takes it). Each end's interface is its own `tcp.mtu` within it.
     pub mtu: Option<usize>,
 }
 

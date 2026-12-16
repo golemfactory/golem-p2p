@@ -1,15 +1,17 @@
 # yagna's old network library (ya-relay) next to golem-p2p
 
-Status: phase 2, 2026-12-15. How ya-relay, the network library yagna
+Status: phase 3, 2026-12-16. How ya-relay, the network library yagna
 ships, carries traffic; a tool that measures it the way
 `smoltcp-experiments` measures golem-p2p; the first figures of both on one
 machine over loopback; parallel TCP connections of yagna's VPN inside one
-direct connection, old and new (section 11); and a workflow that
-measures both on the same shaped network (section 10, built; only a
-smoke test has run). Every statement is marked *source* (read
-from the code at the revisions below, with file and line), *measured* (the
-runs of sections 9 and 11) or *inferred* (explained from the code, not
-tested by a run of its own).
+direct connection, old and new (section 11); and both on the same shaped
+network (section 10: the first full run, whose old VPN rows sent larger
+frames than a real VM does and so stand now for paths with a smaller MTU;
+the VPN rows with real frames, and five networks of that run, wait for a
+re-run). Every statement is marked *source*
+(read from the code at the revisions below, with file and line),
+*measured* (the runs of sections 9, 10 and 11) or *inferred* (explained
+from the code, not tested by a run of its own).
 
 Revisions:
 
@@ -21,6 +23,8 @@ Revisions:
   c92a75b0 (`yagna Cargo.toml:300-301`).
 * yagna's branch `golem-p2p` at db400ff6 (`yagna/golem-p2p ...` paths), for
   the golem-p2p column.
+* ya-runtime-vm, the runtime of the provider's VMs, at v0.5.3 (4049117) and
+  v0.6.0 (`ya-runtime-vm ...` paths), for the VM's VPN interface.
 * golem-p2p: this repository.
 
 ## 1. Summary
@@ -53,21 +57,33 @@ punching. The whole stack runs on one thread.
 | request p50 alone, direct / relayed, ms | 0.62 / 1.14 | 0.70 / 1.08 |
 | request p50 beside bulk, direct / relayed, ms | 1.19 / 1.30 | 0.64 / 3.46 |
 
+**VPN connections on a shaped line: pending.** The first full run of
+section 10 gave the old stack's VM stand-in the requestor's interface
+(IP MTU 1386) instead of the 1220 that the VM runtime sets. Its frames
+became 1619 bytes of UDP payload, which IP splits into two fragments on
+the path's MTU of 1500; a real VM's are 1453 bytes, one packet (source
+and measured, section 11.1). That run's old VPN rows therefore show the
+fragmenting case, which real yagna meets only on paths with an MTU below
+1481 bytes, such as some tunnels and mobile lines (row `old-frag`,
+sections 10.1 to 10.4; its reassembly blackout in section 11.8). Its
+shipped rows had the same VM; the proposed rows' framing was already a
+real VM's. The rows with real frames wait for a re-run (section 10.5),
+with predictions in section 11.8. Bulk transfers and requests beside
+them do not involve the VPN and are results (sections 10.3 and 10.4).
+
 **Where the old library is worse** (each with its evidence below):
 
-* **Parallel VPN connections** (measured on loopback, section 11):
-  uploads hold with 1 and 2 connections (161 and 158 MiB/s) and fall to
-  about a third from 5 connections up (53 to 59 MiB/s), with connections
+* **Parallel VPN connections on loopback** (measured, section 11):
+  uploads hold with 1 and 2 connections (148 and 147 MiB/s) and fall to
+  about a third from 5 connections up (48 to 57 MiB/s), with connections
   silent for up to 10 s: every connection sends its 128 KiB window at
   once, the VM's UDP socket (the kernel's default, 208 KiB) overflows,
   and smoltcp 0.8.1 resends the whole window after each loss, about as
   many segments as it delivers. Downloads give the requestor's
-  application far less than the VM sends (42 MiB/s with one connection,
-  10 with 10 and 20, of 73 to 87 sent), unevenly between connections:
+  application far less than the VM sends (51 MiB/s with one connection,
+  9 to 13 with 2 to 20, of 62 to 78 sent), unevenly between connections:
   nothing slows the sender down, the requestor's one thread is
-  saturated, and the rest waits in its memory (up to 2.5 GiB). On a real
-  line the windows add up in the bottleneck's queue instead (inferred;
-  section 10 has those cells, not yet run).
+  saturated, and the rest waits in its memory (up to 2.3 GiB).
 * **Slower and dearer per byte**: on loopback, one ya-relay connection
   carries a tenth of a golem-p2p stream and costs eight to ten times the
   CPU per GiB at each end (measured; section 9, table A). The limit is one
@@ -118,16 +134,36 @@ punching. The whole stack runs on one thread.
   about 257 ms, ya-relay in 1 to 115 ms with the server's proof of work).
 * **Simpler on the wire**: one UDP protocol for everything, the relay
   server included (inferred from source).
-* **Parallel VPN uploads with one or two connections, or with larger
-  socket buffers**: no loss of rate; with the UDP sockets' buffers at
-  8 MiB the old stack's upload holds 158 to 168 MiB/s for 1 to 20
-  connections, evenly shared (section 11).
+* **Parallel VPN uploads with one or two connections, or with larger socket
+  buffers**: no loss of rate; with the UDP sockets' buffers at 8 MiB the old
+  stack's upload holds 128 to 153 MiB/s for 1 to 20 connections, evenly
+  shared (section 11).
+* **Bulk under random loss** (measured, section 10.4): the transfer
+  channel, which has no congestion control, keeps its window: 2.88 MiB/s
+  at 100 Mbit/s, 36 ms and 0.1 % loss, against 1.29 for a golem-p2p
+  stream and 2.7 for kernel TCP; 1.29 against 0.70 and 1.03 at 90 ms.
+* **Requests beside bulk on a shaped line**: 36.2 ms (the round trip)
+  beside the transfer channel against 61.7 ms beside a golem-p2p stream
+  at 100 Mbit/s and 36 ms, because the transfer uses a quarter of the
+  line and builds no queue, while the stream fills the bottleneck's
+  (measured, section 10.3).
 
 **golem-p2p's VPN as shipped degrades too** (measured, section 11): in
-downloads its rate falls with the number of connections, from 774 MiB/s
-with one to 393 with 20, as the VM's windows overrun its stream-drop
-queue and the VM waits out timeouts of 1 s; in uploads it holds. The
-configuration proposed for it holds in both directions.
+downloads its rate falls with the number of connections, from 784 MiB/s with
+one to 339 and 456 with 10 and 20, as the VM's windows overrun its
+stream-drop queue and the VM waits out timeouts of 1 s; in uploads it holds.
+On the shaped line (section 10; the first run, whose VM sent segments of
+1346 bytes instead of a real VM's 1180, re-run pending) its send budget of
+512 KiB per round trip, a limit in bytes, capped its uploads at 13.2 to
+13.7 MiB/s at 500 Mbit/s and 36 ms and added about 190 ms of queue to every
+connection at 20 Mbit/s, and its stream-drop queue capped downloads at
+500 Mbit/s (8.7 to 22.7 MiB/s). The configuration proposed for it, whose
+framing the first run already had right, holds in both directions on
+loopback and on the shaped line without loss (90 % of the line at 20 and
+100 Mbit/s, every connection served evenly); its weak points there are
+random loss (one congestion controller for all connections; the connections'
+round trips grow to 0.4 to 1.8 s while their data waits for it) and CPU (one
+thread at 53 MiB/s on a four-core runner).
 
 ## 2. Channels and the wire
 
@@ -553,7 +589,7 @@ limit; queueing delay at a bottleneck queue (where table B's relayed result
 suggests ya-relay's small window helps its latency); and NATs, where
 ya-relay relays and golem-p2p punches holes.
 
-## 10. Both libraries on one shaped network (built; no figures yet)
+## 10. Both libraries on one shaped network
 
 The simulator of golem-p2p (`docs/simulated-network.md`) replaces iroh's
 sockets and cannot carry ya-relay, which opens its own UDP socket. The
@@ -562,10 +598,15 @@ by veth pairs, shaped with tc. That needs root and the `sch_netem` and
 `sch_tbf` modules, which a GitHub-hosted runner has and the measuring
 machine of sections 9 and 11 has not. Built as
 `.github/workflows/relay-compare.yml`, `harness/relay-test/netns.sh` (the
-network) and `harness/relay-test/relay_compare.py` (the cells). One smoke
-run (5 s per run, one run each) has tested the workflow and found three
-faults, fixed since (below); it gives no figures of the libraries. Direct
-paths only: no relay carries data.
+network) and `harness/relay-test/relay_compare.py` (the cells). Two smoke
+runs (5 s per run, one run each) tested the workflow; the first found
+three faults, fixed since (below). The first full run (preset `first`,
+512 runs of 30 s in 11 jobs, one runner each) gives the results of
+sections 10.1 to 10.4; it found four faults of the harness, and a
+review of its figures a fifth, all fixed since (below). The fifth, the
+VM stand-in's MTU, makes its old VPN rows the fragmenting case; those
+rows with real frames, and five of its networks, wait for a re-run
+(10.5). Direct paths only: no relay carries data.
 
 **Network** (one runner, four namespaces, all addresses private to it):
 
@@ -603,8 +644,15 @@ paths only: no relay carries data.
   are marked as not proven). Those on the nodes' links count the batches
   each sender builds, which are allowed there. tc counts a batch as its
   packets, with their bytes, about 1514 bytes each. A full packet of the
-  old VPN is 1619 bytes of UDP payload, so it crosses the network as two
-  IP fragments, as on a real path with an MTU of 1500.
+  old VPN to or from a real VM is 1453 bytes of UDP payload, one IP
+  packet of 1481 bytes (section 11.1). In the fragmenting case (row
+  `old-frag`) it is 1619 bytes: the sending node's kernel splits it into
+  two IP fragments, and the receiving node's kernel puts them together
+  again before the process sees them. It keeps at most 4 MiB of
+  fragments per namespace, each for at most 30 s
+  (`net.ipv4.ipfrag_high_thresh` and `ipfrag_time`, Linux's defaults for
+  a new namespace; source). Each run reports both nodes' fragments made
+  and reassemblies, and the job's environment the limits.
 * The kernel's socket buffer limits (`net.core.rmem_max`, `wmem_max`,
   `rmem_default`, `wmem_default`) are pinned: `socket_buffers: stock`
   sets all four to 212 992 bytes (Linux's usual default), `8MiB` to
@@ -642,6 +690,84 @@ and failed its round-trip check on the first ping, which waits for
 address resolution (now one ping before, not counted, and the median as
 the gate).
 
+**What the first full run found in the harness** (measured; runners
+with 4 cores of AMD EPYC 9V45 or 9V74, Intel Xeon 6973P-C, 6975P-C or
+Platinum 8573C, Linux 7.0; each network on one runner):
+
+* *The gate measured kernel TCP, not the line.* The round trip was the
+  cell's in every network, but kernel TCP's 10 s stayed below 90 % of the
+  rate in five: 17.7 and 17.9 Mbit/s at 20 Mbit/s and 150 ms; 89.8 up at
+  100 Mbit/s and 90 ms; 83.0 and 83.7 at 100 and 150 ms; 230.6 and 231.6
+  at 500 and 90 ms; 142.0 and 144.5 at 500 and 150 ms. iperf3's
+  per-second records were not kept, so the ramp cannot be shown from
+  them. At 500 Mbit/s both transfers held about 2.6 MB in flight on
+  average (230.6 Mbit/s for 90 ms, 142 for 150 ms), the same at two round
+  trips: a window limit, not a ramp, which would hold less at the longer
+  one (inferred). Linux's default window maxima, 4 MiB to send and 6 MiB
+  to receive, of which only part becomes window, are below the path and
+  its queue there (11.25 MB at 90 ms; inferred, the runners' values were
+  not recorded). At 100 Mbit/s and 150 ms, below that limit, the upload's
+  565 retransmissions show slow start overrunning the queue, after which
+  Cubic grows back over seconds (inferred). Now the gate measures the
+  line itself: UDP offered at 110 % of the rate each way (four streams,
+  datagrams of 1400 bytes, 10 s); what arrives, counted in frames, must
+  be within -10 % and +5 % of the rate. Netem's loss comes before the
+  queue and leaves it full, so the gate holds in the loss cells too.
+  Kernel TCP stays beside it, not a gate: Cubic for 30 s, as long as a
+  run, with windows up to 64 MiB in the nodes' namespaces, its
+  per-second records kept.
+* *golem-p2p's rows did not wait for their data.* 48 runs, all of them
+  golem-p2p's (the old rows always completed), ended with "run did not
+  complete in time"; 13 rows had no complete run and 5 more only two or
+  three of four (section 10.5). The router carrier waited 10 s beyond the
+  30 s (`run.grace`) for what the senders had written. In a download the VM
+  writes into send buffers of 4 MiB per connection, so up to 80 MiB were
+  still to come at the end; at the 1.4 to 2 MiB/s of those rows that takes
+  up to 150 s. In nearly all of those runs data was still arriving in
+  seconds 30 to 40 (measured). The total counts the first 30 s only and is
+  not changed. The two runs of the proposed upload with 20 connections at
+  100 Mbit/s, 90 ms and 0.1 % loss are the exception: one connection stopped
+  at 35.8 s with 29 KiB outstanding and a retransmission timeout of 4.3 to
+  5.7 s, after its round trip had grown to 1.3 to 1.8 s (median; measured);
+  that is the same deadline, not a connection that never closes (inferred;
+  the re-run tests it). Now golem-p2p's rows run with `run.grace` at 300 s;
+  a run waits only until it is done.
+* *Packets still in netem counted as lost.* In the checks of the two 0 %
+  cells at 20 Mbit/s and 90 and 150 ms, rule 3 flagged 44 and 68, and
+  124 and 122, packets as dropped by netem where none should be: at the
+  second reading netem still held them in its delay (its queue length
+  was exactly that; measured). The balance now subtracts what netem,
+  with tbf under it, held at the second reading beyond the first, and a
+  merge reads the kept raw counters again, so the first run's records
+  give the corrected result: the network at 20 Mbit/s and 90 ms is valid,
+  and one run at 100 Mbit/s and 150 ms flagged with a negative count is
+  no longer.
+* *At 500 Mbit/s the runner set some figures.* 22 runs had a thread above
+  0.9 of a core (rule 4): every proposed upload, the old upload with
+  20 connections and the old downloads with 5 and 20. Their figures are
+  shown, marked, and do not count.
+* *The VM stand-in's interface was not a real VM's* (found by a review of
+  the figures, not by the run). It had the requestor's MTU, frames of
+  1400 bytes (IP MTU 1386), while the VM runtime gives a VM's VPN interface
+  an IP MTU of 1220 (source, section 11.1). So the VM advertised an MSS of
+  1346 instead of 1180, the requestor's segments followed it, and every full
+  frame of the old rows, both ways, was 1619 bytes of UDP payload in two IP
+  fragments instead of 1453 bytes in one packet. The old rows of the run are
+  kept as the fragmenting case (`old-frag`, which keeps that VM): what real
+  yagna does on a path with an MTU below 1481 bytes (section 11.8). The
+  shipped rows had the same VM: segments of 1346 bytes instead of 1180,
+  carried in a QUIC stream and not fragmented; their figures are marked. The
+  proposed rows had both ends at the largest datagram, 1161 bytes, which a
+  real VM gets too (11.2): their framing is unchanged. Only the old VPN rows
+  made fragments (measured: up to 2.1 million per run); the bulk rows and
+  golem-p2p's rows made none and reassembled none, so the bulk cells (10.3,
+  and the bulk rows of 10.4) stand. Now every row's VM has an IP MTU of 1220
+  (`ya-relay-measure --vm-mtu`, `node.1.tcp.mtu` for golem-p2p's rows).
+
+The run also showed what the network counters had not reported: the
+receiving node's IP reassembly (section 11.8). Its counters were in the
+raw readings; each run's report and the summary have them now.
+
 **Cells.** A cell is a workload on a network (rate, round trip, loss):
 
 * `bulk`: one bulk upload of 30 s with requests beside it, ya-relay's
@@ -650,11 +776,14 @@ the gate).
   bandwidth-delay product (`transfer-tx`) and several node pairs at once
   (each pair its own processes, all through the same bottleneck).
 * `vpn`: N TCP connections inside one direct connection, as in section 11:
-  rows `old`, `shipped` and `proposed` (and on request `old-tx`, `old-udp`
-  and `old-log`), upload and download. The proposed row's budget per pair
-  is the path's bytes (rate times round trip, plus the queue: two
+  rows `old`, `shipped` and `proposed` (and on request `old-tx`, `old-udp`,
+  `old-log` and `old-frag`), upload and download, every row's VM with the
+  interface of a real VM (IP MTU 1220). The proposed row's budget per
+  pair is the path's bytes (rate times round trip, plus the queue: two
   bandwidth-delay products); `old-tx` raises the old stack's send buffer
-  to one.
+  to one; `old-frag` gives the VM the requestor's MTU, 1386, as the first
+  full run had it, so that full frames are split into IP fragments
+  (section 11.8).
 
 Preset `first`:
 
@@ -675,10 +804,17 @@ product, about 88 KiB. Five connections put 640 KiB into that queue at
 once. At 100 Mbit/s and 36 ms the line and the queue hold about 880 KiB:
 five windows (640 KiB) fit, twenty (2.5 MiB) do not; the sweep there
 has 1, 2, 5, 10 and 20 connections, and every run keeps each
-connection's bytes per second. Preset `smoke` runs one bulk cell and the
-VPN with 5 connections at 100 Mbit/s and 36 ms and the bulk cell with
-0.1 % loss, 5 s per run, one run each. Other cells, e.g. the
-raised send buffers or four node pairs, go in the `cells` input:
+connection's bytes per second. Preset `smoke` (5 s per run, one run
+each) covers four networks: the bulk cell at 100 Mbit/s and 36 ms with
+and without loss, the VPN there with 5 and 10 connections in rows `old`,
+`old-frag`, `shipped` and `proposed`, the VPN with 20 connections at
+20 Mbit/s and 36 ms, and the bulk cell at 500 Mbit/s and 150 ms, whose
+check failed in the first run. Preset `second` follows the first run:
+every VPN cell of `first` again, `old-frag` beside the other rows at
+100 Mbit/s and 36 ms with and without loss, and the bulk cells of the
+five networks whose check failed (10.5); 492 runs in 10 jobs. Other
+cells, e.g. the raised send buffers or four node pairs, go in the
+`cells` input:
 `bulk@100mbit/36ms/0%@4@transfer,transfer-tx,stream` or
 `vpn@100mbit/90ms/0%@1,5,20@old,old-tx`.
 
@@ -694,16 +830,18 @@ with the reason, and keeps them in the tables):
 2. before the runs, the round trip between the namespaces is the cell's
    within 1 ms (the median of 20 pings after one that is not counted, as
    it waits for address resolution; minimum, mean, maximum and that first
-   one are reported), and a kernel TCP transfer each way (iperf3, Cubic,
-   10 s) reaches at least 90 % of the cell's rate. Without loss the
-   transfer is a gate; with loss it is a yardstick, a row of the table
-   beside the others. A job whose check fails, or whose network fails
-   rule 3 during it, has all its runs marked;
+   one are reported), and the line carries the cell's rate each way,
+   within -10 % and +5 % (iperf3, UDP offered at 110 % of the rate, 10 s,
+   counted in frames). Kernel TCP beside it (iperf3, Cubic, 30 s each
+   way, windows up to 64 MiB) is a yardstick, a row of the bulk table. A
+   job whose check fails, or whose network fails rule 3 during it, has
+   all its runs marked;
 3. in each direction netem lost as many packets as the cell's loss
    explains, within four standard deviations of the binomial either way
-   (counted as the packets the link was given, less those it passed on
-   and those tbf's queue dropped; netem's own drop count, which includes
-   tbf's, is reported beside it); the router's filters were there and
+   (counted as the packets the link was given, less those it passed on,
+   those tbf's queue dropped and those the two held at the end beyond
+   the start; netem's own drop count, which includes tbf's, is reported
+   beside it); the router's filters were there and
    counted no packet longer than the MTU; and nothing was dropped outside
    the shaping (the veths' transmit drops, and the kernel's input queues
    of `/proc/net/softnet_stat`, which count the whole runner). Drops at the
@@ -718,14 +856,17 @@ seconds per GiB at each end, the sockets' drops and the bottleneck's
 drops, beside kernel TCP. Per VPN cell, the figures of section 11, and
 each connection's bytes per second (`per-second.csv`). Per row, the
 bottleneck's drops and netem's losses in each direction and the drops
-outside the shaping; and the packet sizes: the share of each sender's
+outside the shaping; per VPN row both nodes' IP reassembly (datagrams
+put together, reassemblies that failed other than by time-out, and those
+that timed out); and the packet sizes: the share of each sender's
 packets that left its stack in batches (over 1514, 3000 and 10000
 bytes), and the router's count, which must be 0. Every run keeps its
 processes' standard error, its command lines and the network's counters
 before and after it, as read and as tc printed them; every job keeps the
 addresses, routes, qdiscs and offloads as `up` left them and at the end,
-the shaping check with the counters around it, and the runner's CPU
-model, core count, kernel and socket buffer limits.
+the shaping check with the counters around it and iperf3's own records,
+and the runner's CPU model, core count, kernel, socket buffer limits,
+reassembly limits and kernel TCP's window limits.
 
 **Workflow**: started by hand (`workflow_dispatch`) with `preset`
 (`smoke`, `first` or `none`), `cells` and `socket_buffers`. A plan job
@@ -737,15 +878,16 @@ cache; one measuring job per network; a merge job puts every job's
 results into one table (the job summary and an artifact, with the raw
 `results.jsonl`).
 
-**Cost** (estimated from the first smoke run: its build took 8.5 minutes
-without cargo's cache, its measuring job under 2 minutes, and each run
-0.6 to 4.9 s more than its 5 s, the most in the old stack's rows):
-`smoke` about 5 runner minutes in 2 jobs, plus the build; `first` about 290
-runner minutes in 11 jobs, at most about 380 if rule 5 adds a run to
-every row, plus the build. Its longest job (100 Mbit/s, 36 ms, 96 runs)
-takes about an hour; with the jobs in parallel, the merged table comes
-about 70 to 85 minutes after the start. Standard GitHub-hosted runners
-are not billed for a public repository.
+**Cost**: the first full run's 512 runs took 292 runner minutes in 11 jobs
+(estimated: 290), its longest job (100 Mbit/s, 36 ms, 99 runs) 55 minutes of
+runs. With the longer check (about 90 s) and golem-p2p's downloads waiting
+for their data, `first` is estimated at about 320 runner minutes, at most
+about 410 if rule 5 adds a run to every row, plus the build (8.5 minutes
+without cargo's cache); a download with 20 connections under loss may take
+up to three minutes more per run. `second` is estimated at about 322 runner
+minutes (at most 420), its longest job (100 Mbit/s, 36 ms, 120 runs) at 74;
+`smoke` at 18. Standard GitHub-hosted runners are not billed for a public
+repository.
 
 **Changed from the proposal of phase 1**: direct paths only (no NAT
 namespaces, no relayed cells and no iroh-relay; `ya-relay-measure nat`
@@ -779,22 +921,336 @@ the VPN cells. What it would add: Linux's SACK, RACK and tail loss probes
 as the sender of downloads and Linux's receive buffer autotuning as the
 receiver of uploads, the case the VPN serves.
 
-**Tested so far**: one smoke run of the workflow, which ran every part
-(the namespaces, the offloads, the counting filter, tbf, netem, the
-entering helper, iperf3, every row and the merge); the network script
-with shellcheck and a dry run of its commands; the workflow with
-actionlint and zizmor; and the driver end to end on loopback
-(`RC_LOOPBACK=1`, the network script replaced by a stand-in that prints
-the counters as tc and ip print them, the filters' text as the runner
-printed it). The
-changes after the smoke run (netem in the router with tbf under it, the
-three filters, the reading of the counters, the ping) have run only in
-that loopback test: the measuring machine cannot make namespaces, so the
-next smoke run is their test.
+**Tested so far**: two smoke runs and the first full run of the workflow,
+which ran every part (the namespaces, the offloads, the counting filters,
+netem with tbf under it in the router, the entering helper, iperf3, every
+row and the merge); the network script with shellcheck and a dry run of its
+commands; the workflow with actionlint and zizmor; and the driver end to end
+on loopback (`RC_LOOPBACK=1`, the network script replaced by a stand-in that
+prints the counters as tc and ip print them). The changes after the full run
+have run only so: the new check's evaluation on iperf3's records of a
+loopback transfer (without a shaper all of the 110 % offered arrives, 113 %
+of the rate in frames, and it fails, as it must), the corrected balance and
+the reassembly counters on the first run's raw readings, the VM's
+interface on loopback (row `old`: the largest UDP payload 1453 bytes each
+way, none above 1472; `old-frag`: 1619; `shipped`: the requestor at an IP
+MTU of 1386 and the VM at 1220, the requestor's packets 1222 bytes on
+average as its carrier counted them; `proposed`: both at 1161), and
+`run.grace` as a setting; the measuring machine cannot make namespaces, so
+the next smoke run is their test.
 
 **What it leaves out**: yagna itself above the libraries (GSB, the
 websocket of the VPN, the exe unit), relayed paths, NATs and real paths,
 more than one pair per network except in the free-form cells, and IPv6.
+
+### 10.1 First results: VPN uploads, the fragmenting case
+
+Measured: the first full run, the six networks whose check passed (with
+the corrected balance), 30 s per run, medians of 3 runs (4 where rule 5
+added one) with the range where the runs differ by more than 5 %. A line
+written `100 × 36` is 100 Mbit/s with a round trip of 36 ms and no loss.
+The total is what the receiving application got in 30 s; the slowest
+connection is its share; the longest gap is the longest time any one
+connection got nothing; silent in the second half counts the
+connections that got nothing in seconds 15 to 30. The rows: `old-frag`
+is the old stack with the first run's VM (IP MTU 1386; above), whose
+full frames are two IP fragments each; `shipped (VM 1386)` is golem-p2p
+as shipped with the same VM, its segments 1346 bytes instead of 1180;
+`proposed` has a real VM's framing. The rows with real frames wait for
+the re-run (10.5; predictions in 11.8). One frame of `old-frag` carries
+1346 bytes of TCP payload in 1695 bytes on the wire, so it can carry at
+most 79.4 % of a line: 1.89, 9.47 and 47.3 MiB/s at 20, 100 and
+500 Mbit/s; a real VM's frame 1180 bytes in 1495, 78.9 %: 1.88, 9.41 and
+47.0 MiB/s (inferred from the frame sizes, section 11.1).
+
+| line | N | row | total MiB/s | slowest connection | longest gap s | silent in 2nd half | runs |
+|---|---|---|---|---|---|---|---|
+| 20 × 36 | 1 | old-frag | 1.88 | 1.88 | 0.11 | 0 | 3 |
+| 20 × 36 | 1 | shipped (VM 1386) | 2.18 | 2.18 | 0.073 | 0 | 3 |
+| 20 × 36 | 1 | proposed | 2.13 | 2.13 | 0.08 | 0 | 3 |
+| 20 × 36 | 5 | old-frag | 0.989 (0.907-1.14) | 0.0366 (0.0213-0.0481) | 19 (10-20) | 0.5 (0-2) | 4 |
+| 20 × 36 | 5 | shipped (VM 1386) | 2.18 | 0.435 | 0.089 (0.088-0.11) | 0 | 3 |
+| 20 × 36 | 5 | proposed | 2.13 | 0.424 | 0.12 | 0 | 3 |
+| 20 × 36 | 20 | old-frag | 0.458 (0.349-0.651) | 0.00319 | 26 (15-30) | 19.5 (0-20) | 4 |
+| 20 × 36 | 20 | shipped (VM 1386) | 2.18 | 0.108 | 0.13 | 0 | 3 |
+| 20 × 36 | 20 | proposed | 2.13 | 0.104 | 0.15 | 0 | 3 |
+| 100 × 36 | 1 | old-frag | 3.43 | 3.43 | 0.11 | 0 | 3 |
+| 100 × 36 | 1 | shipped (VM 1386) | 10.7 | 10.7 | 0.073 | 0 | 3 |
+| 100 × 36 | 1 | proposed | 10.6 | 10.6 | 0.08 | 0 | 3 |
+| 100 × 36 | 2 | old-frag | 6.88 | 3.44 | 0.11 | 0 | 3 |
+| 100 × 36 | 2 | shipped (VM 1386) | 10.7 | 5.35 | 0.077 | 0 | 3 |
+| 100 × 36 | 2 | proposed | 10.6 | 5.32 | 0.08 | 0 | 3 |
+| 100 × 36 | 5 | old-frag | 9.42 | 1.88 | 0.14 | 0 | 3 |
+| 100 × 36 | 5 | shipped (VM 1386) | 10.7 | 2.14 | 0.089 | 0 | 3 |
+| 100 × 36 | 5 | proposed | 10.7 | 2.13 | 0.087 | 0 | 3 |
+| 100 × 36 | 10 | old-frag | 0.354 (0.307-0.41) | 0.000257 | 30 | 10 | 3 |
+| 100 × 36 | 10 | shipped (VM 1386) | 10.7 | 1.07 | 0.1 | 0 | 3 |
+| 100 × 36 | 10 | proposed | 10.7 | 1.06 | 0.1 | 0 | 3 |
+| 100 × 36 | 20 | old-frag | 0.286 (0.25-0.327) | 0 | 30 | 20 | 3 |
+| 100 × 36 | 20 | shipped (VM 1386) | 10.7 | 0.535 | 0.13 | 0 | 3 |
+| 100 × 36 | 20 | proposed | 10.6 | 0.529 | 0.13 | 0 | 3 |
+| 500 × 36 | 1 | old-frag | 3.37 | 3.37 | 0.11 | 0 | 3 |
+| 500 × 36 | 1 | shipped (VM 1386) | 13.7 | 13.7 | 0.073 | 0 | 3 |
+| 500 × 36 | 1 | proposed | 52.9 | 52.9 | 0.074 | 0 | 3, 3 CPU-bound |
+| 500 × 36 | 5 | old-frag | 16.9 | 3.39 | 0.12 | 0 | 3 |
+| 500 × 36 | 5 | shipped (VM 1386) | 13.5 | 2.69 | 0.09 | 0 | 3 |
+| 500 × 36 | 5 | proposed | 53 | 10.5 | 0.088 (0.08-1.1) | 0 | 3, 3 CPU-bound |
+| 500 × 36 | 20 | old-frag | 35.5 (30.2-37.8) | 1.73 (1.51-1.84) | 0.93 (0.14-0.94) | 0 | 3, 3 CPU-bound |
+| 500 × 36 | 20 | shipped (VM 1386) | 13.2 | 0.661 | 0.13 | 0 | 3 |
+| 500 × 36 | 20 | proposed | 53.1 | 2.63 | 0.12 | 0 | 3, 3 CPU-bound |
+
+* **old-frag, within the line's room: the full window or the full line.**
+  One connection carries its window, 128 KiB per round trip (3.43 MiB/s
+  at 36 ms), or the line at the frames' share (1.88 at 20 Mbit/s); more
+  connections add up to that share (9.42 with 5 at 100 Mbit/s, 16.9 with
+  5 and 35.5 with 20 at 500 Mbit/s, the last CPU-bound), evenly and
+  without a drop at the bottleneck. Nothing here depends on the
+  fragments, and real frames are predicted to do the same (11.8).
+* **old-frag, beyond it: collapse at 100 Mbit/s, stalls at 20.** With 10 and
+  20 connections at 100 × 36 the total falls from 9.42 to 0.35 and
+  0.29 MiB/s: every connection gets data in the first two seconds and then
+  nothing until about second 30, in every run. At 20 × 36, 5 connections
+  together deliver 1.2 to 1.9 MiB/s for 5 to 18 s at a time and then stall,
+  all at once, for 7 to 13 s (0.99 over the run); 20 connections deliver for
+  3 to 10 s and then nothing to the end in three runs of four, on and off in
+  the fourth (0.46). The mechanism, a blackout of the receiving kernel's
+  reassembly of fragments, the threshold and what of it is the test's own
+  are in section 11.8; real frames are not fragmented on this network.
+* **Shipped (VM 1386)**: 2.18 and 10.7 MiB/s at 20 and 100 Mbit/s for every
+  number of connections, evenly shared: 91 and 90 % of the line, which the
+  old stack's frames cannot reach. At 500 Mbit/s it is capped by its send
+  budget of 512 KiB per peer and round trip (13.9 MiB/s at 36 ms; source,
+  the setting of yagna's `golem-p2p` branch, section 11.2): 13.2 to 13.7,
+  less than `old-frag` with 5 connections (16.9). The budget is also a
+  queue: at 20 Mbit/s it holds about 210 ms of the line, and the
+  connections' round trips were 216 to 229 ms (median) against the path's 36
+  (measured).
+* **Proposed**: 2.13, 10.6 to 10.7 and 52.9 to 53.1 MiB/s, evenly shared,
+  the connections' round trips 80 ms (measured; its budget, two
+  bandwidth-delay products, holds one of them, inferred). At 500 Mbit/s one
+  thread at each end was at 0.86 to 0.97 of a core: those runs do not count,
+  and 53 MiB/s is what one core of these runners carries, near the line
+  (kernel TCP: 55.3 in its 10 s).
+
+### 10.2 VPN downloads, the fragmenting case
+
+Rows and columns as in 10.1.
+
+| line | N | row | total MiB/s | slowest connection | longest gap s | silent in 2nd half | runs |
+|---|---|---|---|---|---|---|---|
+| 20 × 36 | 1 | old-frag | 0.442 (0.0524-1) | 0.442 (0.0524-1) | 6 (2-10) | 0 | 4 |
+| 20 × 36 | 1 | shipped (VM 1386) | 1.93 (1.87-2.01) | 1.93 (1.87-2.01) | 1.7 | 0 | 3 |
+| 20 × 36 | 1 | proposed | 1.52 (1.48-1.68) | 1.52 (1.48-1.68) | 1 | 0 | 3 |
+| 20 × 36 | 5 | old-frag | 1.41 (1.38-1.51) | 0.178 (0.178-0.238) | 4 | 0 | 3 |
+| 20 × 36 | 5 | shipped (VM 1386) | 1.9 (1.86-2.02) | 0.22 (0.15-0.305) | 3.2 (2.9-3.8) | 0 | 3 |
+| 20 × 36 | 5 | proposed | 1.99 | 0.393 (0.37-0.397) | 1 | 0 | 4, 1 incomplete |
+| 20 × 36 | 20 | old-frag | 1.69 | 0.0486 (0.0443-0.0603) | 6 (4.1-6.1) | 0 | 3 |
+| 20 × 36 | 20 | shipped (VM 1386) | 1.91 | 0.0294 | 6 (5.3-8.3) | 0 | 3, 3 incomplete |
+| 20 × 36 | 20 | proposed | 2.1 | 0.1 | 1.1 | 0 | 3, 3 incomplete |
+| 100 × 36 | 1 | old-frag | 3.8 (3.29-3.84) | 3.8 (3.29-3.84) | 1 | 0 | 3 |
+| 100 × 36 | 1 | shipped (VM 1386) | 4.71 (3.62-7.99) | 4.71 (3.62-7.99) | 1 | 0 | 4 |
+| 100 × 36 | 1 | proposed | 3.1 (2.95-3.17) | 3.1 (2.95-3.17) | 1 | 0 | 3 |
+| 100 × 36 | 2 | old-frag | 4.95 (4.43-5.32) | 1.47 (0.0309-2.27) | 4.1 (4-29) | 0 (0-1) | 3 |
+| 100 × 36 | 2 | shipped (VM 1386) | 7.6 (6.61-7.8) | 3.66 (1.36-3.79) | 2 (1.1-4.1) | 0 | 3 |
+| 100 × 36 | 2 | proposed | 6.4 | 3.01 (2.17-3.11) | 1 | 0 | 3 |
+| 100 × 36 | 5 | old-frag | 7.04 (6.29-7.18) | 0.0137 | 29 | 2 (1-2) | 3 |
+| 100 × 36 | 5 | shipped (VM 1386) | 8 (5.8-8.34) | 0.69 (0.22-1.15) | 4.1 | 0 | 4 |
+| 100 × 36 | 5 | proposed | 9.49 | 1.53 (1.41-1.55) | 1.1 | 0 | 3 |
+| 100 × 36 | 10 | old-frag | 7.22 | 0.329 (0.31-0.445) | 14 (4.1-14) | 0 | 3 |
+| 100 × 36 | 10 | shipped (VM 1386) | 9 (8.29-9.51) | 0.188 (0.185-0.328) | 4.2 (4.1-7.2) | 0 | 3 |
+| 100 × 36 | 10 | proposed | 9.48 | 0.858 (0.806-0.873) | 1.1 | 0 | 3 |
+| 100 × 36 | 20 | old-frag | 7.9 (7.55-8.02) | 0.198 (0.175-0.224) | 8 (4.1-20) | 0 (0-1) | 3 |
+| 100 × 36 | 20 | shipped (VM 1386) | 10 (9.14-10.5) | 0.133 (0.0973-0.208) | 6.1 (4.1-8.1) | 0 | 4, 2 incomplete |
+| 100 × 36 | 20 | proposed | 10 | 0.456 (0.451-0.476) | 1.1 | 0 | 3 |
+| 500 × 36 | 1 | old-frag | 32.1 (0.966-45.5) | 32.1 (0.966-45.5) | 1 (0.11-29) | 0 (0-1) | 4, 1 CPU-bound |
+| 500 × 36 | 1 | shipped (VM 1386) | 8.66 (5.19-13.2) | 8.66 (5.19-13.2) | 1 | 0 | 4 |
+| 500 × 36 | 1 | proposed | 17.4 (16.8-37.6) | 17.4 (16.8-37.6) | 1 | 0 | 4 |
+| 500 × 36 | 5 | old-frag | 41.5 | 4.94 (3.72-6.77) | 1.3 (0.16-2.1) | 0 | 3, 2 CPU-bound |
+| 500 × 36 | 5 | shipped (VM 1386) | 14.3 (10.9-17.6) | 1.44 (0.876-2.21) | 1.6 (1.1-2.1) | 0 | 4 |
+| 500 × 36 | 5 | proposed | 37.8 (29.7-47.2) | 4.26 (2.63-5.76) | 1 | 0 | 4 |
+| 500 × 36 | 20 | old-frag | 38.8 | 0.62 (0.402-0.831) | 5.8 | 0 | 3, 3 CPU-bound |
+| 500 × 36 | 20 | shipped (VM 1386) | 22.7 | 0.441 (0.193-0.481) | 3 (3-6.1) | 0 | 3 |
+| 500 × 36 | 20 | proposed | 45.2 (41.9-46.2) | 1.5 (1.24-1.57) | 1 | 0 | 3 |
+
+* **The VM stand-in's sender limits all three rows with one connection.** It
+  is smoltcp 0.14 with Cubic (section 11.2): its slow start overruns the
+  bottleneck's queue, and it recovers from the burst of drops without SACK,
+  slowly (inferred), and by timeouts of at least 1 s (source, 11.5).
+  Proposed with one connection at 500 × 36: 135 to 204 drops in the first
+  seconds, then 1 to 3 MiB/s for 5 to 15 s, then 52 to 53 MiB/s (measured
+  per second); hence 17.4 MiB/s, and 37.6 in the run that recovered after
+  5 s. A Linux VM recovers such a burst with SACK in a few round trips
+  (inferred; section 10's proposal of the kernel at the far end would
+  measure it). With one connection at 100 × 36 all rows get 3.1 to 4.7 MiB/s
+  of 11.9.
+* **old-frag** gets 7 to 8 MiB/s with 5 to 20 connections at 100 × 36, but
+  unevenly: with 5 the slowest connection got 0.014 MiB/s, one or two
+  were silent in the second half and the longest gap was 29 s, while the
+  requestor's kernel refused 188 to 282 fragments per run (measured; the
+  same reassembly blackout as in uploads, at the requestor, inferred).
+  With one connection at 20 × 36 it got 0.44 MiB/s (0.05 to 1.0): the
+  VM's timeouts doubled up to 16 s after 215 to 413 drops (measured). At
+  500 × 36 one connection got 40.8 and 45.5 MiB/s in two runs, 23.4 in a
+  third (slowed for 15 s after 22 drops) and 0.97 in a fourth (649 drops
+  in the second second, then the VM's timeouts up to 16 s, while the
+  requestor's smoltcp 0.8.1 had left 2261 of 2777 segments that arrived
+  out of order unanswered); with 5 and 20 connections 41.5 and 38.8,
+  with the VM's thread at 0.9 of a core or more in five runs of six.
+* **Shipped (VM 1386)** at 500 × 36: 8.7, 14.3 and 22.7 MiB/s with 1, 5 and
+  20 connections. Its stream-drop queue at the VM's node (1024 packets)
+  dropped 1 861 to 7 954 packets per run with one connection and 7 961 to
+  13 611 with 20, each a loss for the VM's sender to recover (measured); the
+  bottleneck dropped none.
+* **Proposed** gets 9.5 to 10 MiB/s at 100 × 36 from 5 connections up
+  and 45.2 with 20 at 500 × 36, evenly shared, with no gap over 1.1 s.
+
+### 10.3 Bulk and requests beside it
+
+No VPN in these cells: the VM's MTU does not touch them. One bulk upload
+of 30 s with a request every 100 ms beside it (rows as in section 9:
+ya-relay's transfer channel, a golem-p2p stream); kernel
+TCP from the shaping check (10 s, the gate of the first run). Medians of
+3 runs; request times in ms, p50 / p99.
+
+| line | transfer MiB/s | stream MiB/s | kernel TCP MiB/s | requests beside transfer | beside stream |
+|---|---|---|---|---|---|
+| 20 × 36 | 1.37 | 2.26 | 2.25 | 38.0 / 236 | 61.7 / 71.9 |
+| 20 × 90 | 0.95 | 2.26 | 2.19 | 147 / 148 | 154 / 179 |
+| 100 × 36 | 3.0 | 11.3 | 11.2 | 36.2 / 46.0 | 61.7 / 71.9 |
+| 500 × 36 | 3.35 | 30.0 | 55.3 | 36.2 / 37.8 | 36.3 / 38.0 |
+| 100 × 36, 0.1 % | 2.88 | 1.29 (0.99-1.39) | 2.7 | 36.3 / 52.7 | 43.4 / 51.0 |
+| 100 × 90, 0.1 % | 1.29 | 0.70 | 1.03 | 90.2 / 100 | 96.6 / 111 |
+
+* **The transfer channel is its window**: 128 KiB per round trip, at most
+  3.47 MiB/s at 36 ms and 1.39 at 90 ms (source, section 3); it carries a
+  quarter of the line at 100 Mbit/s and 6 % at 500.
+* **The stream is golem-p2p's default stream window** at 500 × 36: 1.25 MB
+  per round trip, about 33 MiB/s at 36 ms (source,
+  `crates/golem-p2p/src/tuning.rs:15-18`), measured 30.0; neither end's
+  busiest thread above 0.21 of a core. The cells at 90 and 150 ms (10.5)
+  show the same limit (12.2 MiB/s at 500 × 90, 7.0 at 100 × 150;
+  provisional), where kernel TCP gets more. Raising the window is a
+  setting (`TransportTuning`), with the caveat its documentation gives
+  for windows above 2.5 MB.
+* **Requests wait in the queue the bulk fills.** Beside the transfer a
+  request takes one round trip (36.2 ms), because the transfer cannot
+  fill the line and no queue builds. Beside the stream it takes
+  61.7 ms at 20 and 100 Mbit/s: Cubic fills the bottleneck's queue (one
+  more round trip when full; tbf dropped 323 packets per run at
+  100 × 36, measured), and the requests wait in it. At 500 × 36, where
+  the stream's window keeps it below the line, 36.3 ms; with loss,
+  which keeps Cubic's window small, 43.4 (inferred from the drops and
+  the round trips). The request is not slower in itself: the old
+  channel's requests are faster because its bulk uses less of the line.
+  At 20 × 36, where the transfer's window does fill the queue, its p99
+  is 236 ms against the stream's 71.9 (inferred from the window and the
+  path's bytes).
+
+### 10.4 With 0.1 % loss
+
+The VPN rows as in 10.1: `old-frag` and `shipped (VM 1386)` with the
+first run's VM, `proposed` with a real VM's framing. Uploads:
+
+| line | N | row | total MiB/s | slowest connection | longest gap s | silent in 2nd half | runs |
+|---|---|---|---|---|---|---|---|
+| 100 × 36, 0.1 % | 1 | old-frag | 0.644 (0.597-0.743) | 0.644 (0.597-0.743) | 21 | 1 | 3 |
+| 100 × 36, 0.1 % | 1 | shipped (VM 1386) | 1.49 (1.34-1.51) | 1.49 (1.34-1.51) | 0.073 | 0 | 3 |
+| 100 × 36, 0.1 % | 1 | proposed | 1.27 (1.26-1.33) | 1.27 (1.26-1.33) | 1.2 | 0 | 3 |
+| 100 × 36, 0.1 % | 5 | old-frag | 0.683 (0.658-0.748) | 0.0621 (0.0189-0.0747) | 28 | 5 | 3 |
+| 100 × 36, 0.1 % | 5 | shipped (VM 1386) | 1.45 (1.3-1.93) | 0.289 (0.26-0.384) | 0.12 (0.081-0.24) | 0 | 4 |
+| 100 × 36, 0.1 % | 5 | proposed | 1.35 (1.18-1.79) | 0.261 (0.23-0.347) | 1.5 (1.2-1.8) | 0 | 4 |
+| 100 × 36, 0.1 % | 20 | old-frag | 0.377 (0.365-0.441) | 0 | 30 | 20 | 3 |
+| 100 × 36, 0.1 % | 20 | shipped (VM 1386) | 1.47 (1.43-1.66) | 0.0731 (0.0713-0.0825) | 0.24 (0.23-0.32) | 0 | 3 |
+| 100 × 36, 0.1 % | 20 | proposed | 1.56 (1.53-1.63) | 0.0717 | 1.7 (1.5-2.1) | 0 | 3 |
+| 100 × 90, 0.1 % | 1 | old-frag | 0.804 (0.773-0.886) | 0.804 (0.773-0.886) | 0.27 | 0 | 3 |
+| 100 × 90, 0.1 % | 1 | shipped (VM 1386) | 0.785 (0.65-0.958) | 0.785 (0.65-0.958) | 0.18 | 0 | 4 |
+| 100 × 90, 0.1 % | 1 | proposed | 1.01 (0.696-1.1) | 1.01 (0.696-1.1) | 3.3 (2.7-3.8) | 0 | 4 |
+| 100 × 90, 0.1 % | 5 | old-frag | 0.748 (0.725-0.82) | 0.143 (0.136-0.153) | 24 | 5 | 3 |
+| 100 × 90, 0.1 % | 5 | shipped (VM 1386) | 0.829 (0.453-0.958) | 0.165 (0.0905-0.191) | 0.24 (0.22-0.41) | 0 | 4 |
+| 100 × 90, 0.1 % | 5 | proposed | 0.8 (0.75-0.953) | 0.152 (0.143-0.176) | 3.5 (2.9-4.7) | 0 | 3 |
+| 100 × 90, 0.1 % | 20 | old-frag | 0.391 (0.342-0.428) | 0.000342 | 30 | 20 | 3 |
+| 100 × 90, 0.1 % | 20 | shipped (VM 1386) | 0.9 (0.795-0.981) | 0.0448 | 0.36 | 0 | 3 |
+| 100 × 90, 0.1 % | 20 | proposed | 0.901 (0.738-1.19) | 0.0412 (0.0347-0.055) | 3.8 (3.4-4.2) | 0 | 4, 2 incomplete |
+
+Downloads:
+
+| line | N | row | total MiB/s | slowest connection | longest gap s | silent in 2nd half | runs |
+|---|---|---|---|---|---|---|---|
+| 100 × 36, 0.1 % | 1 | old-frag | 0.88 (0.733-1.11) | 0.88 (0.733-1.11) | 1 (0.11-1) | 0 | 4 |
+| 100 × 36, 0.1 % | 1 | shipped (VM 1386) | 1.82 (1.5-1.94) | 1.82 (1.5-1.94) | 2.4 (1.7-3.4) | 0 | 3 |
+| 100 × 36, 0.1 % | 1 | proposed | 0.825 (0.589-0.983) | 0.825 (0.589-0.983) | 0.61 (0.073-1.2) | 0 | 4 |
+| 100 × 36, 0.1 % | 5 | old-frag | 4.62 (3.92-4.98) | 0.879 (0.0206-0.927) | 1.1 (0.12-29) | 0 (0-1) | 3 |
+| 100 × 36, 0.1 % | 5 | shipped (VM 1386) | 1.45 (1.22-1.57) | 0.16 (0.145-0.18) | 4 (3.2-6.8) | 0 | 3, 3 incomplete |
+| 100 × 36, 0.1 % | 5 | proposed | 1.27 (1.24-1.54) | 0.193 (0.176-0.245) | 1.3 (1-1.4) | 0 | 3, 3 incomplete |
+| 100 × 36, 0.1 % | 20 | old-frag | 8.3 | 0.3 (0.285-0.306) | 2.1 (2.1-4.1) | 0 | 3 |
+| 100 × 36, 0.1 % | 20 | shipped (VM 1386) | 1.53 (1.44-1.65) | 0.0198 | 11 (9.4-13) | 0 | 3, 3 incomplete |
+| 100 × 36, 0.1 % | 20 | proposed | 1.36 (1.26-1.44) | 0.0392 (0.033-0.0557) | 2.1 (1.4-3.4) | 0 | 3, 3 incomplete |
+| 100 × 90, 0.1 % | 1 | old-frag | 0.474 (0.346-0.715) | 0.474 (0.346-0.715) | 0.27 (0.27-1.2) | 0 | 4 |
+| 100 × 90, 0.1 % | 1 | shipped (VM 1386) | 0.75 (0.517-1.05) | 0.75 (0.517-1.05) | 5.2 (2.9-5.5) | 0 | 4 |
+| 100 × 90, 0.1 % | 1 | proposed | 0.376 (0.356-0.446) | 0.376 (0.356-0.446) | 0.18 | 0 | 3, 3 incomplete |
+| 100 × 90, 0.1 % | 5 | old-frag | 2.26 (2.24-2.58) | 0.356 (0.31-0.383) | 1.1 (1.1-2.1) | 0 | 3 |
+| 100 × 90, 0.1 % | 5 | shipped (VM 1386) | 0.646 (0.575-0.859) | 0.0923 (0.039-0.0933) | 7.2 (4.2-7.4) | 0 | 3, 3 incomplete |
+| 100 × 90, 0.1 % | 5 | proposed | 0.62 (0.473-0.752) | 0.0318 (0.0278-0.0717) | 3.8 | 0 | 3, 3 incomplete |
+| 100 × 90, 0.1 % | 20 | old-frag | 5.87 (5.37-6.53) | 0.00857 | 29 | 3 (3-5) | 3 |
+| 100 × 90, 0.1 % | 20 | shipped (VM 1386) | 0.733 (0.64-0.737) | 0.0219 | 9.4 (9.4-11) | 0 | 3, 3 incomplete |
+| 100 × 90, 0.1 % | 20 | proposed | 0.871 (0.519-0.891) | 0.0246 (0.0132-0.0325) | 4.6 | 0 | 3, 3 incomplete |
+
+* **One old-frag connection stalls under random loss** (100 × 36): about
+  2 MiB/s for the first 8 to 10 s, while 58 795 to 74 382 of its 73 278 to
+  92 323 segments were resends (598 to 757 rounds of go-back-N, each
+  resending the whole window, on 46 340 to 59 382 duplicate ACKs), then
+  nothing for the rest of the run but a window every 10 s, its longest
+  timeout (measured). The resends overrun the queue (22 196 to 26 300 drops
+  at the bottleneck, against none without loss), and the VM's kernel refused
+  1 477 to 2 156 fragments (measured): the reassembly blackout of section
+  11.8, started by random loss with a single connection (inferred); real
+  frames are predicted to keep the resends but not the silence (11.8). With
+  5 and 20 connections every connection was silent in the second half. At
+  90 ms one connection held 0.80 MiB/s without a gap; 5 and 20 stalled for
+  24 and 30 s.
+* **golem-p2p's rows carry all connections in one QUIC connection with one
+  Cubic**, which shrinks its window at each random loss: 1.3 to 1.6 MiB/s up
+  at 36 ms and 0.8 to 1.0 at 90, whatever the number of connections, about
+  what one Reno-like flow gets at 0.1 % loss (1.22 segments per round trip
+  over the square root of the loss rate: 1.2 MiB/s at 36 ms; inferred). The
+  bulk stream gets the same, 1.29. Their connections never stall long (no
+  gap over 5 s), but they wait: the send budget fills while QUIC sends
+  slowly, and the connections' round trips grow to 0.3 to 0.7 s (shipped)
+  and 0.4 to 1.8 s (proposed, median per run; up to 7 s; measured).
+* **old-frag downloads with many connections win**: 4.62 and 8.3 MiB/s with
+  5 and 20 connections at 36 ms, 2.26 and 5.87 at 90 ms, against 0.62 to
+  1.53 for golem-p2p's rows. The VM's 20 Cubic senders each back off at
+  their own losses only, while one QUIC congestion controller backs off at
+  every loss of all of them (its sending node counted 21 to 127 congestion
+  events per run with 20 connections; measured, mechanism inferred). The old
+  row is uneven: at 90 ms with 20 connections the slowest got 0.009 MiB/s
+  and three were silent in the second half. With real frames a lost packet
+  costs one datagram instead of either of two; whether the old row keeps its
+  lead waits for the re-run.
+* **The transfer channel holds its window** (2.88 MiB/s at 36 ms, of 3.0
+  without loss; 1.29 at 90, of at most 1.39): with no congestion control
+  it does not back off at random loss, which the stream (1.29 and 0.70)
+  and kernel TCP (2.7 and 1.03) do.
+
+### 10.5 Pending
+
+* **The VPN rows with real frames** (preset `second`): every VPN cell of
+  the first run with every row's VM at an IP MTU of 1220, `old-frag`
+  beside them at 100 × 36 with and without loss, so that the fragmenting
+  case is measured again in the same jobs. Predictions in section 11.8.
+* **Networks whose check failed** (the old gate, above): 20 Mbit/s at
+  150 ms, 100 Mbit/s at 90 and 150 ms, 500 Mbit/s at 90 and 150 ms.
+  Their figures are in the run's summary but are not results until a
+  re-run with the new gate passes; section 11.8 cites two of them as
+  provisional. `second` runs their bulk cells and, at 100 Mbit/s, their
+  VPN cells.
+* **Rows without a complete run**, re-run with `run.grace` at 300 s:
+  shipped and proposed downloads with 20 connections at 20 × 36; with 5
+  and 20 at 100 × 36 with 0.1 % loss; with 5 and 20 (shipped) and 1, 5
+  and 20 (proposed) at 100 × 90 with 0.1 % loss; and, in the networks
+  above, shipped downloads with 20 connections at 100 × 90 and
+  100 × 150. Their totals in the tables count the first 30 s and are
+  shown for the trend.
 
 ## 11. Parallel TCP connections in one direct connection: the VPN
 
@@ -822,7 +1278,7 @@ The requestor's end, in the order a packet takes:
 | actor to the net service | the Ethernet frame as a GSB push to `/udp/net/PEER/vpn/NET/raw` | | `network.rs:754-797` (`push_raw_as`, `:774`) |
 | net service | the frame in a GSB envelope (a 4-byte length, protobuf `CallRequest` with caller, address, request ID and `no_reply`), a task per packet that takes the peer's unreliable sender | grows: a task per packet | `yagna core/net/src/hybrid/service.rs:182-188`, `:642-690` (task: `:673`), `core/net/src/hybrid/codec.rs:8-20`, `:71-86` |
 | ya-relay | the unreliable channel: one encrypted `Forward` packet per message (section 2), into the node's channel of 100, then `send_to` | the sender waits | `crates/core/src/udp_stream.rs:78-104` |
-| the wire | a full frame (1400 bytes: an IP packet of 1386 and the Ethernet header) is a 1568-byte message, 1619 bytes of UDP payload: above the library's soft maximum of 1426, which logs a warning for every such packet and sends it, and above 1472, so on a path with an MTU of 1500 every full packet goes in two IP fragments | | `udp_stream.rs:93-97`, `:119-134` |
+| the wire | the message is the frame and 168 bytes, its UDP payload 51 more. The stack's largest frame (1400 bytes: an IP packet of 1386 and the Ethernet header) would be a 1568-byte message, 1619 bytes of UDP payload, two IP fragments on a path with an MTU of 1500; but a connection's segments fit the MSS the VM advertises (below), so a full frame to or from a VM is 1234 bytes, a 1402-byte message, 1453 bytes of UDP payload, one IP packet of 1481 bytes: above the library's soft maximum of 1426, which logs a warning for every such packet and sends it, and below 1472 | | `udp_stream.rs:93-97`, `:119-134` |
 | the peer's socket | the kernel's default receive buffer (212 992 bytes here); the library sets none | **the kernel drops** | `udp_stream.rs:26-36` |
 | arriving | a task per payload puts it into a queue of 8 per peer and transport; each task has its own sender, so none waits for room | grows: a task per packet | `service.rs:769-827` (task: `:818-820`), `:829-842` |
 | to the VPN | one loop decodes the queue in order and spawns a task per packet that pushes it to the `Vpn` actor | grows | `service.rs:845-905`, `:907-950` |
@@ -832,6 +1288,27 @@ The requestor's end, in the order a packet takes:
 yagna logs at `info` unless `RUST_LOG` says otherwise
 (`yagna core/serv/src/main.rs:546-550`), so the soft maximum's warning is
 written for every full VPN packet.
+
+**The VM's end** (source unless marked). The VM runtime sets the IP MTU
+of the VM's VPN interface to 1220 (`ya-runtime-vm
+runtime/init-container/src/init.c:67`, `MTU_VPN`, applied at `:598` in
+v0.5.3; the same value in every release since v0.2.12 of 2022, whose
+first VPN releases, v0.2.9 to v0.2.11, had 65521; v0.6.0 keeps it in
+`crates/runtime/src/network_mtu.rs:12`). A VM's TCP therefore advertises
+an MSS of 1180. smoltcp 0.8.1 takes the peer's MSS from its SYN or
+SYN-ACK and never sends a larger segment, and advertises its own IP MTU
+less 40 (`ya-smoltcp 0.1.0 src/socket/tcp.rs:1565-1577`, `:1611-1627`,
+`:2221-2227`, `:2297-2302`). So the requestor's segments to a VM are at
+most 1180 bytes, its frames 1234, and the VM's own frames are no larger;
+measured on loopback with the VM stand-in at that MTU: the largest UDP
+payload 1453 bytes each way, none above 1472. Not bounded so (inferred):
+the frames of the VPN's raw endpoint, experimental and off unless
+`YA_VPN_RAW_SOCKET_ENABLED` is set (`yagna core/vpn/src/requestor.rs:341-351`),
+which may be up to 1400 bytes; a VM whose own software raises its
+interface's MTU; and the guest's segmentation offload, which v0.5.3's
+QEMU socket backend does not offer (`ya-runtime-vm runtime/src/vmrt.rs:302-348`;
+inferred from QEMU's behaviour, not read here). With a real VM, frames
+are fragmented only on paths with an MTU below 1481 bytes (section 11.8).
 
 So (inferred from the table): on the whole path only the kernel's UDP
 socket drops a packet, and every other queue grows or waits. The two actor
@@ -870,16 +1347,16 @@ tokio worker).
   soft maximum's warnings are filtered out (row old-log keeps them); and
   each end reads every TCP segment for the figures below, which costs
   CPU on its thread (all rows do this).
-* **shipped**: `smoltcp-experiments listen` and `dial --carrier router`
-  (its README): the stacks and carriers of the simulator on a real
-  golem-p2p connection, set as yagna's branch `golem-p2p` ships the VPN
-  (`docs/smoltcp-versions.md`, section 11): smoltcp 0.8.1, the
-  `stream-drop` carrier with a queue of 1024 packets per direction, IP
-  MTU 1386, Nagle off, delayed ACK 40 ms, the 250 ms poll tick, receive
-  buffers of 4 MiB and the send budget of 512 KiB per peer shared by the
-  peer's connections (`tcp.buffers = "shared-send"`, as
-  `yagna/golem-p2p core/vpn/src/budget.rs` shares it). QUIC as golem-p2p
-  ships it, the binary built from `Cargo.lock` as it is.
+* **shipped**: `smoltcp-experiments listen` and `dial --carrier router` (its
+  README): the stacks and carriers of the simulator on a real golem-p2p
+  connection, set as yagna's branch `golem-p2p` ships the VPN
+  (`docs/smoltcp-versions.md`, section 11): smoltcp 0.8.1, the `stream-drop`
+  carrier with a queue of 1024 packets per direction, the requestor's IP MTU
+  1386, Nagle off, delayed ACK 40 ms, the 250 ms poll tick, receive buffers
+  of 4 MiB and the send budget of 512 KiB per peer shared by the peer's
+  connections (`tcp.buffers = "shared-send"`, as `yagna/golem-p2p
+  core/vpn/src/budget.rs` shares it). QUIC as golem-p2p ships it, the binary
+  built from `Cargo.lock` as it is.
 * **proposed**: the same with the configuration that
   `docs/datagram-carrier.md` and `docs/multi-connection.md` (section 7)
   propose: the datagram carrier with back-pressure, smoltcp 0.14.0 with
@@ -887,14 +1364,22 @@ tokio worker).
   control in TCP (QUIC's Cubic paces it), one budget per pair shared by
   send and receive (`tcp.buffers = "shared"`, 4 MiB here; on a real path,
   the path's bytes), smoltcp's own timers, Nagle off and delayed ACK
-  40 ms as yagna sets them. The IP MTU is that of the largest datagram,
-  1161 bytes.
+  40 ms as yagna sets them. The IP MTU of both ends, the VM's too, is that
+  of the largest datagram, 1161 bytes: yagna's branch lowers the MSS in
+  every SYN to what fits a datagram (`yagna/golem-p2p
+  core/net/src/p2p/router.rs:166`, `clamp_mss`, used at
+  `core/net/src/p2p/datagram.rs:504`), so a real VM's segments are no
+  larger, whatever its interface's MTU (inferred).
 
 The VM is the same stand-in in every row (`docs/smoltcp-versions.md`,
 section 11, explains why not smoltcp without congestion control): smoltcp
 0.14.0 with Cubic, buffers of 4 MiB, Nagle off, delayed ACK 40 ms, on its
-own timers. It is not Linux's TCP: no SACK, a minimum timeout of 1 s. In
-the proposed row's build it also has 32 out-of-order ranges instead of 4.
+own timers, and the IP MTU of 1220 that the VM runtime gives a VM's VPN
+interface (11.1; in the proposed row the datagram's 1161). It is not
+Linux's TCP: no SACK, a minimum timeout of 1 s. In the proposed row's
+build it also has 32 out-of-order ranges instead of 4. Until the figures
+below were taken again, the stand-in had the requestor's MTU, 1386
+(row old-frag keeps it).
 
 Two more rows of the old stack show the cause of what the first shows:
 **old-udp**, both nodes' UDP socket buffers raised to 4 MiB
@@ -904,6 +1389,11 @@ this machine, where `net.core.rmem_max` is 4 MiB), and **old-log**
 raised to 4 MiB (row old-tx) it made one connection overflow the VM's
 socket at once and carry 5.9 MiB/s (one trial run of 5 s, measured); it
 was not swept here, and section 10's cells have it as a row to ask for.
+Row **old-frag** keeps the VM at the requestor's MTU, as the first
+measurement of this section had it; on loopback, whose MTU is 65 536,
+nothing is fragmented, so there it differs from old only in the size of
+the segments (1346 bytes instead of 1180). How the figures changed is
+below table V4.
 
 Per cell, from each connection's bytes per second at the receiving
 application: the total over the first 30 s, each connection's rate (min,
@@ -925,7 +1415,9 @@ stream-drop queue's drops.
 processes of a run on the same eight cores, fresh processes for every run,
 three runs per cell, interleaved, given as median (range): 120 runs of
 rows old, old-udp, shipped and proposed, then 12 of row old-log; every
-run kept, stalled or not.
+run kept, stalled or not. In every run of the old rows the VM's IP MTU
+was 1220, the largest UDP payload 1453 bytes with data and 284 with ACKs
+only, and no packet was over 1472 bytes.
 
 ### 11.3 What loopback can show and what it cannot
 
@@ -958,51 +1450,51 @@ established within 5 s.
 
 | row | conns | total MiB/s | vs 1 conn | per conn min / median / max | Jain | longest gap s | zero s | silent | late |
 |---|---|---|---|---|---|---|---|---|---|
-| old | 1 | 161 (160-161) | 1 | 161 / 161 / 161 | 1 | 0.0031 (0.0011-0.0036) | 0 | 0 | 0 |
-| old | 2 | 158 (125-158) | 0.98 | 77.2 / 79.2 / 81.1 | 1 | 0.0054 (0.0042-3.2) | 0 | 0 | 0 |
-| old | 5 | 53.3 (52.4-56) | 0.33 | 7.38 / 11.5 / 11.6 | 0.97 | 10 (0.023-10) | 0 | 0 | 0 |
-| old | 10 | 56.4 (51.5-58.3) | 0.35 | 5.32 / 5.78 / 5.81 | 1 | 0.91 (0.048-1.6) | 0 | 0 | 0 |
-| old | 20 | 59 (52.4-76.6) | 0.37 | 1.99 / 3.12 / 3.12 | 1 | 10 (0.066-10) | 0 | 0 | 0 |
-| old-udp | 1 | 161 (160-163) | 1 | 161 / 161 / 161 | 1 | 0.0026 (0.001-0.0029) | 0 | 0 | 0 |
-| old-udp | 2 | 158 (157-159) | 0.99 | 77.3 / 79.2 / 81.1 | 1 | 0.0028 (0.0024-0.0057) | 0 | 0 | 0 |
-| old-udp | 5 | 159 (159-160) | 0.99 | 30.7 / 31.6 / 33.4 | 1 | 0.01 (0.0099-0.013) | 0 | 0 | 0 |
-| old-udp | 10 | 168 (168-168) | 1 | 16.2 / 16.2 / 18.4 | 1 | 0.01 (0.01-0.013) | 0 | 0 | 0 |
-| old-udp | 20 | 167 (146-167) | 1 | 8.04 / 8.51 / 8.57 | 1 | 0.026 (0.024-0.027) | 0 | 0 | 0 |
-| shipped | 1 | 854 (847-857) | 1 | 854 / 854 / 854 | 1 | 0.003 (0.0026-0.0034) | 0 | 0 | 0 |
-| shipped | 2 | 846 (846-853) | 0.99 | 423 / 423 / 423 | 1 | 0.0028 (0.0027-0.0028) | 0 | 0 | 0 |
-| shipped | 5 | 847 (842-850) | 0.99 | 169 / 169 / 170 | 1 | 0.0029 (0.0028-0.0039) | 0 | 0 | 0 |
-| shipped | 10 | 837 (834-842) | 0.98 | 83.4 / 83.4 / 84.9 | 1 | 0.026 (0.0027-0.041) | 0 | 0 | 0 |
-| shipped | 20 | 811 (809-824) | 0.95 | 40.1 / 40.7 / 41.6 | 1 | 0.041 (0.029-0.041) | 0 | 0 | 0 |
-| proposed | 1 | 693 (693-694) | 1 | 693 / 693 / 693 | 1 | 0.0021 (0.002-0.0022) | 0 | 0 | 0 |
-| proposed | 2 | 688 (683-689) | 0.99 | 343 / 344 / 345 | 1 | 0.0017 (0.0017-0.0019) | 0 | 0 | 0 |
-| proposed | 5 | 688 (670-689) | 0.99 | 137 / 137 / 140 | 1 | 0.0019 (0.0017-0.0031) | 0 | 0 | 0 |
-| proposed | 10 | 685 (674-686) | 0.99 | 66.7 / 69.7 / 69.7 | 1 | 0.0021 (0.0017-0.0034) | 0 | 0 | 0 |
-| proposed | 20 | 678 (674-681) | 0.98 | 33.2 / 33.2 / 36 | 1 | 0.043 (0.0017-1) | 0 | 0 | 0 |
+| old | 1 | 148 (146-150) | 1 | 148 / 148 / 148 | 1 | 0.0026 (0.0024-0.0029) | 0 | 0 | 0 |
+| old | 2 | 147 (58.4-148) | 1 | 72.2 / 73.6 / 75.1 | 1 | 0.0045 (0.0022-4.8) | 0 | 0 | 0 |
+| old | 5 | 47.8 (42.6-48.8) | 0.32 | 8.51 / 9.74 / 9.95 | 1 | 0.024 (0.022-10) | 0 | 0 | 0 |
+| old | 10 | 47.5 (47.5-49.3) | 0.32 | 4.59 / 4.77 / 4.78 | 1 | 0.91 (0.045-10) | 0 | 0 | 0 |
+| old | 20 | 57.3 (48.8-80.5) | 0.39 | 2.86 / 2.87 / 2.87 | 1 | 0.072 (0.053-10) | 0 | 0 | 0 |
+| old-udp | 1 | 149 (149-150) | 1 | 149 / 149 / 149 | 1 | 0.0014 (0.0013-0.0029) | 0 | 0 | 0 |
+| old-udp | 2 | 149 (148-150) | 1 | 73 / 74.4 / 75.8 | 1 | 0.0044 (0.0036-0.0048) | 0 | 0 | 0 |
+| old-udp | 5 | 153 (153-153) | 1 | 29.8 / 30.5 / 32 | 1 | 0.0061 (0.0054-0.011) | 0 | 0 | 0 |
+| old-udp | 10 | 144 (129-144) | 0.96 | 14.2 / 14.2 / 15.2 | 1 | 0.015 (0.013-0.018) | 0 | 0 | 0 |
+| old-udp | 20 | 128 (122-133) | 0.86 | 6.37 / 6.38 / 6.42 | 1 | 0.021 (0.019-0.021) | 0 | 0 | 0 |
+| shipped | 1 | 843 (839-845) | 1 | 843 / 843 / 843 | 1 | 0.0025 (0.0025-0.003) | 0 | 0 | 0 |
+| shipped | 2 | 831 (828-838) | 0.99 | 415 / 415 / 416 | 1 | 0.0025 (0.0025-0.0031) | 0 | 0 | 0 |
+| shipped | 5 | 831 (821-835) | 0.98 | 166 / 166 / 167 | 1 | 0.0027 (0.0027-0.0032) | 0 | 0 | 0 |
+| shipped | 10 | 811 (811-813) | 0.96 | 80.4 / 81.1 / 81.7 | 1 | 0.028 (0.027-0.028) | 0 | 0 | 0 |
+| shipped | 20 | 804 (793-811) | 0.95 | 39.5 / 40.3 / 40.8 | 1 | 0.029 (0.028-0.042) | 0 | 0 | 0 |
+| proposed | 1 | 691 (687-692) | 1 | 691 / 691 / 691 | 1 | 0.0032 (0.002-0.0033) | 0 | 0 | 0 |
+| proposed | 2 | 691 (688-698) | 1 | 345 / 345 / 346 | 1 | 0.0018 (0.0012-0.002) | 0 | 0 | 0 |
+| proposed | 5 | 686 (683-689) | 0.99 | 137 / 137 / 140 | 1 | 0.0019 (0.0018-0.0043) | 0 | 0 | 0 |
+| proposed | 10 | 682 (675-685) | 0.99 | 66.4 / 69.4 / 69.4 | 1 | 0.0018 (0.0018-0.0023) | 0 | 0 | 0 |
+| proposed | 20 | 675 (674-678) | 0.98 | 32.8 / 32.8 / 35.8 | 1 | 0.0022 (0.0022-0.043) | 0 | 0 | 0 |
 
 **Table V2: download, the VM sends** (measured; columns as in V1).
 
 | row | conns | total MiB/s | vs 1 conn | per conn min / median / max | Jain | longest gap s | zero s | silent | late |
 |---|---|---|---|---|---|---|---|---|---|
-| old | 1 | 42.1 (14.4-54.7) | 1 | 42.1 / 42.1 / 42.1 | 1 | 1 (1-1) | 0 | 0 | 0 |
-| old | 2 | 30.3 (9.54-68.5) | 0.72 | 7.42 / 15.2 / 22.9 | 0.79 | 0.17 (0.12-10) | 0 | 0 | 0 |
-| old | 5 | 28.4 (9.75-32.4) | 0.68 | 2.71 / 4.37 / 9.4 | 0.8 | 8.3 (1-8.8) | 0 | 0 | 0 |
-| old | 10 | 10.2 (9.79-10.6) | 0.24 | 0.411 / 0.805 / 2.56 | 0.72 | 10 (8.4-11) | 0 | 0 | 0 |
-| old | 20 | 10.6 (10.3-11.1) | 0.25 | 0.143 / 0.403 / 1.71 | 0.67 | 9.7 (5.5-9.7) | 0 | 0 | 0 |
-| old-udp | 1 | 9.01 (8.92-9.27) | 1 | 9.01 / 9.01 / 9.01 | 1 | 0.0041 (0.0031-0.0051) | 0 | 0 | 0 |
-| old-udp | 2 | 9.68 (8.7-9.74) | 1.1 | 1.94 / 4.84 / 7.5 | 0.76 | 0.22 (0.11-0.43) | 0 | 0 | 0 |
-| old-udp | 5 | 10.3 (9.37-10.6) | 1.1 | 0.724 / 1.9 / 3.65 | 0.78 | 0.58 (0.22-0.81) | 0 | 0 | 0 |
-| old-udp | 10 | 10.3 (10.2-10.7) | 1.1 | 0.415 / 0.995 / 1.81 | 0.83 | 1.9 (1.8-2.1) | 0 | 0 | 0 |
-| old-udp | 20 | 11.8 (11.2-12) | 1.3 | 0.171 / 0.631 / 0.945 | 0.88 | 4.6 (3.6-4.9) | 0 | 0 | 0 |
-| shipped | 1 | 774 (773-774) | 1 | 774 / 774 / 774 | 1 | 1 (1-1) | 0 | 0 | 0 |
-| shipped | 2 | 715 (712-770) | 0.92 | 357 / 357 / 358 | 1 | 1 (1-1) | 0 | 0 | 0 |
-| shipped | 5 | 542 (523-658) | 0.7 | 97 / 101 / 142 | 0.98 | 1 (1-1) | 0 | 0 | 0 |
-| shipped | 10 | 578 (420-667) | 0.75 | 44.9 / 53.3 / 109 | 0.92 | 1 (1-1) | 0 | 0 | 0 |
-| shipped | 20 | 393 (243-493) | 0.51 | 10.6 / 14.7 / 40.7 | 0.91 | 1 (1-1.1) | 0 | 0 | 0 |
-| proposed | 1 | 697 (696-702) | 1 | 697 / 697 / 697 | 1 | 0.0019 (0.0019-0.0028) | 0 | 0 | 0 |
-| proposed | 2 | 693 (691-701) | 0.99 | 346 / 347 / 348 | 1 | 0.0017 (0.0007-0.0032) | 0 | 0 | 0 |
-| proposed | 5 | 697 (695-700) | 1 | 139 / 139 / 142 | 1 | 0.0022 (0.0017-0.003) | 0 | 0 | 0 |
-| proposed | 10 | 693 (691-695) | 0.99 | 66.3 / 69.5 / 71.7 | 1 | 0.0033 (0.0021-1) | 0 | 0 | 0 |
-| proposed | 20 | 689 (686-690) | 0.99 | 33.5 / 33.6 / 36.6 | 1 | 0.0018 (0.0017-1) | 0 | 0 | 0 |
+| old | 1 | 51.1 (29.3-57.2) | 1 | 51.1 / 51.1 / 51.1 | 1 | 1 (1-1) | 0 | 0 | 0 |
+| old | 2 | 10.6 (9.75-51.9) | 0.21 | 4.1 / 5.32 / 6.7 | 0.98 | 1 (0.97-1) | 0 | 0 | 0 |
+| old | 5 | 8.99 (8.95-35.9) | 0.18 | 0.898 / 2.07 / 3.14 | 0.8 | 8.9 (3.8-10) | 0 | 0 | 0 |
+| old | 10 | 13 (9.39-15.1) | 0.25 | 0.382 / 1.31 / 2.03 | 0.75 | 14 (7.9-14) | 0 | 0 | 0 |
+| old | 20 | 8.98 (8.78-9.34) | 0.18 | 0.0288 / 0.317 / 0.955 | 0.65 | 12 (12-13) | 0 | 0 | 0 |
+| old-udp | 1 | 7.92 (7.84-8.01) | 1 | 7.92 / 7.92 / 7.92 | 1 | 0.0028 (0.0025-0.003) | 0 | 0 | 0 |
+| old-udp | 2 | 8.58 (8.57-9.15) | 1.1 | 1.58 / 4.29 / 7.35 | 0.7 | 0.1 (0.087-0.3) | 0 | 0 | 0 |
+| old-udp | 5 | 9.16 (8.93-9.96) | 1.2 | 0.649 / 1.91 / 3.02 | 0.78 | 1 (0.77-1.1) | 0 | 0 | 0 |
+| old-udp | 10 | 9.35 (9.09-9.36) | 1.2 | 0.169 / 0.887 / 1.68 | 0.83 | 1.9 (1.4-2.8) | 0 | 0 | 0 |
+| old-udp | 20 | 9.52 (9.37-9.7) | 1.2 | 0.094 / 0.469 / 0.831 | 0.81 | 4.2 (2.8-4.8) | 0 | 0 | 0 |
+| shipped | 1 | 784 (757-816) | 1 | 784 / 784 / 784 | 1 | 1 (1-1) | 0 | 0 | 0 |
+| shipped | 2 | 668 (668-719) | 0.85 | 334 / 334 / 334 | 1 | 1 (1-1) | 0 | 0 | 0 |
+| shipped | 5 | 427 (424-429) | 0.54 | 85.2 / 85.4 / 85.6 | 1 | 1 (1-1.2) | 0 | 0 | 0 |
+| shipped | 10 | 339 (255-504) | 0.43 | 21.6 / 36.2 / 58 | 0.93 | 1 (1-1) | 0 | 0 | 0 |
+| shipped | 20 | 456 (213-562) | 0.58 | 14.8 / 22.1 / 37 | 0.93 | 1 (1-1) | 0 | 0 | 0 |
+| proposed | 1 | 701 (700-707) | 1 | 701 / 701 / 701 | 1 | 0.0032 (0.0022-0.0037) | 0 | 0 | 0 |
+| proposed | 2 | 700 (698-702) | 1 | 350 / 350 / 350 | 1 | 0.0017 (0.0014-0.002) | 0 | 0 | 0 |
+| proposed | 5 | 696 (696-699) | 0.99 | 138 / 139 / 142 | 1 | 0.0031 (0.0017-0.0033) | 0 | 0 | 0 |
+| proposed | 10 | 694 (694-694) | 0.99 | 67.6 / 70.6 / 70.6 | 1 | 0.0006 (0.00058-0.0017) | 0 | 0 | 0 |
+| proposed | 20 | 690 (687-693) | 0.98 | 33.6 / 33.7 / 36.7 | 1 | 0.043 (0.042-1) | 0 | 0 | 0 |
 
 **Table V3: losses and cost** (measured, median (range) of three runs).
 Written: what the sending application wrote, per second of the run.
@@ -1015,46 +1507,46 @@ resident memory.
 
 | direction | row | conns | written MiB/s | retransmitted segments | timeouts | socket drops req / VM | stream-drop queue drops req / VM | CPU s/GiB req / VM | busiest thread req / VM | peak MiB req |
 |---|---|---|---|---|---|---|---|---|---|---|
-| upload | old | 1 | 161 (160-161) | 0 | 0 | 0 / 0 | - / - | 5.71 (5.6-5.72) / 6.35 (6.34-6.4) | 0.84 (0.82-0.84) / 0.94 | 11.2 (11.1-11.2) |
-| upload | old | 2 | 158 (125-158) | 0 (0-558359) | 0 (0-1315) | 0 / 0 (0-15195) | - / - | 5.62 (5.62-7.27) / 6.47 (6.46-8.2) | 0.81 (0.81-0.83) / 0.94 (0.94-0.94) | 11.7 (11.6-38.8) |
-| upload | old | 5 | 53.4 (52.5-56.1) | 1684079 (1639840-1689650) | 2372 (2338-2940) | 0 / 13848 (6439-19087) | - / - | 19.2 (18.3-19.5) / 19.2 (18.2-19.5) | 0.94 / 0.94 (0.94-0.94) | 16.1 (15.7-18.5) |
-| upload | old | 10 | 56.5 (51.6-58.4) | 1538077 (1488429-1620022) | 479 (99-582) | 0 / 4773 (1081-7314) | - / - | 18.1 (17.5-19.9) / 18 (17.4-19.7) | 0.94 (0.94-0.94) / 0.93 (0.93-0.93) | 20.3 (19.4-21.2) |
-| upload | old | 20 | 59.1 (52.6-76.7) | 1491348 (1198642-1508299) | 96 (55-307) | 0 / 4089 (731-4935) | - / - | 17.4 (13.4-19.5) / 17.3 (13.3-19.1) | 0.94 (0.94-0.94) / 0.93 (0.92-0.94) | 28.3 (27.7-29.2) |
-| upload | old-udp | 1 | 161 (160-163) | 0 | 0 | 0 / 0 | - / - | 5.59 (5.56-5.71) / 6.37 (6.29-6.39) | 0.82 (0.82-0.85) / 0.94 (0.94-0.94) | 11.2 (11.2-11.2) |
-| upload | old-udp | 2 | 158 (157-159) | 0 | 0 | 0 / 0 | - / - | 5.62 (5.59-5.63) / 6.46 (6.42-6.52) | 0.81 (0.81-0.82) / 0.94 (0.94-0.94) | 11.8 (11.7-11.8) |
-| upload | old-udp | 5 | 159 (159-160) | 0 | 0 | 0 / 0 | - / - | 5.57 (5.55-5.59) / 6.42 (6.41-6.44) | 0.81 (0.81-0.82) / 0.94 (0.94-0.94) | 14.5 (14.2-15.9) |
-| upload | old-udp | 10 | 168 (168-169) | 0 | 0 | 0 / 0 | - / - | 5.66 (5.64-5.67) / 6.08 (6.07-6.09) | 0.87 (0.87-0.87) / 0.94 (0.94-0.94) | 15.6 (15.3-21.6) |
-| upload | old-udp | 20 | 167 (146-168) | 0 | 0 | 0 / 0 | - / - | 5.95 (5.8-6.96) / 6.12 (6.1-7) | 0.91 (0.89-0.93) / 0.94 (0.94-0.94) | 22 (21.5-26.8) |
-| upload | shipped | 1 | 854 (847-857) | 0 | 0 | 0 / 0 | 0 / 0 | 1.2 (1.19-1.21) / 1.09 (1.09-1.1) | 1 (1-1) / 0.91 (0.91-0.91) | 23.9 (23.6-24.1) |
-| upload | shipped | 2 | 846 (846-853) | 0 | 0 | 0 / 0 | 0 / 0 | 1.21 (1.2-1.21) / 1.1 (1.1-1.11) | 1 (1-1) / 0.92 (0.91-0.92) | 24.1 (24.1-24.5) |
-| upload | shipped | 5 | 847 (842-850) | 0 | 0 | 0 / 0 | 0 / 0 | 1.21 (1.2-1.21) / 1.11 (1.11-1.12) | 1 (1-1) / 0.92 (0.92-0.93) | 24.3 (24.2-25.1) |
-| upload | shipped | 10 | 837 (834-842) | 0 | 0 | 0 / 0 | 0 / 0 | 1.22 (1.21-1.22) / 1.14 (1.13-1.14) | 1 (0.99-1) / 0.93 (0.93-0.93) | 24.5 (24-25.2) |
-| upload | shipped | 20 | 811 (809-824) | 0 | 0 | 0 / 0 | 0 / 0 | 1.24 (1.23-1.24) / 1.19 (1.19-1.19) | 0.98 (0.98-0.99) / 0.94 (0.94-0.96) | 25.3 (24.8-25.4) |
-| upload | proposed | 1 | 693 (693-694) | 0 | 0 | 0 / 0 | 0 / 0 | 1.47 (1.47-1.48) / 1.3 (1.29-1.3) | 1 (1-1) / 0.88 (0.88-0.88) | 27.4 (27.2-27.6) |
-| upload | proposed | 2 | 688 (683-689) | 0 | 0 | 0 / 0 | 0 / 0 | 1.49 (1.49-1.5) / 1.31 (1.31-1.34) | 1 (1-1) / 0.88 (0.87-0.9) | 27.8 (27.8-27.9) |
-| upload | proposed | 5 | 688 (670-689) | 0 | 0 | 0 / 0 | 0 / 0 | 1.49 (1.48-1.53) / 1.34 (1.34-1.36) | 1 (1-1) / 0.9 (0.89-0.9) | 27.9 (27.8-28.1) |
-| upload | proposed | 10 | 686 (674-686) | 0 | 0 | 0 / 0 | 0 / 0 | 1.49 (1.49-1.52) / 1.35 (1.34-1.35) | 1 (1-1) / 0.9 (0.89-0.9) | 28 (27.7-28.3) |
-| upload | proposed | 20 | 678 (674-681) | 0 (0-576) | 0 (0-6) | 0 / 0 | 0 / 0 | 1.51 (1.5-1.52) / 1.37 (1.36-1.37) | 1 / 0.91 (0.9-0.91) | 27.9 (27.9-28) |
-| download | old | 1 | 72.8 (68.5-75.8) | 455 (356-1136) | 6 (5-6) | 264 (182-763) / 0 (0-5) | - / - | 12.5 (12.4-13.9) / 9.29 (9.11-9.64) | 0.82 (0.82-0.86) / 0.62 (0.57-0.63) | 1122 (791-1806) |
-| download | old | 2 | 75.7 (68.7-76.1) | 662 (363-2828) | 4 (3-7) | 539 (170-1072) / 57 (24-191) | - / - | 14.9 (14.3-18.8) / 10.7 (10.2-14.2) | 0.99 (0.93-1) / 0.71 (0.67-0.75) | 1851 (1538-2207) |
-| download | old | 5 | 75 (73.2-76) | 2215 (919-4369) | 14 (12-17) | 1108 (466-2617) / 97 (0-1664) | - / - | 14.8 (14.6-19.6) / 10.5 (10-14.2) | 0.97 (0.96-0.99) / 0.68 (0.68-0.7) | 1497 (1484-2204) |
-| download | old | 10 | 79.2 (77.5-82.4) | 946 (908-2170) | 10 (7-18) | 478 (386-1035) / 814 (748-948) | - / - | 23.7 (23.5-24.3) / 16.9 (16.9-17.2) | 1 / 0.71 (0.7-0.72) | 2312 (2248-2401) |
-| download | old | 20 | 80.6 (78.4-81.3) | 3747 (2384-15240) | 25 (24-59) | 1562 (1075-7899) / 1201 (1066-5834) | - / - | 28.2 (25.9-29.4) / 20.9 (18.7-21.3) | 1 (1-1) / 0.72 (0.71-0.75) | 2301 (2295-2371) |
-| download | old-udp | 1 | 87 (84.8-87.2) | 20 (13-30) | 0 | 0 / 0 | - / - | 18.3 (17.9-18.4) / 13.4 (13.2-13.6) | 1 (1-1) / 0.74 (0.72-0.74) | 2575 (2518-2583) |
-| download | old-udp | 2 | 78.7 (75.4-80.3) | 6 (3-9) | 0 | 0 / 0 | - / - | 19.2 (19.1-19.4) / 13.7 (13.6-13.8) | 1 (1-1) / 0.71 (0.7-0.71) | 2295 (2195-2381) |
-| download | old-udp | 5 | 76.1 (75.1-80.5) | 18 (5-20) | 0 | 0 / 0 | - / - | 20.9 (19.6-21.1) / 15.1 (14.8-16.1) | 1 (1-1) / 0.76 (0.7-0.76) | 2212 (2143-2357) |
-| download | old-udp | 10 | 76.8 (76.6-78.3) | 17 (14-19) | 0 | 0 / 0 | - / - | 24.5 (23.7-25) / 18 (17.7-18.6) | 1 (1-1) / 0.74 (0.72-0.76) | 2260 (2237-2272) |
-| download | old-udp | 20 | 75 (73-78.8) | 23 (17-39) | 0 | 0 / 0 | - / - | 30.2 (30-31.1) / 22.8 (22.5-22.9) | 1 / 0.75 (0.72-0.76) | 2188 (2137-2303) |
-| download | shipped | 1 | 774 (773-775) | 991 (371-1407) | 4 | 0 / 0 | 0 / 556 (222-838) | 1.09 (1.08-1.1) / 1.14 (1.14-1.14) | 0.82 (0.82-0.83) / 0.86 (0.86-0.86) | 27.8 (27.7-28.2) |
-| download | shipped | 2 | 715 (713-770) | 832 (754-914) | 12 (10-12) | 0 / 0 | 0 / 457 (436-478) | 1.09 (1.09-1.09) / 1.14 (1.14-1.14) | 0.76 (0.76-0.8) / 0.8 (0.8-0.83) | 32.1 (31.4-33.1) |
-| download | shipped | 5 | 543 (524-659) | 2216 (1969-2462) | 68 (67-72) | 0 / 0 | 0 / 1462 (1343-1598) | 1.13 (1.12-1.14) / 1.17 (1.16-1.18) | 0.58 (0.57-0.73) / 0.6 (0.59-0.76) | 43.1 (42.1-43.1) |
-| download | shipped | 10 | 580 (421-668) | 5539 (4345-6555) | 194 (190-211) | 0 / 0 | 0 / 3482 (3012-4098) | 1.17 (1.17-1.17) / 1.21 (1.2-1.21) | 0.65 (0.47-0.74) / 0.68 (0.48-0.76) | 62.6 (62.2-63) |
-| download | shipped | 20 | 396 (245-495) | 8567 (6952-8598) | 487 (470-506) | 0 / 0 | 0 / 5808 (4763-5853) | 1.22 (1.21-1.23) / 1.26 (1.25-1.26) | 0.46 (0.29-0.57) / 0.47 (0.29-0.59) | 103 (102-103) |
-| download | proposed | 1 | 697 (697-702) | 0 | 0 | 0 / 0 | 0 / 0 | 1.31 (1.3-1.37) / 1.47 (1.46-1.47) | 0.9 (0.89-0.93) / 1 | 26.2 (26.1-27.2) |
-| download | proposed | 2 | 693 (692-701) | 0 | 0 | 0 / 0 | 0 / 0 | 1.35 (1.32-1.38) / 1.48 (1.46-1.48) | 0.92 (0.89-0.93) / 1 (1-1) | 31.3 (30.5-31.9) |
-| download | proposed | 5 | 697 (695-701) | 0 | 0 | 0 / 0 | 0 / 0 | 1.35 (1.34-1.37) / 1.47 (1.46-1.47) | 0.92 (0.92-0.93) / 1 (1-1) | 43.1 (43-44.8) |
-| download | proposed | 10 | 694 (692-697) | 0 (0-4) | 0 (0-4) | 0 / 0 | 0 / 0 | 1.35 (1.35-1.36) / 1.48 (1.47-1.48) | 0.92 (0.91-0.92) / 1 (1-1) | 64 (63-64.7) |
-| download | proposed | 20 | 692 (689-692) | 0 (0-4) | 0 (0-4) | 0 / 0 | 0 / 0 | 1.37 (1.36-1.37) / 1.49 (1.48-1.49) | 0.92 (0.92-0.92) / 1 | 103 (103-103) |
+| upload | old | 1 | 148 (146-150) | 0 | 0 | 0 / 0 | - / - | 6.35 (6.27-6.42) / 6.92 (6.84-7.03) | 0.86 (0.85-0.87) / 0.94 (0.94-0.94) | 11.2 (11.2-11.3) |
+| upload | old | 2 | 147 (58.4-148) | 0 (0-1637976) | 0 (0-3649) | 0 / 0 (0-29366) | - / - | 6.28 (6.28-17) / 6.95 (6.9-17.5) | 0.85 (0.85-0.91) / 0.94 (0.94-0.94) | 11.7 (11.6-29.1) |
+| upload | old | 5 | 47.8 (42.7-48.9) | 1734557 (1646379-1767111) | 299 (122-5007) | 0 (0-99) / 4810 (1761-11996) | - / - | 21.4 (20.9-24) / 21.2 (21-23.7) | 0.94 (0.94-0.94) / 0.93 (0.93-0.94) | 17.1 (16.2-17.3) |
+| upload | old | 10 | 47.6 (47.6-49.4) | 1569303 (1561359-1723742) | 79 (68-1483) | 0 / 3473 (1769-11307) | - / - | 21.6 (20.7-21.6) / 21.1 (20.7-21.1) | 0.94 (0.94-0.94) / 0.92 (0.92-0.94) | 21.1 (19.9-24) |
+| upload | old | 20 | 57.4 (48.9-80.7) | 1379573 (809916-1456024) | 57 (25-89) | 0 / 915 (418-4077) | - / - | 17.9 (12.7-21) / 17.5 (12.5-20.3) | 0.94 (0.94-0.94) / 0.92 (0.91-0.92) | 27.8 (24.4-29.2) |
+| upload | old-udp | 1 | 149 (149-150) | 0 | 0 | 0 / 0 | - / - | 6.36 (6.3-6.47) / 6.86 (6.81-6.88) | 0.88 (0.86-0.88) / 0.94 | 11.1 (11-11.2) |
+| upload | old-udp | 2 | 149 (148-150) | 0 | 0 | 0 / 0 | - / - | 6.31 (6.27-6.31) / 6.88 (6.82-6.92) | 0.86 (0.85-0.87) / 0.94 (0.94-0.94) | 11.7 (11.6-11.7) |
+| upload | old-udp | 5 | 153 (153-153) | 0 | 0 | 0 / 0 | - / - | 6.36 (6.34-6.38) / 6.68 (6.67-6.7) | 0.89 (0.89-0.9) / 0.94 (0.94-0.94) | 13.3 (13.2-13.5) |
+| upload | old-udp | 10 | 144 (129-144) | 0 | 0 | 0 / 0 | - / - | 7.11 (7.07-7.93) / 7.13 (7.1-7.95) | 0.94 (0.93-0.94) / 0.94 (0.94-0.94) | 16.1 (16.1-16.1) |
+| upload | old-udp | 20 | 128 (122-133) | 0 | 0 | 0 / 0 | - / - | 8.01 (7.68-8.38) / 8.01 (7.7-8.39) | 0.94 (0.94-0.94) / 0.94 | 24 (23.7-24) |
+| upload | shipped | 1 | 843 (839-845) | 0 | 0 | 0 / 0 | 0 / 0 | 1.21 (1.21-1.22) / 1.1 (1.1-1.11) | 1 (1-1) / 0.91 (0.91-0.91) | 24.4 (23.8-24.5) |
+| upload | shipped | 2 | 831 (828-838) | 0 | 0 | 0 / 0 | 0 / 0 | 1.23 (1.22-1.24) / 1.12 (1.11-1.12) | 1 / 0.91 (0.9-0.91) | 24.7 (24.3-25.3) |
+| upload | shipped | 5 | 831 (821-835) | 0 | 0 | 0 / 0 | 0 / 0 | 1.23 (1.23-1.24) / 1.13 (1.13-1.14) | 1 (1-1) / 0.91 (0.91-0.92) | 24.4 (24.2-25.5) |
+| upload | shipped | 10 | 811 (811-813) | 0 | 0 | 0 / 0 | 0 / 0 | 1.25 (1.25-1.26) / 1.16 (1.16-1.16) | 0.99 (0.99-0.99) / 0.92 (0.92-0.92) | 24.8 (24.6-25.9) |
+| upload | shipped | 20 | 804 (793-811) | 0 | 0 | 0 / 0 | 0 / 0 | 1.26 (1.26-1.27) / 1.2 (1.2-1.21) | 0.99 (0.98-0.99) / 0.94 (0.94-0.95) | 24.9 (24.6-25.3) |
+| upload | proposed | 1 | 691 (687-692) | 0 | 0 | 0 / 0 | 0 / 0 | 1.48 (1.48-1.49) / 1.31 (1.3-1.33) | 1 / 0.88 (0.87-0.9) | 27.8 (26.7-28) |
+| upload | proposed | 2 | 691 (689-698) | 0 | 0 | 0 / 0 | 0 / 0 | 1.48 (1.47-1.49) / 1.31 (1.31-1.31) | 1 (1-1) / 0.88 (0.88-0.89) | 26.8 (26.3-28) |
+| upload | proposed | 5 | 686 (683-689) | 0 | 0 | 0 / 0 | 0 / 0 | 1.49 (1.49-1.5) / 1.34 (1.33-1.34) | 1 / 0.9 (0.9-0.9) | 27 (26.3-28.2) |
+| upload | proposed | 10 | 682 (675-685) | 0 | 0 | 0 / 0 | 0 / 0 | 1.5 (1.49-1.52) / 1.34 (1.34-1.35) | 1 (1-1) / 0.9 (0.89-0.9) | 28.3 (28.1-28.4) |
+| upload | proposed | 20 | 675 (674-678) | 0 | 0 | 0 / 0 | 0 / 0 | 1.52 (1.51-1.52) / 1.37 (1.37-1.37) | 1 / 0.9 | 28.2 (27.9-28.5) |
+| download | old | 1 | 61.6 (57.3-71.8) | 577 (371-2706) | 7 (2-9) | 357 (180-1206) / 0 (0-151) | - / - | 13.9 (13.6-14.8) / 10.5 (10.4-10.5) | 0.79 (0.71-0.97) / 0.59 (0.55-0.68) | 627 (616-2077) |
+| download | old | 2 | 61.9 (57.4-64.5) | 389 (126-2640) | 2 (2-12) | 163 (55-1391) / 0 (0-1152) | - / - | 19.8 (15.9-21.1) / 15.3 (12-15.4) | 0.97 (0.83-0.97) / 0.7 (0.63-0.75) | 1785 (820-1833) |
+| download | old | 5 | 73.2 (73-75.5) | 1409 (485-5817) | 7 (6-29) | 449 (222-2381) / 280 (0-1315) | - / - | 22.5 (15-23.4) / 17 (10.8-17.5) | 1 (0.99-1) / 0.72 (0.72-0.77) | 2172 (1764-2245) |
+| download | old | 10 | 71.9 (69.4-73.4) | 5106 (5072-18934) | 27 (21-44) | 2349 (2208-9148) / 1622 (1034-9624) | - / - | 22.7 (22.2-26.3) / 16.8 (16.6-19.3) | 1 (0.98-1) / 0.73 (0.72-0.74) | 1967 (1905-2097) |
+| download | old | 20 | 72.6 (71.1-72.8) | 5982 (643-12437) | 29 (13-48) | 2459 (547-5845) / 2312 (783-5078) | - / - | 32.5 (29.6-33.5) / 23.8 (22.7-24.4) | 1 (1-1) / 0.73 (0.72-0.76) | 2120 (2120-2186) |
+| download | old-udp | 1 | 78.2 (75.6-79) | 19 (18-27) | 0 | 0 / 0 | - / - | 20.7 (20.7-21.3) / 15.8 (15.4-15.9) | 1 (1-1) / 0.76 (0.72-0.76) | 2375 (2291-2395) |
+| download | old-udp | 2 | 69.1 (68.5-69.5) | 10 (10-12) | 0 | 0 / 0 | - / - | 21.6 (20.9-21.8) / 16.4 (16-16.5) | 1 / 0.76 (0.73-0.78) | 2065 (2008-2077) |
+| download | old-udp | 5 | 68.7 (68.2-71) | 5 (4-21) | 0 | 0 / 0 | - / - | 23.8 (23.2-25.7) / 18.7 (17.8-19.1) | 1 / 0.76 (0.74-0.78) | 2045 (2017-2097) |
+| download | old-udp | 10 | 70.3 (66.4-72.1) | 20 (12-29) | 0 | 0 / 0 | - / - | 27.7 (27.7-29.8) / 20.8 (20.7-22) | 1 / 0.74 (0.73-0.74) | 2088 (1992-2150) |
+| download | old-udp | 20 | 67.3 (67.3-68.1) | 28 (26-35) | 0 | 0 / 0 | - / - | 35.5 (35.3-37.5) / 26.3 (26.3-27.8) | 1 (1-1) / 0.74 (0.73-0.74) | 2046 (2029-2048) |
+| download | shipped | 1 | 784 (757-816) | 526 (296-958) | 3 (2-4) | 0 / 0 | 0 / 355 (187-559) | 1.13 (1.1-1.13) / 1.17 (1.17-1.17) | 0.86 (0.82-0.9) / 0.9 (0.86-0.93) | 28.1 (28-28.3) |
+| download | shipped | 2 | 668 (668-720) | 1887 (1559-2685) | 14 (10-14) | 0 / 0 | 0 / 1197 (952-1481) | 1.12 (1.11-1.14) / 1.17 (1.17-1.18) | 0.73 (0.72-0.8) / 0.76 (0.76-0.83) | 32.1 (30.1-32.2) |
+| download | shipped | 5 | 428 (424-430) | 4147 (3504-4824) | 75 (75-80) | 0 / 0 | 0 / 2383 (1947-3215) | 1.14 (1.14-1.14) / 1.18 (1.18-1.18) | 0.47 (0.46-0.48) / 0.49 (0.48-0.49) | 42.2 (41.3-42.2) |
+| download | shipped | 10 | 340 (257-505) | 10331 (8407-10535) | 226 (202-228) | 0 / 0 | 0 / 6002 (4796-6322) | 1.2 (1.19-1.23) / 1.23 (1.22-1.28) | 0.4 (0.29-0.58) / 0.41 (0.3-0.6) | 63.5 (62.8-63.6) |
+| download | shipped | 20 | 459 (215-565) | 13926 (11319-15628) | 476 (461-512) | 0 / 0 | 0 / 8498 (7115-9388) | 1.22 (1.21-1.23) / 1.26 (1.25-1.27) | 0.53 (0.26-0.65) / 0.55 (0.26-0.67) | 103 (102-104) |
+| download | proposed | 1 | 701 (700-707) | 0 | 0 | 0 / 0 | 0 / 0 | 1.3 (1.3-1.32) / 1.46 (1.45-1.46) | 0.9 (0.89-0.9) / 1 (1-1) | 28 (27.4-29.2) |
+| download | proposed | 2 | 700 (699-702) | 0 | 0 | 0 / 0 | 0 / 0 | 1.33 (1.32-1.34) / 1.46 (1.46-1.47) | 0.91 (0.9-0.92) / 1 | 31.5 (31-32.4) |
+| download | proposed | 5 | 697 (696-700) | 0 (0-1) | 0 (0-1) | 0 / 0 | 0 / 0 | 1.36 (1.34-1.36) / 1.47 (1.46-1.47) | 0.92 (0.92-0.92) / 1 (0.97-1) | 45.1 (44.1-45.4) |
+| download | proposed | 10 | 695 (695-695) | 0 | 0 | 0 / 0 | 0 / 0 | 1.35 (1.35-1.36) / 1.47 (1.47-1.47) | 0.92 (0.92-0.92) / 1 | 63.5 (62.4-64.5) |
+| download | proposed | 20 | 692 (690-695) | 1 (0-6) | 1 (0-6) | 0 / 0 | 0 / 0 | 1.36 (1.36-1.37) / 1.48 (1.48-1.49) | 0.92 (0.92-0.92) / 0.97 (0.97-1) | 104 (104-104) |
 
 **Table V4: the old path's queues** (measured, the most at any time in a
 run, median (range)): messages that arrived from the peer and had not
@@ -1063,54 +1555,77 @@ finished.
 
 | direction | row | conns | waiting to reach the stack, most, req / VM | send tasks not finished, most, req / VM |
 |---|---|---|---|---|
-| upload | old | 1 | 6 / 95 (89-98) | 1 / 2 |
-| upload | old | 2 | 10 (8-171) / 179 (142-384) | 1 / 4 (4-213) |
-| upload | old | 5 | 166 (128-174) / 384 (354-384) | 1 / 217 (215-225) |
-| upload | old | 10 | 162 (162-254) / 384 (343-384) | 1 / 206 (162-231) |
-| upload | old | 20 | 196 (139-277) / 384 (316-384) | 1 / 231 (184-250) |
-| upload | old-udp | 1 | 7 (6-9) / 87 (85-98) | 1 / 2 |
-| upload | old-udp | 2 | 8 (8-9) / 186 (175-196) | 1 / 4 |
-| upload | old-udp | 5 | 10 / 384 (380-384) | 1 / 10 |
-| upload | old-udp | 10 | 12 (11-12) / 384 | 1 / 13 (12-13) |
-| upload | old-udp | 20 | 19 (16-20) / 384 | 1 / 17 (16-20) |
-| download | old | 1 | 349 (323-354) / 187 (178-221) | 1 / 283 (274-456) |
-| download | old | 2 | 668 (441-949) / 319 (280-384) | 1 / 488 (364-1589) |
-| download | old | 5 | 536 (494-605) / 364 (302-384) | 1 / 687 (598-1071) |
-| download | old | 10 | 707 (643-1097) / 384 | 1 / 793 (389-1287) |
-| download | old | 20 | 712 (609-1753) / 384 (338-384) | 1 / 701 (694-4162) |
-| download | old-udp | 1 | 692 (592-896) / 384 (256-384) | 1 / 431 (307-624) |
-| download | old-udp | 2 | 599 (449-640) / 256 (249-384) | 1 / 432 (401-595) |
-| download | old-udp | 5 | 677 (435-982) / 341 (276-372) | 1 / 325 (262-630) |
-| download | old-udp | 10 | 602 (491-1148) / 310 (256-384) | 1 / 393 (350-929) |
-| download | old-udp | 20 | 614 (545-737) / 296 (206-384) | 1 / 427 (387-457) |
+| upload | old | 1 | 7 (6-7) / 111 (106-112) | 1 / 2 |
+| upload | old | 2 | 11 (10-234) / 194 (168-384) | 1 / 4 (4-211) |
+| upload | old | 5 | 153 (141-259) / 384 | 1 / 204 (201-237) |
+| upload | old | 10 | 176 (171-212) / 384 | 1 / 224 (196-272) |
+| upload | old | 20 | 163 (126-200) / 343 (332-384) | 1 / 189 (167-258) |
+| upload | old-udp | 1 | 6 (6-7) / 110 (109-111) | 1 / 2 |
+| upload | old-udp | 2 | 11 (6-12) / 224 | 1 / 4 |
+| upload | old-udp | 5 | 11 (10-25) / 359 (353-384) | 1 / 10 |
+| upload | old-udp | 10 | 10 (10-12) / 384 | 1 / 11 (9-12) |
+| upload | old-udp | 20 | 22 (12-22) / 384 | 1 / 13 (12-21) |
+| download | old | 1 | 487 (401-898) / 306 (238-343) | 1 / 372 (372-1284) |
+| download | old | 2 | 430 (307-436) / 317 (256-384) | 1 / 398 (260-864) |
+| download | old | 5 | 414 (382-910) / 273 (232-384) | 1 / 409 (333-1790) |
+| download | old | 10 | 1156 (676-4884) / 338 (256-384) | 1 / 2548 (704-11588) |
+| download | old | 20 | 952 (411-2623) / 384 (221-384) | 1 / 1571 (540-6193) |
+| download | old-udp | 1 | 448 (448-492) / 256 (256-368) | 1 / 312 (270-384) |
+| download | old-udp | 2 | 486 (461-609) / 357 (256-384) | 1 / 280 (259-332) |
+| download | old-udp | 5 | 528 (412-614) / 384 (256-384) | 1 / 416 (290-466) |
+| download | old-udp | 10 | 780 (659-848) / 384 (355-384) | 1 / 639 (616-658) |
+| download | old-udp | 20 | 770 (720-915) / 384 | 1 / 516 (448-600) |
+
+**What the VM's MTU changed** (measured: these figures against the same
+sweep with the VM at 1386, as row old-frag keeps it; on loopback neither
+fragments). The old stack's segments are 1180 bytes instead of 1346,
+14 % more packets per byte. One upload connection carries 148 MiB/s
+instead of 161, and costs the requestor 6.4 CPU seconds per GiB instead
+of 5.7. From 5 connections up uploads collapse as before, by the same
+overflow and resends (48 to 57 MiB/s, 53 to 59 before). Downloads were
+bimodal in both sweeps, a run near one connection's figure or near
+10 MiB/s, and their medians moved within that spread (42, 30, 28, 10
+and 11 MiB/s before, 51, 11, 9.0, 13 and 9.0 now). Old-udp's upload
+with 20 connections fell from 167 to 128 MiB/s, both ends' threads at
+0.94 of a core. Shipped's uploads moved by 1 to 3 %; its downloads vary
+as much as before (213 to 562 MiB/s with 20 connections, 243 to 493
+before), and its VM's stream-drop queue, 1024 packets that now hold 14 %
+fewer bytes, dropped more (355 to 8 498 per run, medians, against 457 to
+5 808; inferred cause). Proposed, whose framing did not change, is
+within 1 % of before. One finding changed: with 5 connections, row
+old-log's upload was within the spread of old's before and is above it
+now (11.5); the others stand.
 
 ### 11.5 Where the old stack degrades, and why
 
-**Uploads, from 5 connections up** (measured, V1 and V3). With 1 and 2
-connections the old stack carries 161 and 158 MiB/s. From 5 connections
-up the total falls to about a third of that: 53, 56 and 59 MiB/s with 5,
-10 and 20 connections (0.33 to 0.37 of one connection's). The loss is
-shared evenly (Jain's index 0.97 to 1), but in two of the three runs with
-5 and with 20 connections a connection got nothing for 10 s. In every run
-with 5 or more connections the VM's socket dropped (731 to 19 087
-datagrams per run), the senders resent 1.2 to 1.7 million segments per
-run, about as many as they delivered (at 53 to 59 MiB/s, some 1.2 to 1.4
-million segments of 1346 bytes in 30 s), and the CPU per GiB rose
-threefold at both ends (from 5.6 to 6.5 seconds to 17 to 19). With 2
-connections one run of three dropped too (15 195 datagrams, 125 MiB/s).
+**Uploads, from 5 connections up** (measured, V1 and V3). With 1 and
+2 connections the old stack carries 148 and 147 MiB/s. From 5 connections up
+the total falls to about a third of that: 48, 48 and 57 MiB/s with 5, 10 and
+20 connections (0.32 to 0.39 of one connection's). The loss is shared evenly
+(Jain's index 1), but in one run of three with each of 5, 10 and
+20 connections a connection got nothing for 10 s. In every run with 5 or
+more connections the VM's socket dropped (418 to 11 996 datagrams per run),
+the senders resent 0.8 to 1.8 million segments per run, about as many as
+they delivered (at 48 to 57 MiB/s, some 1.3 to 1.5 million segments of
+1180 bytes in 30 s), and the CPU per GiB rose threefold at both ends (from
+6.3 to 6.9 seconds to 18 to 22, medians). With 2 connections one run of
+three dropped too (29 366 datagrams, 58 MiB/s).
 
 Why, step by step:
 
-1. Each connection of the old stack sends what its send buffer holds as
-   soon as it holds it: up to 128 KiB, about 98 full segments, with no
-   congestion control to spread them (source, section 3), each segment in
-   a UDP datagram of its own, 1619 bytes. N connections put up to N times
-   that on the way at once, and nothing between the stack and the socket
-   paces them (source, 11.1).
+1. Each connection of the old stack sends what its send buffer holds as soon
+   as it holds it: up to 128 KiB, about 111 full segments of 1180 bytes,
+   with no congestion control to spread them (source, section 3), each
+   segment in a UDP datagram of its own, 1453 bytes. N connections put up to
+   N times that on the way at once, and nothing between the stack and the
+   socket paces them (source, 11.1). With one connection the most messages
+   waiting for the VM's stack at any time was 111 (106 to 112; V4): one
+   window arrives at once (measured).
 2. On loopback the only queue that can overflow is the VM's UDP socket:
    212 992 bytes, which the kernel charges per datagram with its buffer,
-   about 2.3 KiB for a datagram of 1619 bytes, so about 90 datagrams,
-   less than one connection's window (inferred). Whether it overflows
+   about 2.3 KiB for a datagram of 1453 bytes as for one of 1619, so
+   about 90 datagrams, less than one connection's window of 111
+   (inferred). Whether it overflows
    depends on how fast the VM's thread empties it: with one connection it
    never did, with two once in three runs, with five or more always
    (measured, V3).
@@ -1124,23 +1639,27 @@ Why, step by step:
    src/socket/tcp.rs:67-68`, `:141-163`; source): the gaps of 10 s in V1
    are a connection waiting out that maximum (inferred).
 4. With the two sockets' buffers raised to 8 MiB (row old-udp) nothing is
-   dropped, nothing is resent, and the total stays at 158 to 168 MiB/s
-   for every N, evenly shared (measured). So the cause is the socket's
+   dropped, nothing is resent, and the total stays at 128 to 153 MiB/s
+   for every N, evenly shared (measured; with 20 connections both ends'
+   busiest thread is at 0.94 and the CPU per GiB rises from 6.3 to
+   8.0 s: the cost of the connections, without a loss). So the cause is
+   the socket's
    overflow and what go-back-N does after it, not the number of
    connections as such; the number matters because it multiplies the
    unpaced windows.
 
 **Downloads** (measured, V2 and V3). In every old and old-udp row the
-VM's sender wrote 73 to 87 MiB/s (medians), but the requestor's
-application got much less of it within the 30 s: 42 MiB/s with one
-connection (14 to 55 in the three runs), 30 and 28 with 2 and 5, 10 and
-11 with 10 and 20 (0.24 and 0.25 of one connection's). From 2 connections
-up the connections are served unevenly (Jain's index 0.67 to 0.8), and
-from 5 up some get nothing for 8 to 10 s. The rest waits in the
-requestor: its peak memory is 0.8 to 2.5 GiB, and the data arrives after
-the sender has stopped. With the socket buffers raised (old-udp) nothing
-is dropped, and the application gets 9 to 12 MiB/s for every N: less
-than the old row with 1 to 5 connections.
+VM's sender wrote 62 to 78 MiB/s (medians), but the requestor's
+application got much less of it within the 30 s: 51 MiB/s with one
+connection (29 to 57 in the three runs), 11, 9.0, 13 and 9.0 with 2, 5,
+10 and 20 (0.18 to 0.25 of one connection's). A run either gets near one
+connection's figure or near 10 MiB/s: with 2 and 5 connections one run
+of three got 52 and 36. From 5 connections up the connections are served
+unevenly (Jain's index 0.65 to 0.8), and some get nothing for 8 to 14 s.
+The rest waits in the requestor: its peak memory is 0.6 to 2.3 GiB, and
+the data arrives after the sender has stopped. With the socket buffers
+raised (old-udp) nothing is dropped, and the application gets 8 to
+10 MiB/s for every N: less than the old row with one connection.
 
 Why:
 
@@ -1151,90 +1670,95 @@ Why:
    the requestor's socket and stack take packets (measured: written). What
    the application has not taken waits in the requestor's memory
    (measured: peak memory).
-2. The limit is the requestor's one thread: its busiest thread is at
-   0.82 with one connection (row old) and at 0.93 to 1.0 in every other
-   old and old-udp download. Each arriving packet costs it work before
+2. The limit is the requestor's one thread: its busiest thread is at 0.79
+   with one connection (row old; 0.71 to 0.97) and at 0.97 to 1.0 in every
+   other old and old-udp download. Each arriving packet costs it work before
    the application gets any data, and the same actor serves the arriving
-   packets and the ingress events, with hundreds of packets queued for it
-   at any time (measured, V4). What the application gets is what is left
-   of the thread (inferred).
+   packets and the ingress events, with hundreds of packets queued for it at
+   any time (measured, V4). What the application gets is what is left of the
+   thread (inferred).
 3. How much is left depends on how much arrives, which the VM's sender
    decides: smoltcp 0.14 with Cubic backs off at each loss. With the
-   kernel's default socket the requestor drops (170 to 7 899 datagrams
+   kernel's default socket the requestor drops (55 to 9 148 datagrams
    per run), which slows the sender; with one connection that leaves room
    for the application. More connections, each backing off on its own,
    or no drops at all (old-udp) keep the thread full, and the application
    gets about 10 MiB/s (inferred from the drops, the busiest thread and
    the rates written and received, all measured).
-4. The gaps of 8 to 10 s are the VM's timeouts after the requestor's
+4. The gaps of 8 to 14 s are the VM's timeouts after the requestor's
    socket dropped: smoltcp 0.14 waits at least 1 s and doubles the wait
    at each timeout in a row (`smoltcp 0.14.0 src/socket/tcp.rs:155-159`,
-   `:257`; source). Without drops (old-udp) the longest gaps are 0.2 to
-   4.6 s with 2 to 20 connections, the uneven service alone.
+   `:257`; source). Without drops (old-udp) the longest gaps are 0.1 to
+   4.2 s with 2 to 20 connections, the uneven service alone.
 
-So in downloads the number of connections changes the total on loopback
-(42 to 10 MiB/s), but through the sender's back-off on a saturated
-requestor, not through anything the stack does per connection. On a real
-line the requestor's thread has to keep up only with the line: at
-100 Mbit/s, 12 MiB/s, it needs about 0.15 of a core at the 12.5 CPU
-seconds per GiB measured here (inferred), so this overload needs a faster
-line or a busier requestor. What it shows for any line is the missing
-back-pressure: when the application or the requestor's thread is slower
-than the sender, memory grows instead of the window closing.
+So in downloads the number of connections changes the total on loopback (51
+to 9 MiB/s), but through the sender's back-off on a saturated requestor, not
+through anything the stack does per connection. On a real line the
+requestor's thread has to keep up only with the line: at 100 Mbit/s, at most
+9.4 MiB/s of payload, it needs about 0.13 of a core at the 14 CPU seconds
+per GiB measured here (inferred), so this overload needs a faster line or a
+busier requestor. What it shows for any line is the missing back-pressure:
+when the application or the requestor's thread is slower than the sender,
+memory grows instead of the window closing.
 
 **The warning per packet** (row old-log, measured: three runs each of 1
 and 5 connections, both directions, after the others). With the soft
 maximum's warning logged, as yagna's default level does, the sending
 node writes one line per full packet: 3.4 million lines in a 30 s upload
-with one connection, 113 000 per second, and 61 000 per second at the VM
-in downloads. In the one-connection upload this cost the requestor 6.9
-CPU seconds per GiB instead of 5.7 and the rate fell from 161 to 147 MiB/s
-(147 to 152 in the three runs), 9 % less. With 5 connections, and in
-downloads, the difference is within the spread of the runs (52 against
-53 MiB/s up with 5; 60 against 42 and 11 against 28 down with 1 and 5,
-where both rows vary from run to run by a factor of two to three). The
-warnings went to a file here; to a terminal or a system journal they
-may cost more (inferred).
+with one connection, 113 000 per second, and 50 000 to 66 000 per second
+at the VM in downloads. In the one-connection upload this cost the
+requestor 7.9 CPU seconds per GiB instead of 6.3, its thread rose from
+0.85 to 0.94 of a core, and the rate fell from 148 to 129 MiB/s (129 to
+130 in the three runs), 13 % less. With 5 connections the row with the
+warnings carried more: 68 MiB/s (57 to 71) against 48 (43 to 49), with
+fewer drops at the VM's socket (64 to 999 against 1 761 to 11 996) and
+fewer resent segments (0.9 to 1.4 million against 1.6 to 1.8): the
+warnings slow the sending thread, and its slower bursts overflow the
+socket less (inferred). In downloads the difference is within the
+spread of the runs (45 against 51 MiB/s with 1 connection, 28 against
+9.0 with 5, where both rows vary from run to run by a factor of two to
+six). The warnings went to a file here; to a terminal or a system
+journal they may cost more (inferred).
 
 ### 11.6 golem-p2p's rows
 
-**Shipped** (measured). Uploads hold: 854 MiB/s with one connection, 811
+**Shipped** (measured). Uploads hold: 843 MiB/s with one connection, 804
 with 20 (0.95), no drops, no retransmissions. Downloads degrade with the
-number of connections: 774, 715, 542, 578 and 393 MiB/s with 1, 2, 5,
-10 and 20 connections (0.51 of one connection's at 20, with a range of
-245 to 495), evenly shared but with every connection stopping for about
-1 s in every run, with one connection too. The VM's stream-drop queue
-(1024 packets) dropped 556 packets per run with one connection and 5 808
-with 20, and the VM's timeouts rose from 4 to 487 per run. Why
-(inferred): the VM's Cubic windows, up to 4 MiB per connection, overrun
-the queue of 1024 packets, which drops what does not fit; the VM's
-smoltcp recovers by timeouts of at least 1 s; and with one thread serving
-all connections their timers run together, so they pause together (the
-connections of a run have the same longest gap, 1.002 to 1.08 s,
-measured). This is the VPN as yagna's `golem-p2p` branch ships it, and
-it degrades with the number of connections as plainly as the old stack
+number of connections: 784, 668, 427, 339 and 456 MiB/s with 1, 2, 5, 10 and
+20 connections (0.43 and 0.58 of one connection's at 10 and 20, with ranges
+of 255 to 504 and 213 to 562), shared about evenly (Jain's index 0.93 to 1)
+but with a connection stopping for about 1 s in every run, with one
+connection too. The VM's stream-drop queue (1024 packets) dropped
+355 packets per run with one connection and 8 498 with 20, and the VM's
+timeouts rose from 3 to 476 per run. Why (inferred): the VM's Cubic windows,
+up to 4 MiB per connection, overrun the queue of 1024 packets, which drops
+what does not fit; the VM's smoltcp recovers by timeouts of at least 1 s;
+and with one thread serving all connections their timers run together, so
+they pause together (the longest gap of a run is 1.002 to 1.2 s, the minimum
+timeout; measured). This is the VPN as yagna's `golem-p2p` branch ships it,
+and it degrades with the number of connections as plainly as the old stack
 does, in the other direction.
 
-**Proposed** (measured): 693 to 678 MiB/s up and 697 to 689 down from 1
-to 20 connections (0.98 and 0.99 of one connection's), evenly shared, no
-drops, and no retransmission in 27 of its 30 runs (576 segments in one,
-4 in two).
+**Proposed** (measured): 691 to 675 MiB/s up and 701 to 690 down from 1
+to 20 connections (0.98 of one connection's both ways), evenly shared,
+no drops, and no retransmission in 27 of its 30 runs (6 segments in one,
+1 in two).
 
 On loopback both golem-p2p rows are limited by one thread of a node, not
 by the network (busiest thread 0.9 to 1.0 at the sending or the
 receiving end), so their totals are the cost of their stacks and
 carriers on one core, not what a line would carry; that the proposed row
-carries less than the shipped one in uploads (693 against 854 MiB/s) is
+carries less than the shipped one in uploads (691 against 843 MiB/s) is
 that cost. Without losses the old stack costs four to six times as much
-CPU per GiB (5.6 to 6.5 s against 1.1 to 1.5 s).
+CPU per GiB (6.3 to 6.9 s with one connection, against 1.1 to 1.5 s).
 
 ### 11.7 Do five windows of 128 KiB overflow the 208 KiB socket?
 
 Yes, on this machine (measured, V3): with 5 connections the VM's socket
-dropped in every run (6 439 to 19 087 datagrams in 30 s), with 2 in one
+dropped in every run (1 761 to 11 996 datagrams in 30 s), with 2 in one
 run of three, with 1 in none, and with the buffers at 8 MiB in no run at
 any number of connections. Five connections' windows are 640 KiB of TCP
-payload, about 490 datagrams, against a socket that holds about 90
+payload, about 555 datagrams, against a socket that holds about 90
 (inferred, 11.5). Two did not overflow it in two runs of three because
 the VM's thread emptied it about as fast as the requestor's thread could
 fill it. Where the receiving thread is slower, or busy with something
@@ -1242,13 +1766,198 @@ else, fewer connections are enough (inferred).
 
 ### 11.8 On a real line
 
-What loopback cannot show (11.3) is the line's own queue. There the
-windows add up in front of the bottleneck: at 20 Mbit/s and 36 ms one
-bandwidth-delay product is about 88 KiB, so the line and a queue of that
-size hold about 176 KiB. One connection's window of 128 KiB fits; two
-connections' do not, and five keep 640 KiB in flight, with no congestion
-control to back off (inferred from the source). Each drop there costs a
-whole window, as on loopback. Section 10's preset `first` has that cell
-(20 Mbit/s, 36 ms, 1, 5 and 20 connections) and the same at 100 and
-500 Mbit/s and at 90 and 150 ms; until it has run, this is a prediction,
-not a result.
+What loopback cannot show (11.3) is the line's own queue. Before the
+first full run of section 10 this section predicted, from the source:
+at 20 Mbit/s and 36 ms the line and a queue of one bandwidth-delay
+product hold about 176 KiB; one connection's window of 128 KiB fits,
+five do not, and with no congestion control each drop costs a whole
+window. That run measured it with the VM stand-in at the requestor's
+MTU, with frames a real VM does not send (section 10, the harness's
+findings): what it measured is the fragmenting case, row `old-frag`
+(sections 10.1 and 10.4). The old stack with real frames is predicted
+at the end of this section and waits for the re-run.
+
+**The frames.** With the VM at an IP MTU of 1386 its MSS was 1346, the
+requestor's segments followed it, and every full frame, both ways, was
+1619 bytes of UDP payload, which the sending kernel split into two IP
+fragments of 1514 and 181 bytes on the wire (measured: at 100 × 36 with
+5 connections the requestor's kernel made 436 320 fragments of
+218 160 datagrams, and the VM's put together 218 160, in every run). A real
+VM's MSS is 1180: a full frame is then 1234 bytes, 1453 bytes of UDP
+payload, an IP packet of 1481 bytes, one packet on a path with an MTU of
+1500 (source, and measured on loopback; 11.1). Real yagna's frames are split
+only where a path's MTU is below 1481 bytes: inside some tunnels (GRE 1476,
+IPv4 in IPv6 as DS-Lite uses it 1460, WireGuard 1420, IPsec less) and on
+some mobile and DSL lines; PPPoE's 1492 is enough (inferred from the frame
+sizes).
+
+**Where the prediction held** (the fragmenting case). One connection at
+20 × 36 carried the line at its frames' share (1.88 MiB/s) without a drop at
+the bottleneck. Five did not fit: 52 706 to 63 367 drops per run, 288 to 336
+rounds of go-back-N, more than half of the segments sent were resends, and
+the total fell to 0.99 MiB/s, 0.46 with 20 connections.
+
+**Where it did not.** Two things the prediction missed:
+
+1. *The room is counted on the wire.* A window of 128 KiB is about
+   161 KiB on the wire in the fragmenting case (1695 bytes for every
+   1346 bytes of payload) and 162 KiB with real frames (1495 for 1180),
+   and the line holds its bandwidth-delay product plus the queue, here
+   as much again. Where N windows fit, the bottleneck dropped nothing;
+   where they did not, it dropped thousands per run (the fragmenting
+   case):
+
+   | line | path and queue | windows that fit | measured |
+   |---|---|---|---|
+   | 20 × 36 | 176 KiB | 1 | 1: no drop; 5, 20: drops, stalls |
+   | 100 × 36 | 879 KiB | 5 | 1, 2, 5: no drop; 10, 20: collapse |
+   | 500 × 36 | 4 394 KiB | 27 | 1, 5, 20: no drop |
+   | 100 × 90 | 2 197 KiB | 13 | 1, 5: no drop; 20: collapse (0.51 MiB/s) |
+   | 100 × 150 | 3 662 KiB | 22 | 1, 5, 20: no drop (20: 9.31 MiB/s) |
+
+   (The last two lines are provisional: their check used the old gate,
+   section 10.5.) The threshold depends on the queue as much as on the
+   line: a line whose bottleneck keeps a deeper queue takes more
+   connections before its first drop, a shallower one fewer, and random
+   loss needs no overflow at all (one connection stalls at 0.1 %, 10.4;
+   inferred for other lines).
+2. *In the fragmenting case, what follows the first drops is not
+   go-back-N alone but a blackout of the receiving kernel.* Step by
+   step:
+   1. Every full frame is two IP fragments (above).
+   2. The bottleneck drops packets, not frames. When it drops one
+      fragment of a pair, the other one arrives and waits in the
+      receiving kernel for its partner, which never comes, for 30 s
+      (`ipfrag_time`; source: Linux).
+   3. The kernel keeps at most 4 MiB of fragments per namespace
+      (`ipfrag_high_thresh`). Above that it refuses every new fragment,
+      which is every full frame of every connection, until held ones
+      expire (source: Linux, `net/ipv4/inet_fragment.c`). With its
+      buffer a full fragment takes about 2.3 KiB of that memory, so
+      some 1 800 left-over halves fill it (inferred).
+   4. At 100 × 36 with 10 connections, per run (measured): 15 709 to
+      17 682 drops at the bottleneck, 11 929 to 12 865 fragments refused
+      by the VM's kernel, 2 766 to 2 826 reassemblies timed out within
+      the run (those of the first seconds; the later ones time out after
+      it), no drop at the VM's UDP socket. Every connection got data in
+      the first two seconds and then nothing until about second 30,
+      when data arrives again: `ipfrag_time` after the first drops. With
+      1 to 5 connections nothing was refused and nothing timed out. With
+      20 connections 25 183 to 27 535 fragments were refused.
+   5. Meanwhile each sender resends its window from the first
+      unacknowledged byte and doubles its timeout up to 10 s (11.5); the
+      resends are refused too, and the VM's TCP never sees them.
+
+   So the collapse is the receiving kernel shutting out all fragmented
+   traffic for about 30 s, every connection at once (inferred from the
+   counters). At 20 × 36 the slower line fills the memory more slowly:
+   with 5 connections 23 to 861 refusals per run and stalls of 7 to
+   13 s, with 20 connections 4 356 to 5 043 and silence to the end of
+   the run in three runs of four.
+
+**What of this is the test's own.** The sender is yagna's VPN stack
+itself (`ya-relay-stack` 0.5.0, smoltcp 0.8.1) with the frames yagna's
+net service sends (source, 11.1), not a model of it. The receiver is the
+VM stand-in (smoltcp 0.14, 11.2). A Linux VM would answer with SACK
+blocks, but smoltcp 0.8.1 resends from the first unacknowledged byte
+whatever the ACKs say (source, `docs/smoltcp-versions.md`, section 2),
+and the refused fragments never reach the VM at all (measured: refused
+in the kernel). The fragments are the test's own: they come from the
+stand-in's MTU, and a real VM's frames are not split on a path with an
+MTU of 1500 (above). In the harness they come from a larger frame on a
+path of 1500 (1619 bytes of UDP payload: 1480 + 147 bytes of IP
+payload, 1514 + 181 on the wire); on a real path from a frame of normal
+size on a smaller MTU (1453 bytes of UDP payload: at an MTU of 1400,
+1376 + 85 bytes of IP payload, 1410 + 119 on the wire; at 1460,
+1440 + 21). What makes the blackout is the same in both (inferred): two
+packets per datagram, the loss of either losing the datagram, the half
+left over held for 30 s, and 4 MiB of memory, which counts each held
+fragment with its buffer; the first fragment, the one held when the
+bottleneck drops the second, is a full packet in both. What differs:
+the harness's pair costs 1695 bytes on the wire for 1346 of payload
+(79.4 %), the real pair at an MTU of 1400 1529 for 1180 (77.2 %); and on
+a real path the sending kernel splits a datagram only once it knows the
+path's MTU. Linux sends UDP with "don't fragment" set until then
+(`IP_PMTUDISC_WANT`, its default), so the datagrams sent before the
+tunnel's ICMP "fragmentation needed" arrives are lost, and where that
+ICMP is filtered every full datagram is, a black hole worse than
+fragments (inferred from Linux's defaults). In yagna the reassembling
+kernel is the one whose UDP socket receives the session, the provider's
+host for uploads and the requestor's for downloads, with the same
+defaults unless someone raised them (inferred). tbf counts its queue in
+bytes; a queue counted in packets drops fragments as well, and what
+starts the blackout is the drop of one fragment of a pair (inferred).
+The runs last 30 s, about one blackout: whether the connections then
+recover or the next drops start another one is not measured.
+
+**A smaller path MTU on the shaped network** (proposal, not built). The
+honest form of the fragmenting case is a real frame on a smaller MTU:
+the router's two links towards the nodes at, say, 1400 bytes, in a
+network of its own (e.g. `100mbit/36ms/0%/1400`). The router then
+answers a larger datagram with ICMP, the sender learns the path's MTU
+and splits its datagrams itself, as behind a tunnel, and row `old` runs
+there with real frames. golem-p2p's rows stay valid on it: QUIC starts
+at 1200 bytes and its path MTU discovery stops below 1400, and the
+datagram carrier sizes its packets for 1200 (inferred). What it takes:
+an MTU in `netns.sh up` and in a cell's network, a shaping check whose
+UDP datagrams fit (1400 bytes of payload now), and the count of packets
+above a frame as it is; about half a day and a CI run. This change
+leaves it out so that the rows with real frames run first.
+
+**Prediction for real frames** (inferred; preset `second` tests it). A
+window is 111 segments of 1180 bytes, 162 KiB on the wire, about as
+much as in the fragmenting case, so the same number of windows fit (the
+table above). Where they fit, the old row should repeat `old-frag`'s
+figures within the frames' share (78.9 % of the line instead of
+79.4 %). Where they do not, the bottleneck drops, each drop makes the
+sender resend its window (go-back-N), and a connection that gets no
+answer doubles its timeout up to 10 s (11.5). What goes is the blackout:
+no fragment is made, so none is refused, and a window resent after a
+timeout arrives and is answered. MiB/s over 30 s, against the
+fragmenting case of the first run:
+
+| line | N | upload | old-frag | why | download | old-frag |
+|---|---|---|---|---|---|---|
+| 20 × 36 | 1 | 1.87 to 1.88, no drop | 1.88 | one window fits; the frames' share of the line | 0.1 to 1.9 | 0.44 (0.05-1.0) |
+| 20 × 36 | 5 | 0.8 to 1.6, gaps up to about 10 s, not all connections at once | 0.99 | 4.6 times the room: drops, go-back-N, timeouts | 1.3 to 1.9 | 1.41 |
+| 20 × 36 | 20 | 0.3 to 1.2, gaps of 10 s and more | 0.46 | 18 times the room: most of each window dropped, timeouts up to 10 s | 1.5 to 1.9 | 1.69 |
+| 100 × 36 | 1 | 3.4 | 3.43 | the window, 128 KiB per round trip | 3 to 4 | 3.8 |
+| 100 × 36 | 2 | 6.9 | 6.88 | two windows | 4 to 6 | 4.95 |
+| 100 × 36 | 5 | 9.3 to 9.4 | 9.42 | five windows fit (811 of 879 KiB); the frames' share is 9.41 | 7 to 9.4, no gap near 30 s | 7.04 |
+| 100 × 36 | 10 | 2 to 7, gaps up to about 10 s, data in both halves | 0.35 | 1.8 times the room: drops and go-back-N, no blackout | 7 to 9.4 | 7.22 |
+| 100 × 36 | 20 | 1.5 to 6, gaps of 10 s and more | 0.29 | 3.7 times the room, as five connections at 20 × 36 | 7 to 9.4 | 7.9 |
+| 500 × 36 | 1 | 3.4 | 3.37 | the window | 1 to 45 | 32.1 (0.97-45.5) |
+| 500 × 36 | 5 | 16.5 to 17 | 16.9 | five windows; 27 fit | 30 to 42, CPU-bound | 41.5 |
+| 500 × 36 | 20 | 25 to 35, CPU-bound | 35.5 | twenty windows fit; the requestor's one thread has 14 % more packets per byte | 30 to 40, CPU-bound | 38.8 |
+
+Downloads: the VM's sender, Cubic without SACK, backs off at each loss
+and recovers by timeouts of 1 s and more (10.2), in every row alike, and
+with one connection its first seconds decide the run. Real frames take
+away the fragments refused at the requestor, and with them the gap of
+29 s that `old-frag` had with 5 connections at 100 × 36 (188 to 282
+refused per run).
+
+**One connection under 0.1 % loss** (upload, 100 × 36): 1 to
+2.5 MiB/s over 30 s (`old-frag`: 0.64), the longest gap at most about
+10 s (21 s), still more than half the segments resent and thousands of
+drops at the bottleneck, no fragment. Why: in the fragmenting case
+each lost datagram made the sender resend its window; the VM answers
+every segment it already has with an ACK at once (smoltcp 0.14.0 as
+pinned, `src/socket/tcp.rs:1821-1828`; Linux does too), which to the
+sender is a duplicate, and three duplicates start another round of
+go-back-N (`ya-smoltcp 0.1.0 src/socket/tcp.rs:1769-1815`, `:2081`;
+source). So one loss starts a storm that the overlapping rounds carry
+on (598 to 757 rounds in the first 8 to 10 s on 46 340 to 59 382
+duplicate ACKs, measured) and that overruns the queue. That is the
+stack's, and real frames should have it too, starting a little later on
+average (a datagram is lost at 0.1 %, not about 0.2 %). The silence
+that followed came with refused fragments (1 477 to 2 156 per run): the
+resent windows never reached the VM, and the sender waited out
+timeouts of 10 s. With real frames a window resent after a timeout
+arrives and is answered.
+
+For yagna, on paths with an MTU below 1481 bytes, frames that fit would
+take a VM interface smaller by the difference (1139 bytes behind an MTU
+of 1400; inferred from the frame sizes); it would not change the window
+or go-back-N (11.5), which make the old stack fail where the windows do
+not fit or the line loses packets, fragments or not.

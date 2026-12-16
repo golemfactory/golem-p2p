@@ -17,10 +17,17 @@ Rows:
   old-log        old with ya-relay's warning for every packet above its
                  soft maximum written to the log, as yagna's default log
                  level (info) writes it; the other old rows drop them.
+  old-frag       old with the VM's interface at the requestor's IP MTU,
+                 1386 (--vm-mtu; the old row's VM in the first full run
+                 of the shaped network): full frames of 1400 bytes both
+                 ways, 1619 bytes of UDP payload, which IP splits into two
+                 fragments on a path with an MTU of 1500. Real VMs have
+                 1220.
   shipped        smoltcp-experiments, router carrier: the VPN as yagna's
                  golem-p2p branch ships it (stream-drop carrier, smoltcp
                  0.8.1, the 250 ms poll tick, a send budget of 512 KiB per
-                 peer, receive buffers of 4 MiB, MTU 1386).
+                 peer, receive buffers of 4 MiB, the requestor's IP MTU
+                 1386).
   proposed       smoltcp-experiments (build `smol`), router carrier: the
                  datagram carrier with back-pressure, smoltcp 0.14.0 with
                  SACK recovery and 32 assembler segments, no congestion
@@ -29,7 +36,9 @@ Rows:
 
 In every row the dialer is the requestor (it connects) and the listener
 stands in for the VM: smoltcp 0.14.0 with Cubic, 4 MiB buffers, Nagle
-off, delayed ACK 40 ms, its own timers. Upload: the requestor sends.
+off, delayed ACK 40 ms, its own timers, and the IP MTU of 1220 that
+ya-runtime-vm gives the VM's VPN interface (old-frag: 1386); each end's
+segments fit the MSS the other advertises. Upload: the requestor sends.
 
 Every run starts its processes fresh (for the old rows a ya-relay server
 too). Runs are interleaved: each repetition goes through all cells and
@@ -64,6 +73,21 @@ MIB = float(1 << 20)
 GIB = float(1 << 30)
 # yagna's connect timeout of a VPN connection (ya-relay-stack socket.rs:17).
 CONNECT_LIMIT_S = 5.0
+# The IP MTU of the VM's VPN interface as ya-runtime-vm sets it (MTU_VPN,
+# runtime/init-container/src/init.c). A full frame of the VM's is then
+# 1234 bytes; yagna's message around it adds 168 bytes and the session's
+# packet 51 more: 1453 bytes of UDP payload, one IP packet on a path with
+# an MTU of 1500.
+VM_IP_MTU = 1220
+# The old-frag row's VM: the requestor's own IP MTU (frames of 1400 bytes,
+# 1619 bytes of UDP payload, two IP fragments on a 1500-byte path).
+OLD_FRAG_VM_MTU = 1386
+# How long a router-carrier run may take beyond its duration to deliver
+# what the senders had written by its end (run.grace; smoltcp-experiments'
+# default is 10 s). The VM's send buffers hold up to 4 MiB per connection:
+# 20 connections draining at 0.5 MiB/s (the slowest rows of the first set)
+# take about 160 s. A run waits only until it is done.
+ROUTER_GRACE = "300s"
 
 
 def shipped_sets():
@@ -74,7 +98,7 @@ def shipped_sets():
         "tcp.nagle=false", "tcp.ack-delay=40ms", "tcp.poll-tick=250ms",
         'tcp.buffers="shared-send"', "tcp.budget=512KiB",
         "tcp.rx-buffer=4MiB",
-    ] + vm_sets()
+    ] + vm_sets() + run_sets()
 
 
 def proposed_sets(budget):
@@ -84,7 +108,11 @@ def proposed_sets(budget):
         "tcp.nagle=false", "tcp.ack-delay=40ms",
         "tcp.sack-recovery=true",
         'tcp.buffers="shared"', f"tcp.budget={budget}",
-    ] + vm_sets()
+    ] + vm_sets() + run_sets()
+
+
+def run_sets():
+    return [f"run.grace={ROUTER_GRACE}"]
 
 
 def vm_sets():
@@ -95,6 +123,7 @@ def vm_sets():
         "node.1.tcp.rx-buffer=4MiB", "node.1.tcp.tx-buffer=4MiB",
         "node.1.tcp.nagle=false", "node.1.tcp.ack-delay=40ms",
         "node.1.tcp.poll-tick=off", "node.1.tcp.sack-recovery=false",
+        f"node.1.tcp.mtu={VM_IP_MTU}",
     ]
 
 
@@ -175,6 +204,8 @@ def run_old(a, row, direction, conns, work):
             extra = ["--vpn-tx-buffer", a.old_tx_buffer]
         if row == "old-udp":
             extra = ["--udp-buffer", a.old_udp_buffer]
+        if row == "old-frag":
+            extra = ["--vm-mtu", str(OLD_FRAG_VM_MTU)]
         dial = cmd(a, "dialer", [B] + log + ["dial"] + relay + [
             "--bind", f"udp://{a.dialer_ip}:0", "--to", ready["node_id"],
             "--channel", "vpn", "--connections", str(conns),
@@ -366,6 +397,15 @@ def figures(v):
         "sending_max_vm": vm_path.get("sending_max"),
         "over_soft_max": (sum(p.get("over_soft_max") or 0 for p in (req_path, vm_path))
                           if req_path or vm_path else None),
+        # The largest datagram each end sent, and those above 1472 bytes,
+        # which IP splits into fragments on a path with an MTU of 1500.
+        "mtu_req": (v.get("requestor_ip_mtu")
+                    or (router.get("dialer") or {}).get("mtu")),
+        "mtu_vm": v.get("vm_ip_mtu") or (router.get("listener") or {}).get("mtu"),
+        "udp_max_req": req_path.get("udp_payload_max"),
+        "udp_max_vm": vm_path.get("udp_payload_max"),
+        "over_1472": (sum(p.get("over_1472") or 0 for p in (req_path, vm_path))
+                      if req_path or vm_path else None),
         "queue_drops_req": sum(l.get("dropped") or 0 for l in
                                (router.get("dialer") or {}).get("lanes") or [])
         if lanes else None,
@@ -392,7 +432,7 @@ def fmt(xs, digits=3):
 
 
 ROW_ORDER = {"old": 0, "old-tx": 1, "old-udp": 2, "old-log": 3,
-             "shipped": 4, "proposed": 5}
+             "old-frag": 4, "shipped": 5, "proposed": 6}
 
 
 def summarize(results, out):
@@ -449,7 +489,9 @@ def summary_text(results):
             f"{fmt(col('peak_requestor_mib'))} |")
     where = ["| direction | row | conns | waiting to reach the stack, most, "
              "req / VM | send tasks, most, req / VM | packets over the soft "
-             "maximum | stream-drop queue drops req / VM |", "|" + "---|" * 7]
+             "maximum | IP MTU req / VM | largest UDP payload req / VM | "
+             "packets over 1472 | stream-drop queue drops req / VM |",
+             "|" + "---|" * 10]
     for k in keys:
         row, d, n = k
         ok = [f for f in groups[k] if "total" in f]
@@ -458,6 +500,9 @@ def summary_text(results):
             f"| {d} | {row} | {n} | {fmt(col('arriving_max_req'))} / "
             f"{fmt(col('arriving_max_vm'))} | {fmt(col('sending_max_req'))} / "
             f"{fmt(col('sending_max_vm'))} | {fmt(col('over_soft_max'))} | "
+            f"{fmt(col('mtu_req'))} / {fmt(col('mtu_vm'))} | "
+            f"{fmt(col('udp_max_req'))} / {fmt(col('udp_max_vm'))} | "
+            f"{fmt(col('over_1472'))} | "
             f"{fmt(col('queue_drops_req'))} / {fmt(col('queue_drops_vm'))} |")
     errors = sorted({(k[0], k[1], k[2], f["error"]) for k, fs in groups.items()
                      for f in fs if f.get("error")})
@@ -509,10 +554,7 @@ def main():
     for r in rows:
         if r not in ROW_ORDER:
             sys.exit(f"unknown row {r}")
-        need = {"old": "ya_relay_measure", "old-tx": "ya_relay_measure",
-                "old-udp": "ya_relay_measure", "old-log": "ya_relay_measure",
-                "shipped": "shipped",
-                "proposed": "proposed"}[r]
+        need = "ya_relay_measure" if r.startswith("old") else r
         if not getattr(a, need):
             sys.exit(f"row {r} needs --{need.replace('_', '-')}")
     conns = [int(x) for x in a.conns.split(",")]

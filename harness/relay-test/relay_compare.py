@@ -13,8 +13,10 @@ A cell is GROUP@RATE/RTT/LOSS[@N][@ROWS]:
          yagna's VPN (ya-relay-measure/vpn_compare.py): rows old, shipped,
          proposed by default (old-tx: the old stack's send buffer raised to
          one bandwidth-delay product; old-udp: its UDP socket buffers
-         raised; old-log: its warnings logged), upload and download, N a
-         list of connection counts (1,5,20 by default)
+         raised; old-log: its warnings logged; old-frag: the VM's
+         interface at the requestor's MTU, 1386, not the 1220 of real VMs,
+         so that full frames are split into IP fragments), upload and
+         download, N a list of connection counts (1,5,20 by default)
 
 e.g. `vpn@100mbit/36ms/0%@1,2,5,10,20`, `vpn@100mbit/90ms/0%@5@old,old-tx`
 or `bulk@100mbit/36ms/0%@4@transfer,stream`. Cells on the same network
@@ -67,8 +69,11 @@ SIZES = (FRAME, "3000", "10000")
 PRESETS = {
     "smoke": {
         "duration": "5s", "runs": 1,
-        "cells": ["bulk@100mbit/36ms/0%", "vpn@100mbit/36ms/0%@5",
-                  "bulk@100mbit/36ms/0.1%"],
+        "cells": ["bulk@100mbit/36ms/0%",
+                  "vpn@100mbit/36ms/0%@5,10@old,old-frag,shipped,proposed",
+                  "vpn@20mbit/36ms/0%@20",
+                  "bulk@100mbit/36ms/0.1%",
+                  "bulk@500mbit/150ms/0%"],
     },
     "first": {
         "duration": "30s", "runs": 3,
@@ -84,10 +89,27 @@ PRESETS = {
                "vpn@100mbit/36ms/0.1%@1,5,20",
                "vpn@100mbit/90ms/0.1%@1,5,20"]),
     },
+    # After `first`: every VPN cell again with the VM's MTU as real VMs
+    # have it, the fragmenting case (old-frag) beside it at 100 Mbit/s and
+    # 36 ms, and the bulk cells of the networks whose check failed.
+    "second": {
+        "duration": "30s", "runs": 3,
+        "cells": (
+            ["vpn@20mbit/36ms/0%@1,5,20",
+             "vpn@100mbit/36ms/0%@1,2,5,10,20@old,old-frag,shipped,proposed",
+             "vpn@500mbit/36ms/0%@1,5,20",
+             "vpn@100mbit/90ms/0%@1,5,20",
+             "vpn@100mbit/150ms/0%@1,5,20",
+             "vpn@100mbit/36ms/0.1%@1,5,20@old,old-frag,shipped,proposed",
+             "vpn@100mbit/90ms/0.1%@1,5,20"]
+            + [f"bulk@{n}/0%" for n in ("20mbit/150ms", "100mbit/90ms",
+                                        "100mbit/150ms", "500mbit/90ms",
+                                        "500mbit/150ms")]),
+    },
     "none": {"duration": "30s", "runs": 3, "cells": []},
 }
 
-VPN_ROWS = ("old", "old-tx", "old-udp", "old-log", "shipped", "proposed")
+VPN_ROWS = ("old", "old-tx", "old-udp", "old-log", "old-frag", "shipped", "proposed")
 # transfer-tx: ya-relay's TCP send buffer raised to one bandwidth-delay
 # product (as shipped: 128 KiB).
 BULK_ROWS = ("transfer", "transfer-tx", "stream")
@@ -146,17 +168,21 @@ def keys_of(cell):
             for n in cell["conns"] for r in cell["rows"]]
 
 
-def run_seconds(key, secs):
+def run_seconds(key, secs, rate):
     """A run's duration, what it took beyond it in the first smoke run (5 s
     runs; the most in the old stack's rows and in downloads), and the two
-    readings of the counters (about 1.5 s)."""
-    group, row, d, _ = key
+    readings of the counters (about 1.5 s). golem-p2p's downloads wait
+    until the VM has sent what it had written by the end, up to 4 MiB per
+    connection: at the line's rate at best, minutes with loss."""
+    group, row, d, n = key
     if group == "bulk":
         extra = 1.5 if row.startswith("transfer") else 0.6
     elif row.startswith("old"):
         extra = 4.9
     else:
         extra = 3.3 if d == "download" else 0.6
+        if d == "download":
+            extra += n * (4 << 20) * 8 / (float(rate[:-4]) * 1e6)
     return secs + extra + 1.5
 
 
@@ -175,12 +201,13 @@ def plan(a):
     total = most = 0
     for n, cs in nets.items():
         keys = [k for c in cs for k in keys_of(c)]
+        rate = cs[0]["rate"]
         k = len(keys) * runs
-        # A job: about 1.5 minutes of checkout, namespaces, shaping check
-        # and upload (the first smoke run's job took under 2 minutes, one of
-        # them its runs); validity rule 5 adds at most one run per row.
-        m = sum(run_seconds(x, secs) for x in keys) * runs / 60 + 1.5
-        extra = sum(run_seconds(x, secs) for x in keys) / 60
+        # A job: about 3 minutes of checkout, namespaces, shaping check
+        # (about 90 s) and upload; validity rule 5 adds at most one run per
+        # row.
+        m = sum(run_seconds(x, secs, rate) for x in keys) * runs / 60 + 3
+        extra = sum(run_seconds(x, secs, rate) for x in keys) / 60
         total += m
         most += m + extra
         lines.append(f"| {n} | {'; '.join(c['text'] for c in cs)} | {k} | {m:.0f} | {m + extra:.0f} |")
@@ -217,6 +244,12 @@ QDISC_FIELDS = ("kind", "handle", "parent", "bytes", "packets", "drops",
                 "overlimits", "requeues", "backlog", "qlen")
 UDP_FIELDS = ("InDatagrams", "OutDatagrams", "InErrors", "RcvbufErrors",
               "SndbufErrors")
+# IP's fragments: datagrams reassembled, reassemblies that failed (those
+# that timed out and those refused, mostly for want of memory: Linux keeps
+# at most ipfrag_high_thresh bytes of fragments per namespace, each for at
+# most ipfrag_time) and fragments made.
+IP_FIELDS = ("ReasmReqds", "ReasmOKs", "ReasmFails", "ReasmTimeout",
+             "FragOKs", "FragFails", "FragCreates")
 
 
 def parse_stats(text):
@@ -234,6 +267,8 @@ def parse_stats(text):
             if part == "snmp":
                 lines = [x.split() for x in body.splitlines() if x.startswith("Udp:")]
                 e.update(dict(zip(lines[0][1:], map(int, lines[1][1:]))))
+                lines = [x.split() for x in body.splitlines() if x.startswith("Ip:")]
+                out[f"{ns} ip"] = dict(zip(lines[0][1:], map(int, lines[1][1:])))
             elif part == "softnet":
                 rows = [x.split() for x in body.splitlines() if x.strip()]
                 e["dropped"] = sum(int(r[1], 16) for r in rows)
@@ -263,10 +298,13 @@ def qdiscs_from_text(body):
     out = []
     for m in re.finditer(
             r"^qdisc (\S+) (\S+) (?:root|parent (\S+))[^\n]*\n\s*Sent (\d+) bytes (\d+) pkt "
-            r"\(dropped (\d+), overlimits (\d+) requeues (\d+)\)", body, re.M):
+            r"\(dropped (\d+), overlimits (\d+) requeues (\d+)\)[ \t]*"
+            r"(?:\n\s*backlog (\d+)b (\d+)p)?", body, re.M):
         out.append({"kind": m[1], "handle": m[2], "parent": m[3], "bytes": int(m[4]),
                     "packets": int(m[5]), "drops": int(m[6]), "overlimits": int(m[7]),
-                    "requeues": int(m[8])})
+                    "requeues": int(m[8]),
+                    "backlog": None if m[9] is None else int(m[9]),
+                    "qlen": None if m[10] is None else int(m[10])})
     if not out and body.strip():
         raise ValueError("no qdisc")
     return out
@@ -299,9 +337,11 @@ def diff(a, b):
 def net_delta(before, after):
     """What the network did between two readings, per link: the packets,
     bytes and drops of netem, of tbf and of clsact (every packet the link
-    is given, before its qdisc); each counting filter's packets, bytes and
-    batches; the link's packets and drops. Per node its UDP counters; the
-    kernel's input queues' drops. None where a reading is missing."""
+    is given, before its qdisc), and how many more packets they held at
+    the second reading than at the first (qlen; netem's includes tbf's);
+    each counting filter's packets, bytes and batches; the link's packets
+    and drops. Per node its UDP counters and IP's fragments; the kernel's
+    input queues' drops. None where a reading is missing."""
     out = {}
     for k, v in after.items():
         b = before.get(k) or {}
@@ -313,6 +353,9 @@ def net_delta(before, after):
         if k.endswith(" udp"):
             out[k] = {x: diff(v.get(x), b.get(x)) for x in UDP_FIELDS}
             continue
+        if k.endswith(" ip"):
+            out[k] = {x: diff(v.get(x), b.get(x)) for x in IP_FIELDS}
+            continue
         q = None
         if v.get("qdiscs") is not None and b.get("qdiscs") is not None:
             q = {}
@@ -322,7 +365,7 @@ def net_delta(before, after):
                                  if p.get("kind") == qd.get("kind")
                                  and p.get("handle") == qd.get("handle")), {})
                     q[qd["kind"]] = {x: diff(qd.get(x), prev.get(x))
-                                     for x in ("packets", "bytes", "drops")}
+                                     for x in ("packets", "bytes", "drops", "qlen")}
         f = None
         if v.get("filters") is not None and b.get("filters") is not None:
             f = {size: {x: diff(c.get(x), (b["filters"].get(size) or {}).get(x))
@@ -370,7 +413,7 @@ def run_job(a):
     # The network's counters around the check: kernel TCP's batches at the
     # nodes' links and what reached the router.
     before = net_stats(out / "check-net-before.txt")
-    chk = netns("check", rate, rtt, loss, check=False)
+    chk = netns("check", rate, rtt, loss, str(out / "check"), check=False)
     after = net_stats(out / "check-net-after.txt")
     (out / "check-net.json").write_text(json.dumps(net_delta(before, after)) + "\n")
     (out / "check.json").write_text(chk.stdout or json.dumps(
@@ -567,16 +610,17 @@ def validity(v, loss):
 
 def losses(nd, to, loss):
     """netem's random drops towards a node, from the packets' balance: what
-    the link was given (clsact's count) less what left it (netem's) and
-    what tbf's queue dropped; how many the cell's loss explains; and
-    netem's own drop count less tbf's (netem counts its child's drops as
-    its own), a cross-check."""
+    the link was given (clsact's count) less what left it (netem's), what
+    tbf's queue dropped and what the two held at the second reading beyond
+    the first (netem's qlen, which counts tbf's); how many the cell's loss
+    explains; and netem's own drop count less tbf's (netem counts its
+    child's drops as its own), a cross-check."""
     qd = (nd.get(SHAPED[to]) or {}).get("qdiscs") or {}
     cl, ne, tb = qd.get("clsact") or {}, qd.get("netem") or {}, qd.get("tbf") or {}
     if None in (cl.get("packets"), ne.get("packets"), tb.get("drops")):
         return None, None, None
     p = float(loss.rstrip("%")) / 100
-    lost = cl["packets"] - ne["packets"] - tb["drops"]
+    lost = cl["packets"] - ne["packets"] - tb["drops"] - (ne.get("qlen") or 0)
     counted = None if ne.get("drops") is None else ne["drops"] - tb["drops"]
     return lost, p * cl["packets"], counted
 
@@ -625,6 +669,15 @@ def network_problems(nd, loss):
     return why
 
 
+def raw_delta(before, after):
+    """net_delta of the raw readings kept beside a run or a check, so that
+    a merge reads them as this version does; None if one is missing."""
+    try:
+        return net_delta(parse_stats(before.read_text()), parse_stats(after.read_text()))
+    except OSError:
+        return None
+
+
 def read_json(path, default):
     try:
         return json.loads(path.read_text())
@@ -639,12 +692,21 @@ def merge(a):
         # A job's own directory (not an earlier merge's).
         if not (f.parent / "settings.json").exists():
             continue
-        rows += [json.loads(x) for x in f.read_text().splitlines() if x.strip()]
+        mine = [json.loads(x) for x in f.read_text().splitlines() if x.strip()]
+        for v in mine:
+            w = f.parent / "work" / (f"{v['group']}-{v['row']}-{v['direction_wanted']}-"
+                                     f"{v['conns_wanted']}-{v['index']}")
+            nd = raw_delta(w / "net-before.txt", w / "net-after.txt")
+            if nd is not None:
+                v["net_delta"] = nd
+        rows += mine
         job = f.parent.name
         if (f.parent / "check.json").exists():
             checks[job] = read_json(f.parent / "check.json",
                                     {"valid": False, "problems": ["unreadable"]})
-        check_nets[job] = read_json(f.parent / "check-net.json", {})
+        check_nets[job] = (raw_delta(f.parent / "check-net-before.txt",
+                                     f.parent / "check-net-after.txt")
+                           or read_json(f.parent / "check-net.json", {}))
         envs[job] = read_json(f.parent / "environment.json", {})
     a.out.mkdir(parents=True, exist_ok=True)
     per_second(rows, a.out / "per-second.csv")
@@ -676,15 +738,12 @@ def merge(a):
         text += [f"## {n}", ""]
         text.append(f"Runner: {env.get('cpu_model', '?')}, {env.get('cores', '?')} cores, "
                     f"socket buffers {env.get('socket_buffers', '?')}.")
-        up, down = ck.get("up") or {}, ck.get("down") or {}
         pm = ck.get("ping_ms") or {}
         text.append(
             f"Shaping check ({'valid' if ck.get('valid') else 'NOT VALID'}): "
             f"round trip median {pm.get('median')} ms (min {pm.get('min')}, mean "
             f"{pm.get('avg')}, max {pm.get('max')}, of {pm.get('replies')} replies; "
-            f"the one before them, not counted: {pm.get('first')}); kernel TCP "
-            f"(iperf3, Cubic, 10 s) up {fmt_mbit(up)}, down {fmt_mbit(down)} "
-            f"({'a gate' if ck.get('gate') == 'rate' else 'a yardstick, loss cell'})."
+            f"the one before them, not counted: {pm.get('first')}); {check_rates(ck)}."
             + (f" Problems: {'; '.join(ck.get('problems') or [])}." if ck.get("problems") else "")
             + (f" The network during the check: {'; '.join(ck['network'])}."
                if ck.get("network") else ""))
@@ -698,6 +757,7 @@ def merge(a):
             md = vc.summary_text(vpn)
             text += [md, ""]
         text += network_table(mine)
+        text += reassembly_table(vpn)
         text += batch_table(mine)
         bad = [(v["row"], v["direction_wanted"], v["conns_wanted"], v["index"], v["invalid"])
                for v in mine if v.get("invalid")]
@@ -715,9 +775,27 @@ def merge(a):
     print("\n".join(text))
 
 
-def fmt_mbit(x):
-    b = (x or {}).get("bits_per_second")
+def fmt_mbit(x, key="bits_per_second"):
+    b = (x or {}).get(key)
     return "-" if b is None else f"{b / 1e6:.1f} Mbit/s"
+
+
+def check_rates(ck):
+    """The check's rates as text: what the line carried (the gate) and
+    kernel TCP beside it; the first set's checks had kernel TCP for 10 s
+    as the gate."""
+    if "line" not in ck:
+        up, down = ck.get("up") or {}, ck.get("down") or {}
+        return (f"kernel TCP (iperf3, Cubic, 10 s) up {fmt_mbit(up)}, down {fmt_mbit(down)} "
+                f"({'a gate' if ck.get('gate') == 'rate' else 'a yardstick, loss cell'})")
+    line, tcp = ck.get("line") or {}, ck.get("tcp") or {}
+    return (f"the line (UDP offered at 110 % of the rate, 10 s; the gate) carried up "
+            f"{fmt_mbit(line.get('up'))}, down {fmt_mbit(line.get('down'))}; kernel TCP "
+            f"(iperf3, Cubic, 30 s, windows up to {ck.get('tcp_window_max', 0) >> 20} MiB) "
+            f"up {fmt_mbit(tcp.get('up'))} (its last 20 s "
+            f"{fmt_mbit(tcp.get('up'), 'late_bits_per_second')}), down "
+            f"{fmt_mbit(tcp.get('down'))} (last 20 s "
+            f"{fmt_mbit(tcp.get('down'), 'late_bits_per_second')})")
 
 
 def bulk_table(vs, ck):
@@ -726,10 +804,12 @@ def bulk_table(vs, ck):
     out = ["| row | pairs | runs | complete | steady MiB/s | request p50 ms | p99 ms | "
            "CPU s/GiB sender / receiver | socket drops | bottleneck drops |",
            "|---|---|---|---|---|---|---|---|---|---|"]
-    up = (ck.get("up") or {}).get("bits_per_second")
+    tcp = (ck.get("tcp") or {}).get("up") or {}
+    up = tcp.get("bits_per_second") or (ck.get("up") or {}).get("bits_per_second")
     if up:
-        out.append(f"| kernel TCP, Cubic (iperf3, 10 s; "
-                   f"{'gate' if ck.get('gate') == 'rate' else 'yardstick'}) | 1 | 1 | 1 | "
+        what = ("30 s; its last 20 s " + f"{tcp['late_bits_per_second'] / 8 / vc.MIB:.3g}"
+                if tcp.get("late_bits_per_second") else "10 s")
+        out.append(f"| kernel TCP, Cubic (iperf3, {what}; not a gate) | 1 | 1 | 1 | "
                    f"{up / 8 / vc.MIB:.3g} | - | - | - | - | - |")
     keys = sorted({(v["row"], v.get("conns_wanted", 1)) for v in vs},
                   key=lambda k: (BULK_ROWS.index(k[0]) if k[0] in BULK_ROWS else 9, k[1]))
@@ -801,6 +881,40 @@ def network_table(vs):
             f"{col('listener', 1)} / {col('dialer', 1)} | "
             f"{col('listener', 2)} / {col('dialer', 2)} | "
             f"{vc.fmt([outside_drops(x) for x in nds])} |")
+    return out + [""]
+
+
+def reassembly_table(vs):
+    """Per VPN row, IP fragments at the listener (the VM's side) and the
+    dialer (the requestor's): fragments the node's kernel made of its
+    datagrams, datagrams reassembled, reassemblies that failed other than
+    by timing out (a fragment refused, mostly for want of memory) and that
+    timed out."""
+    if not vs:
+        return []
+    out = ["IP fragments per run (a real VM's frames are one IP packet each; "
+           "in row old-frag, frames of 1400 bytes travel as two fragments; a "
+           "node keeps at most 4 MiB of fragments, each for at most 30 s):", "",
+           "| row | direction | N | fragments made at listener / dialer | "
+           "reassembled | failed, not timed out | timed out |",
+           "|---|---|---|---|---|---|---|"]
+
+    def ip(v, ns, f):
+        return ((v.get("net_delta") or {}).get(f"{ns} ip") or {}).get(f)
+
+    def refused(v, ns):
+        a, b = ip(v, ns, "ReasmFails"), ip(v, ns, "ReasmTimeout")
+        return None if None in (a, b) else a - b
+
+    for _, r, d, n in row_keys(vs):
+        mine = [v for v in vs if (v["row"], v["direction_wanted"], v["conns_wanted"]) == (r, d, n)]
+
+        def both(f):
+            return " / ".join(vc.fmt([f(v, ns) for v in mine]) for ns in ("rc-l", "rc-d"))
+
+        out.append(f"| {r} | {d} | {n} | {both(lambda v, ns: ip(v, ns, 'FragCreates'))} | "
+                   f"{both(lambda v, ns: ip(v, ns, 'ReasmOKs'))} | "
+                   f"{both(refused)} | {both(lambda v, ns: ip(v, ns, 'ReasmTimeout'))} |")
     return out + [""]
 
 
@@ -892,21 +1006,26 @@ def environment(a):
     env = {"cpu_model": model, "cores": os.cpu_count(),
            "kernel": os.uname().release,
            "socket_buffers": os.environ.get("RC_SOCKET_BUFFERS", "stock")}
-    # The socket buffer limits as the nodes see them (netns.sh up set them).
-    # The kernel keeps them per namespace or globally, depending on its
-    # version: the node's namespace's value if it has one, else the root's.
-    for k in ("rmem_max", "wmem_max", "rmem_default", "wmem_default"):
-        path = f"/proc/sys/net/core/{k}"
-        enter = [] if LOOPBACK else [NSENTER, "--net=/run/netns/rc-d", "--"]
+    # As the listener's namespace (the VM's side) sees them: the socket
+    # buffer limits (netns.sh up set them), IP's reassembly limits and
+    # kernel TCP's windows (before the check raises them). The kernel keeps
+    # some per namespace and some globally, depending on its version: the
+    # namespace's value if it has one, else the root's.
+    for k in ("core/rmem_max", "core/wmem_max", "core/rmem_default",
+              "core/wmem_default", "ipv4/ipfrag_high_thresh",
+              "ipv4/ipfrag_low_thresh", "ipv4/ipfrag_time", "ipv4/tcp_rmem",
+              "ipv4/tcp_wmem"):
+        path = f"/proc/sys/net/{k}"
+        enter = [] if LOOPBACK else [NSENTER, "--net=/run/netns/rc-l", "--"]
         try:
             r = subprocess.run(enter + ["cat", path], capture_output=True,
                                text=True)
-            value, where = r.stdout.strip(), "node"
+            value, where = " ".join(r.stdout.split()), "node"
         except OSError:
             value = ""
         if not value:
-            value, where = Path(path).read_text().strip(), "global"
-        env[f"net.core.{k}"] = f"{value} ({where})"
+            value, where = " ".join(Path(path).read_text().split()), "global"
+        env[f"net.{k.replace('/', '.')}"] = f"{value} ({where})"
     a.out.mkdir(parents=True, exist_ok=True)
     (a.out / "environment.json").write_text(json.dumps(env) + "\n")
     print(json.dumps(env))

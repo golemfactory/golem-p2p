@@ -143,9 +143,12 @@ client is the dialer, for `--duration`, in `--direction`. `--set KEY=VALUE`
 (repeatable) takes the `[tcp]`, `[carrier]`, `[run]` and `node.N.tcp` keys
 of a scenario (section [Scenario format](#scenario-format)); the other TCP
 options (`--mtu`, `--buffer`, ...) do not apply to it, and the QUIC
-settings and threads are the processes' own. The VPN as yagna's
-`golem-p2p` branch ships it, against a VM that runs smoltcp 0.14 with
-Cubic:
+settings and threads are the processes' own. A node may have its own
+`node.N.tcp.mtu`: each end's interface keeps it (within the largest
+datagram, with datagrams), and each end's segments fit the smaller of its
+own and the peer's MSS. The VPN as yagna's `golem-p2p` branch ships it,
+against a VM that runs smoltcp 0.14 with Cubic and has the VPN interface
+ya-runtime-vm gives a VM, an IP MTU of 1220:
 
     $B dial --bind 127.0.0.1:0 --peer-record @listener.record \
         --carrier router --conns 5 --direction download --duration 30s \
@@ -154,7 +157,8 @@ Cubic:
         --set tcp.poll-tick=250ms --set tcp.buffers=shared-send \
         --set tcp.budget=512KiB --set tcp.rx-buffer=4MiB \
         --set node.1.tcp.stack=0.14 --set node.1.tcp.cc=cubic \
-        --set node.1.tcp.buffers=own --set node.1.tcp.poll-tick=off
+        --set node.1.tcp.buffers=own --set node.1.tcp.poll-tick=off \
+        --set node.1.tcp.mtu=1220
 
 Each end starts its stack on its own clock, the listener before it
 accepts the run, the dialer when it is accepted, and both stop once both

@@ -62,10 +62,21 @@ const NET_ID: &str = "5c4e2b9f0d1a4e7b8c3f6a2d9e1b7c40";
 /// `socket.rs:17`, `TCP_CONN_TIMEOUT`, used by `core/vpn/src/network.rs:436`):
 /// a connection not established by then fails.
 pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
-/// The VM stand-in: buffers, MTU of its Ethernet frames, delayed ACK.
+/// The VM stand-in: buffers, delayed ACK.
 const VM_BUFFER: usize = 4 << 20;
-const VM_MTU: usize = 1400;
 const VM_ACK_DELAY_MS: u64 = 40;
+/// The IP MTU of the VM's VPN interface as ya-runtime-vm sets it (`MTU_VPN`
+/// in `runtime/init-container/src/init.c`, 1220 since v0.2.12); its frames
+/// are `ETHER_HEADER` bytes more. The requestor's stack keeps yagna's MTU
+/// (frames of 1400 bytes), and each end sends segments of at most the MSS
+/// the other advertises, so neither end's frames exceed 1234 bytes.
+pub const VM_IP_MTU: usize = 1220;
+
+/// The IP MTU of the requestor's interface as yagna configures it
+/// (`StackConfig::default`: frames of 1400 bytes).
+pub fn requestor_ip_mtu() -> usize {
+    StackConfig::default().max_transmission_unit - ETHER_HEADER
+}
 /// Ethernet header before the IP packet of every frame.
 const ETHER_HEADER: usize = 14;
 /// Bytes of a `Forward` packet of the unreliable channel around the
@@ -750,12 +761,14 @@ fn smol_now(clock0: Instant, now: Instant) -> SmolInstant {
 }
 
 impl Vm {
-    /// The VM's interface and `connections` sockets listening on `PORT`.
-    pub fn new(connections: usize) -> anyhow::Result<Self> {
+    /// The VM's interface with an IP MTU of `ip_mtu` (smoltcp counts an
+    /// Ethernet device's MTU with the header) and `connections` sockets
+    /// listening on `PORT`.
+    pub fn new(connections: usize, ip_mtu: usize) -> anyhow::Result<Self> {
         let clock0 = Instant::now();
         let mut caps = DeviceCapabilities::default();
         caps.medium = Medium::Ethernet;
-        caps.max_transmission_unit = VM_MTU;
+        caps.max_transmission_unit = ip_mtu + ETHER_HEADER;
         let mut dev = VmDevice {
             rx: VecDeque::new(),
             tx: Vec::new(),
