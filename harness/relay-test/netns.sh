@@ -80,7 +80,8 @@
 # All shaping is in the router, on its link towards the receiving node:
 # netem (half the round trip and the loss; its limit large enough that it
 # never drops by itself) with tbf under it (the rate, a queue of one
-# bandwidth-delay product, which drops when full). So a packet from one
+# bandwidth-delay product or RC_QUEUE_MIN_FRAMES frames if that is more,
+# which drops when full). So a packet from one
 # node to the other passes, in this order, the delay, the loss, the queue
 # and the rate of its direction, and the bottleneck's drops are not seen
 # by the sender's sockets. The nodes' own links have no qdisc.
@@ -219,11 +220,24 @@ parse_loss() { # 0.1% -> 0.1
   echo "${BASH_REMATCH[1]}"
 }
 
-# The bottleneck's queue: one bandwidth-delay product in bytes, at least two
-# frames; tbf's burst: a millisecond at the rate, at least two frames.
+# The bottleneck's queue: one bandwidth-delay product in bytes, at least
+# RC_QUEUE_MIN_FRAMES frames (default 2); tbf's burst: a millisecond at
+# the rate, at least two frames. A device's queue does not shrink with the
+# round trip: a network card keeps 1000 frames by default, so a short line
+# with RC_QUEUE_MIN_FRAMES=1000 delays a burst as a local network does,
+# where two frames drop it.
+queue_min_frames() {
+  local n=${RC_QUEUE_MIN_FRAMES:-2}
+  [[ $n =~ ^[0-9]+$ ]] && [ "$n" -ge 2 ] && [ "$n" -le 100000 ] ||
+    fail "RC_QUEUE_MIN_FRAMES: 2 to 100000 frames, not $n"
+  echo "$n"
+}
+
 bdp_bytes() { # BPS RTT_US
-  local q=$(($1 * $2 / 8 / 1000000))
-  [ "$q" -ge $((2 * FRAME)) ] || q=$((2 * FRAME))
+  local q=$(($1 * $2 / 8 / 1000000)) n min
+  n=$(queue_min_frames) || return 1
+  min=$((n * FRAME))
+  [ "$q" -ge "$min" ] || q=$min
   echo "$q"
 }
 
@@ -382,12 +396,13 @@ vm_up() {
 }
 
 shape() { # RATE RTT LOSS
-  local bps rtt loss half q b n
+  local bps rtt loss half q qmin b n
   bps=$(parse_rate "$1")
   rtt=$(parse_rtt "$2")
   loss=$(parse_loss "$3")
   half=$((rtt / 2))
   q=$(bdp_bytes "$bps" "$rtt")
+  qmin=$(queue_min_frames)
   b=$(burst_bytes "$bps")
   local lossarg=()
   [ "$loss" = 0 ] || lossarg=(loss "$loss%")
@@ -400,7 +415,7 @@ shape() { # RATE RTT LOSS
     in_ns rc-r tc qdisc add dev "to-$n" parent 1:1 handle 10: tbf \
       rate "${bps}bit" burst "$b" limit "$q"
   done
-  echo "{\"rate_bps\": $bps, \"rtt_us\": $rtt, \"loss_pct\": $loss, \"one_way_us\": $half, \"queue_bytes\": $q, \"burst_bytes\": $b, \"netem_limit\": $NETEM_LIMIT, \"shaped_at\": [\"rc-r to-d\", \"rc-r to-l\"]}"
+  echo "{\"rate_bps\": $bps, \"rtt_us\": $rtt, \"loss_pct\": $loss, \"one_way_us\": $half, \"queue_bytes\": $q, \"queue_min_frames\": $qmin, \"burst_bytes\": $b, \"netem_limit\": $NETEM_LIMIT, \"shaped_at\": [\"rc-r to-d\", \"rc-r to-l\"]}"
 }
 
 # iperf3 between the nodes, the listener serving: OUT ARGS... (the

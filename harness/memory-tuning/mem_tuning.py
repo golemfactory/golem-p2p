@@ -40,6 +40,7 @@ import argparse
 import csv
 import json
 import os
+import re
 import shlex
 import signal
 import subprocess
@@ -168,6 +169,13 @@ LADDER_NAMES = [n for n, _ in LADDER] + ["yagna"]
 KNOBS = ["256k-quic-default", "256k-dsend-16k", "256k-drecv-16k", "256k-queue-4k",
          "256k-tx-16k"] + TCP_CC + PACE
 NETS = [f"100mbit/{r}ms/0%" for r in (0, 5, 20, 36, 90, 150, 300)]
+# Lines as devices make them: the queue holds at least 1000 frames (a
+# network card's default), so a short line delays a burst and does not
+# drop it. A local network, a nearby node, the grid's longer round trips,
+# and a poor wireless link: slower, a longer round trip, without and with
+# a little loss.
+REAL = [f"100mbit/{r}ms/0%/q1000" for r in (0, 5, 20, 36, 90, 150, 300)] + [
+    "20mbit/40ms/0%/q1000", "20mbit/40ms/0.1%/q1000"]
 
 PRESETS = {
     # Proves every part: two settings (the smallest that holds a segment
@@ -183,6 +191,9 @@ PRESETS = {
     # The grid with smoltcp's congestion control on: Cubic and Reno.
     "grid-cc": {"settings": [n for n in TCP_CC if n != "yagna-cubic"], "nets": NETS,
                 "bulk_s": 30, "job_per_net": True},
+    # yagna's sizes on the lines with a device's queue (`REAL`), smoltcp's
+    # congestion control off.
+    "real": {"settings": ["yagna"], "nets": REAL, "bulk_s": 30, "job_per_net": True},
     # yagna's sizes (4 MiB to receive, a send budget of 512 KiB) with
     # smoltcp's congestion control off and with its Cubic on.
     "yagna-cc": {"settings": ["yagna", "yagna-cubic"], "nets": NETS, "bulk_s": 30,
@@ -211,8 +222,11 @@ def net_id(net):
 
 
 def parse_net(net):
-    rate, rtt, loss = net.split("/")
-    return rate, rtt, loss
+    """RATE/RTT/LOSS or RATE/RTT/LOSS/qN (the line's queue holds at least
+    N frames; without it netns.sh's own least, 2): rate, round trip, loss
+    and N."""
+    rate, rtt, loss, *q = net.split("/")
+    return rate, rtt, loss, int(q[0][1:]) if q else None
 
 
 def jobs_of(a):
@@ -230,9 +244,11 @@ def jobs_of(a):
             sys.exit(f"unknown setting {s!r}; known: {', '.join(SETTINGS)}")
     for n in p["nets"]:
         parts = n.split("/")
-        if len(parts) != 3 or not parts[0].endswith("mbit") or not parts[1].endswith("ms") \
-                or not parts[2].endswith("%"):
-            sys.exit(f"a network is RATE/RTT/LOSS, e.g. 100mbit/36ms/0%, not {n!r}")
+        if len(parts) not in (3, 4) or not parts[0].endswith("mbit") \
+                or not parts[1].endswith("ms") or not parts[2].endswith("%") \
+                or (len(parts) == 4 and not re.fullmatch(r"q[0-9]+", parts[3])):
+            sys.exit("a network is RATE/RTT/LOSS or RATE/RTT/LOSS/qFRAMES, e.g. "
+                     f"100mbit/36ms/0% or 100mbit/0ms/0%/q1000, not {n!r}")
     job = {"settings": p["settings"], "bulk_s": p["bulk_s"]}
     if p["job_per_net"]:
         return [(f"{a.preset}-{net_id(n)}", {**job, "nets": [n]}) for n in p["nets"]]
@@ -436,7 +452,7 @@ def run_cell(a, setting, net, bulk_s, out, rf, check_valid):
     """A cell: one run, and one more if it does not count or misses the
     criterion (both kept; not when the network's check failed: that does
     not change)."""
-    rate, rtt, loss = parse_net(net)
+    rate, rtt, loss, qmin = parse_net(net)
     for attempt in (1, 2):
         work = out / "work" / f"{net_id(net)}-{setting}-{attempt}"
         work.mkdir(parents=True, exist_ok=True)
@@ -448,6 +464,7 @@ def run_cell(a, setting, net, bulk_s, out, rf, check_valid):
         if not check_valid:
             why.append("the network's check failed")
         rec.update({"job": a.job, "net": net, "rate": rate, "rtt": rtt, "loss": loss,
+                    "queue_min_frames": qmin,
                     "setting": setting, "bulk_s": bulk_s, "attempt": attempt,
                     "valid": not why, "problems": why, "vm": vm_facts(rec),
                     "setting_detail": {k: v for k, v in SETTINGS[setting].items()
@@ -488,9 +505,14 @@ def run_job(a):
     try:
         with open(out / "results.jsonl", "a") as rf:
             for net in job["nets"]:
-                rate, rtt, loss = parse_net(net)
+                rate, rtt, loss, qmin = parse_net(net)
                 nout = out / net_id(net)
                 nout.mkdir(parents=True, exist_ok=True)
+                # netns.sh reads the queue's least length from here.
+                if qmin is None:
+                    os.environ.pop("RC_QUEUE_MIN_FRAMES", None)
+                else:
+                    os.environ["RC_QUEUE_MIN_FRAMES"] = str(qmin)
                 (nout / "shape.json").write_text(rc.netns("shape", rate, rtt, loss).stdout)
                 before = rc.net_stats(nout / "check-net-before.txt")
                 chk = rc.netns("check", rate, rtt, loss, str(nout / "check"), check=False)
@@ -658,8 +680,8 @@ def order(names, known):
 
 def by_rtt(nets):
     def key(n):
-        rate, rtt, loss = parse_net(n)
-        return (float(rate[:-4]), float(rtt[:-2]), loss)
+        rate, rtt, loss, qmin = parse_net(n)
+        return (qmin or 0, -float(rate[:-4]), float(rtt[:-2]), loss)
     return sorted(nets, key=key)
 
 

@@ -186,11 +186,23 @@ median) does not apply.
 | `grid` | 7, one per network | 100 Mbit/s at 0, 5, 20, 36, 90, 150, 300 ms | 512k to 8m (5) | 30 s each way | 35 (at most 70) |
 | `grid-cc` | 7, one per network | as `grid` | 512k to 8m with smoltcp's congestion control on: `-cubic` and `-reno` (10) | 30 s each way | 70 (at most 140) |
 | `yagna-cc` | 7, one per network | as `grid` | yagna, yagna-cubic (yagna's sizes with smoltcp's Cubic on) | 30 s each way | 14 (at most 28) |
+| `real` | 9, one per network | lines whose queue holds at least 1000 frames: 100 Mbit/s at 0, 5, 20, 36, 90, 150, 300 ms; 20 Mbit/s at 40 ms without loss and with 0.1 % | yagna | 30 s each way | 9 (at most 18) |
 
 At 0 ms the line has no delay and the shaper's queue is its least, two
 frames (`netns.sh`: one bandwidth-delay product, at least two frames):
 a line that holds almost nothing, not a local network with its own
 queues. The ceiling there is the line's goodput.
+
+A network is RATE/RTT/LOSS, or RATE/RTT/LOSS/qN for a queue of at least
+N frames. The shaper's queue is one bandwidth-delay product, so without
+qN a short line holds little (62.5 kB at 5 ms, two frames at 0 ms) and
+drops a burst at once: low delay together with loss, which devices rarely
+show. A device's queue does not shrink with the round trip; a network
+card keeps 1000 frames by default. With q1000 the queue is 1.5 MB on
+every line up to about 120 ms at 100 Mbit/s (longer lines keep their
+bandwidth-delay product), so a short line delays a burst as a local
+network does. Preset `real` uses such lines, and a poor wireless link as
+20 Mbit/s at 40 ms, without loss and with 0.1 %.
 
 `mem_tuning.py plan` prints each job's runs and minutes. Inputs
 `settings`, `nets` and `duration` replace the preset's; `nets` takes any
