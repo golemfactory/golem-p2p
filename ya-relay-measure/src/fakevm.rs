@@ -253,7 +253,7 @@ async fn session(s: UnixStream) -> anyhow::Result<()> {
             vm.iface.poll(snow, &mut vm.dev, &mut vm.sockets);
         }
         for f in std::mem::take(&mut vm.dev.tx) {
-            dgram.send(&f).await?;
+            send_reading(&dgram, &f, &mut buf, &mut vm.dev.rx).await?;
         }
         if now >= next_progress {
             next_progress = now + Duration::from_millis(10);
@@ -328,9 +328,65 @@ async fn session(s: UnixStream) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Sends one frame to the listener, reading what the listener writes while
+/// the socket pair is full. A TAP device never makes either side wait for
+/// the other; a socket pair does, and the listener, which stops reading
+/// while its carrier is full, waits to write too: had this side stopped
+/// reading while it waited, each would wait for the other for good.
+async fn send_reading(
+    dgram: &UnixDatagram,
+    frame: &[u8],
+    buf: &mut [u8],
+    rx: &mut std::collections::VecDeque<Vec<u8>>,
+) -> std::io::Result<()> {
+    loop {
+        match dgram.try_send(frame) {
+            Ok(_) => return Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {}
+            Err(e) => return Err(e),
+        }
+        tokio::select! {
+            r = dgram.writable() => r?,
+            r = dgram.readable() => {
+                r?;
+                while let Ok(k) = dgram.try_recv(buf) {
+                    rx.push_back(buf[..k].to_vec());
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A full socket pair: the frame waits, and what the other end writes
+    /// meanwhile is read; once the other end reads, the frame goes.
+    #[tokio::test]
+    async fn a_full_pair_is_read_while_a_frame_waits() {
+        let (a, b) = UnixDatagram::pair().unwrap();
+        let frame = vec![7u8; 1200];
+        let mut queued = 0;
+        while a.try_send(&frame).is_ok() {
+            queued += 1;
+        }
+        assert!(queued > 0, "the pair took no frame");
+        let mut buf = vec![0u8; 1 << 16];
+        let mut rx = std::collections::VecDeque::new();
+        let peer = async {
+            b.send(b"ack").await.unwrap();
+            tokio::time::sleep(Duration::from_millis(50)).await;
+            let mut got = vec![0u8; 1 << 16];
+            for _ in 0..=queued {
+                b.recv(&mut got).await.unwrap();
+            }
+        };
+        let (sent, ()) = tokio::join!(send_reading(&a, &frame, &mut buf, &mut rx), peer);
+        sent.unwrap();
+        assert_eq!(rx.len(), 1);
+        assert_eq!(rx[0], b"ack");
+    }
 
     /// A session without a peer: the plan in, a descriptor and `Ready`
     /// out, then `Start`, `Stop` and a result for every connection.

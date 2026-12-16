@@ -28,6 +28,23 @@ Rows:
                  control in TCP (QUIC's Cubic), a shared budget per pair
                  (--budget), smoltcp's own timers.
 
+The rows of the TCP library alone, smoltcp 0.14.0 exactly as released
+on crates.io (no patch; 32 assembler segments, a feature of smoltcp's
+own, as yagna's smoltcp 0.8.1 has 32):
+
+  shipped-014    shipped with the requestor's TCP smoltcp 0.14.0
+                 (--shipped-014: smoltcp-experiments as the lock file pins
+                 it, built with that feature): the stream-drop carrier,
+                 the 250 ms poll tick, the send budget, the 4 MiB receive
+                 buffers, the MTU, all as in shipped; no congestion
+                 control in TCP, as in shipped.
+  proposed-stock proposed without the smoltcp patches (--proposed-stock:
+                 build `stock`, the noq of build `smol`): the datagram
+                 carrier, the send side of the shared budget (the tool's,
+                 not smoltcp's), no SACK recovery, and receive buffers of
+                 the budget's size each, since sharing the receive side
+                 needs the receive-limit patch.
+
 The VM in these rows is Linux: the kernel's TCP of a network namespace
 of its own, behind a TAP device with the IP MTU of 1220 that
 ya-runtime-vm gives the VM's VPN interface (--vm-agent: the socket of
@@ -61,6 +78,7 @@ rows before the next one starts. A run that stalls or does not complete
 is kept and counted, never dropped.
 
     vpn_compare.py --ya-relay-measure BIN --shipped BIN --proposed BIN \\
+        [--shipped-014 BIN] [--proposed-stock BIN] \\
         --vm-agent SOCKET --out DIR [--runs 3] [--duration 30s] \\
         [--conns 1,2,5,10,20] [--directions upload,download] \\
         [--rows old,shipped,proposed]
@@ -119,11 +137,13 @@ def base_row(row):
     return "old" if row == "old-frag" else row.removesuffix("-standin")
 
 
-def shipped_sets(kernel=True):
-    """The VPN of yagna's golem-p2p branch, and the VM beside it."""
+def shipped_sets(kernel=True, stack="0.8.1"):
+    """The VPN of yagna's golem-p2p branch, and the VM beside it; with
+    stack "0.14" the row shipped-014 (only the requestor's TCP changes:
+    the VM is node 1, whose own settings follow)."""
     return [
         'carrier.kind="stream-drop"', "carrier.queue=1024p",
-        "tcp.stack=0.8.1", "tcp.cc=none", "tcp.mtu=1386",
+        f"tcp.stack={stack}", "tcp.cc=none", "tcp.mtu=1386",
         "tcp.nagle=false", "tcp.ack-delay=40ms", "tcp.poll-tick=250ms",
         'tcp.buffers="shared-send"', "tcp.budget=512KiB",
         "tcp.rx-buffer=4MiB",
@@ -138,6 +158,29 @@ def proposed_sets(budget, kernel=True):
         "tcp.sack-recovery=true",
         'tcp.buffers="shared"', f"tcp.budget={budget}",
     ] + vm_sets(kernel) + run_sets()
+
+
+def proposed_stock_sets(budget, kernel=True):
+    """proposed with smoltcp as released: no SACK recovery (the default),
+    and "shared-send" for "shared": the send side shared as in proposed,
+    every socket's receive buffer the budget's size."""
+    return [
+        'carrier.kind="datagram"',
+        "tcp.stack=0.14", "tcp.cc=none", "tcp.mtu=1386",
+        "tcp.nagle=false", "tcp.ack-delay=40ms",
+        'tcp.buffers="shared-send"', f"tcp.budget={budget}",
+    ] + vm_sets(kernel) + run_sets()
+
+
+# The binary and settings of each golem-p2p row (by base_row): the
+# attribute of the driver's arguments that names the binary.
+NEW_ROWS = {
+    "shipped": ("shipped", lambda a, k: shipped_sets(k)),
+    "shipped-014": ("shipped_014", lambda a, k: shipped_sets(k, "0.14")),
+    "proposed": ("proposed", lambda a, k: proposed_sets(a.budget, k)),
+    "proposed-stock": ("proposed_stock",
+                       lambda a, k: proposed_stock_sets(a.budget, k)),
+}
 
 
 def run_sets():
@@ -276,10 +319,9 @@ def shrink_log(path, keep=200):
 
 def run_new(a, row, direction, conns, work):
     kernel = kernel_vm(row)
-    shipped = base_row(row) == "shipped"
-    B = a.shipped if shipped else a.proposed
-    sets = (shipped_sets(kernel) if shipped
-            else proposed_sets(a.budget, kernel))
+    binary, sets_of = NEW_ROWS[base_row(row)]
+    B = getattr(a, binary)
+    sets = sets_of(a, kernel)
     agent = ["--kernel-agent", a.vm_agent] if kernel else []
     record = work / "listener.record"
     started = []
@@ -437,6 +479,13 @@ def vm_facts(v):
     }
 
 
+# The sniffer's counts of a sending smoltcp (smoltcp-experiments'
+# sniffer.rs, FlowStats; ya-relay-measure's has the same) that the table of
+# the requestor's TCP shows, beside retransmits and timeouts.
+SENDER_FIELDS = ("fast_retransmits", "fast_retransmits_unarmed",
+                 "fast_retransmits_missed", "hole_retransmits", "dup_acks_in")
+
+
 def figures(v):
     """The cell's figures of one run, from the dialer's report."""
     if not v.get("conns"):
@@ -447,6 +496,10 @@ def figures(v):
     rates, gaps, silent, late = [], [], 0, 0
     totals = [0] * W
     retrans = rto = resent = 0
+    # The sender's TCP as the sniffer reads its packets (smoltcp's rules):
+    # fast retransmits (and of them those that went out late), missed
+    # ones, holes resent, duplicate ACKs received.
+    snd = dict.fromkeys(SENDER_FIELDS, 0)
     for c in v["conns"]:
         ps = list(c.get("per_second") or [])
         ps += [0] * max(0, W - len(ps))
@@ -468,6 +521,8 @@ def figures(v):
         retrans += t.get("retransmits") or 0
         rto += t.get("rto_events") or 0
         resent += t.get("retransmitted_bytes") or 0
+        for k in SENDER_FIELDS:
+            snd[k] += t.get(k) or 0
     total = sum(rates)
     n = len(rates)
     jain = (total * total / (n * sum(r * r for r in rates))
@@ -518,6 +573,7 @@ def figures(v):
         "gap_max_s": max(gaps), "zero_seconds": sum(1 for x in totals if x == 0),
         "silent_half": silent, "not_connected_5s": late,
         "retransmits": retrans, "timeouts": rto, "resent_mib": resent / MIB,
+        **{f"sender_{k}": x for k, x in snd.items()},
         "drops_requestor": drops.get("dialer"),
         "drops_vm": drops.get("listener"),
         "cpu_requestor_s_gib": per_gib(cpu_s("dialer")),
@@ -589,8 +645,9 @@ def fmt(xs, digits=3):
 
 
 ROW_ORDER = {"old": 0, "old-tx": 1, "old-udp": 2, "old-log": 3,
-             "shipped": 4, "proposed": 5, "old-standin": 6, "old-frag": 7,
-             "shipped-standin": 8, "proposed-standin": 9}
+             "shipped": 4, "shipped-014": 5, "proposed": 6,
+             "proposed-stock": 7, "old-standin": 8, "old-frag": 9,
+             "shipped-standin": 10, "proposed-standin": 11}
 
 
 def summarize(results, out):
@@ -693,12 +750,40 @@ def summary_text(results):
             f"{fmt(col('vm_ofo_queue'))} | {fmt(col('vm_ofo_drop'))} | "
             f"{fmt(col('vm_tap_drops'))} | "
             f"{fmt(col('vm_agent_busiest'), 2)} |")
+    sender = ["The requestor's TCP as the sender (uploads; per run, summed "
+              "over the connections, read from its packets with smoltcp's "
+              "rules, sniffer.rs: segments sent again, fast retransmits "
+              "after the third duplicate ACK and of them those that went "
+              "out late or were SACK recovery's, timeouts, third duplicate "
+              "ACKs that no fast retransmit followed, holes resent above "
+              "the first unacknowledged segment, duplicate ACKs received, "
+              "MiB sent again):", "",
+              "| row | conns | retransmits | fast retransmits | of them late | "
+              "timeouts | fast retransmits missed | holes resent | "
+              "duplicate ACKs in | resent MiB |",
+              "|" + "---|" * 10]
+    for k in keys:
+        row, d, n = k
+        ok = [f for f in groups[k] if "total" in f]
+        if d != "upload" or not ok:
+            continue
+        col = lambda name: [f.get(name) for f in ok]  # noqa: E731
+        sender.append(
+            f"| {row} | {n} | {fmt(col('retransmits'))} | "
+            f"{fmt(col('sender_fast_retransmits'))} | "
+            f"{fmt(col('sender_fast_retransmits_unarmed'))} | "
+            f"{fmt(col('timeouts'))} | "
+            f"{fmt(col('sender_fast_retransmits_missed'))} | "
+            f"{fmt(col('sender_hole_retransmits'))} | "
+            f"{fmt(col('sender_dup_acks_in'))} | {fmt(col('resent_mib'))} |")
     errors = sorted({(k[0], k[1], k[2], f["error"]) for k, fs in groups.items()
                      for f in fs if f.get("error")})
     text = ("\n".join(rate) + "\n\n" + "\n".join(cost) + "\n\n"
             + "\n".join(where) + "\n")
     if len(kern) > 3:
         text += "\n" + "\n".join(kern) + "\n"
+    if len(sender) > 4:
+        text += "\n" + "\n".join(sender) + "\n"
     if errors:
         text += "\nErrors:\n\n" + "\n".join(
             f"* {r}/{d}/{n}: {e}" for r, d, n, e in errors) + "\n"
@@ -712,6 +797,11 @@ def main():
     ap.add_argument("--ya-relay-measure")
     ap.add_argument("--shipped", help="smoltcp-experiments as the lock file pins")
     ap.add_argument("--proposed", help="smoltcp-experiments, build smol")
+    ap.add_argument("--shipped-014",
+                    help="smoltcp-experiments as the lock file pins it, with "
+                    "smoltcp's feature assembler-max-segment-count-32")
+    ap.add_argument("--proposed-stock",
+                    help="smoltcp-experiments, build stock")
     ap.add_argument("--out", required=True, type=Path)
     ap.add_argument("--runs", type=int, default=3)
     ap.add_argument("--duration", default="30s")
@@ -750,7 +840,7 @@ def main():
         if r not in ROW_ORDER:
             sys.exit(f"unknown row {r}")
         b = base_row(r)
-        need = "ya_relay_measure" if b.startswith("old") else b
+        need = "ya_relay_measure" if b.startswith("old") else NEW_ROWS[b][0]
         if not getattr(a, need):
             sys.exit(f"row {r} needs --{need.replace('_', '-')}")
         if kernel_vm(r) and not a.vm_agent:
@@ -760,7 +850,9 @@ def main():
     (a.out / "driver.json").write_text(json.dumps(
         {**{k: str(x) for k, x in vars(a).items()},
          "shipped_sets": shipped_sets(),
+         "shipped_014_sets": shipped_sets(True, "0.14"),
          "proposed_sets": proposed_sets(a.budget),
+         "proposed_stock_sets": proposed_stock_sets(a.budget),
          "standin_vm_sets": vm_sets(False)}, indent=1) + "\n")
     with open(res_file, "a") as rf:
         for i in range(a.runs):

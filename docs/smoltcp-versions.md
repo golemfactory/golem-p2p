@@ -144,6 +144,8 @@ diffs and build notes are in `smoltcp-experiments/patches/`.
 iroh 1.5.0 (golemfactory fork at 4ad24ac), global-net-simulator a7084de,
 smoltcp 0.14.0 (the fork pinned in `smoltcp-experiments/Cargo.toml`, at
 cbfe05f), `ya-smoltcp` 0.1.0 from crates.io, Rust 1.96.0, release build.
+(cbfe05f is the 0.14.0 release: crates.io's package was published from
+it, with the same sources; the tools now take it from crates.io.)
 Same machine as the results document (13th Gen Intel Core i9-13900,
 Linux 7.0).
 

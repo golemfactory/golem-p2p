@@ -2,8 +2,9 @@
 //! virtual time, with the two stacks of the `old` row linked in: the
 //! requestor on `ya-smoltcp` 0.1.0 (smoltcp 0.8.1, yagna's VPN stack, set as
 //! `ya-relay-stack` 0.5.0 sets it, polled on packets in and every 250 ms)
-//! and the VM stand-in on smoltcp 0.14 (as `ya-relay-measure` pins it,
-//! Cubic, 4 MiB buffers, Nagle off, delayed ACK 40 ms).
+//! and the VM stand-in on smoltcp 0.14.0 (the crates.io release, as
+//! `ya-relay-measure` pins it, Cubic, 4 MiB buffers, Nagle off, delayed ACK
+//! 40 ms).
 //!
 //! Between them the router of `harness/relay-test/netns.sh`: per direction
 //! netem's one-way delay, then tbf (rate, burst, byte limit). A frame

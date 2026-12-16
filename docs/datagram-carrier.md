@@ -269,7 +269,9 @@ plus the fix described below, iroh
 1.5.0 (golemfactory fork at 4ad24ac), noq 1.6.0 with the raised gap
 limit, global-net-simulator 13ffdcd, smoltcp 0.14.0 (the fork pinned in
 `smoltcp-experiments/Cargo.toml`, cbfe05f) with the variants above, Rust
-1.96.0, release build.
+1.96.0, release build. (cbfe05f is the 0.14.0 release: crates.io's package
+was published from it, with the same sources; the tools now take it from
+crates.io.)
 
 **Machine.** As in `tcp-over-quic-results.md`.
 

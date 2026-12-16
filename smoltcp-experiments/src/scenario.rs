@@ -265,10 +265,11 @@ impl Default for Tcp {
     }
 }
 
-/// Which stack runs a node's TCP: smoltcp 0.14.0 (the fork pinned in
-/// `Cargo.toml`), smoltcp 0.8.1 (`ya-smoltcp` 0.1.0, the fork yagna's VPN
-/// links), or Linux's own TCP in a network namespace behind a TUN device
-/// (builds with the `kernel` feature, after `kernel-netns.sh up`). Written
+/// Which stack runs a node's TCP: smoltcp 0.14.0 (the crates.io release
+/// pinned in `Cargo.toml`), smoltcp 0.8.1 (`ya-smoltcp` 0.1.0, the fork
+/// yagna's VPN links), or Linux's own TCP in a network namespace behind a
+/// TUN device (builds with the `kernel` feature, after `kernel-netns.sh
+/// up`). Written
 /// `"0.14"`, `"0.8.1"` and `"kernel"`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum TcpStack {

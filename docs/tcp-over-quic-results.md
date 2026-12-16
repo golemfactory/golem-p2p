@@ -59,6 +59,8 @@ smoltcp (table B) are built the same way, outside the repository.
 **Versions.** golem-p2p at commit 5fefefb plus the changes of this work,
 iroh 1.5.0 (golemfactory fork at 4ad24ac), global-net-simulator a7084de,
 smoltcp 0.14.0 (scx1332 fork at cbfe05f), Rust 1.96.0, release build.
+(cbfe05f is the 0.14.0 release: crates.io's package was published from
+it, with the same sources; the tools now take it from crates.io.)
 
 **Machine.** 13th Gen Intel Core i9-13900, 24 cores (8 performance cores
 with two threads each, 16 efficiency cores), Linux 7.0.

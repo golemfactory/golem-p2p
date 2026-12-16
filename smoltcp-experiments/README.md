@@ -1,9 +1,10 @@
 # smoltcp-experiments
 
 Throughput experiments with a user-space TCP stack,
-[smoltcp](https://github.com/smoltcp-rs/smoltcp) 0.14 (from
-`scx1332/smoltcp`, pinned in `Cargo.toml`), whose IP packets are carried by
-golem-p2p. Not part of the library and not published.
+[smoltcp](https://github.com/smoltcp-rs/smoltcp) 0.14 (the crates.io
+release 0.14.0, pinned in `Cargo.toml`; the measurement builds patch a copy
+of it, `patches/`), whose IP packets are carried by golem-p2p. Not part of
+the library and not published.
 
 Each run of `local`, `listen` and `dial` sets up two smoltcp interfaces
 (`Medium::Ip`, one IPv4 address each, `10.0.0.1` for the dialer and

@@ -29,10 +29,11 @@ here. Nothing here is used by a normal build.
 * `smoltcp-0.14.0-sack-recovery.diff`: smoltcp 0.14.0 with SACK-based loss
   recovery (`Socket::set_sack_recovery`), a settable minimum retransmission
   timeout (`Socket::set_min_rto`) and a refused fast retransmit kept
-  pending. `src/socket/tcp.rs` only; apply with `git apply` on the commit
-  the tool pins. Then, in the copy:
+  pending. `src/socket/tcp.rs` only; apply with `git apply` (or `patch
+  -p1`) to the sources of smoltcp 0.14.0 as released on crates.io, the
+  version the tool pins. Then, in the copy's `[patch.crates-io]` (the
+  workspace has that section already; a second one is an error):
 
-      [patch."https://github.com/scx1332/smoltcp.git"]
       smoltcp = { path = "/path/to/smoltcp" }
 
   and add the feature `assembler-max-segment-count-32` to the smoltcp
@@ -46,8 +47,8 @@ here. Nothing here is used by a normal build.
   reported data starts, retransmitted holes give no RTT sample, ranges
   beyond the sent data are cut, a hole is resent once per recovery, and a
   lost retransmission of the first missing segment is resent when data
-  sent after it is reported. Nine tests added; applied the same way, on
-  the same commit, instead of the first version. The D tables of
+  sent after it is reported. Nine tests added; applied the same way, to
+  the same release, instead of the first version. The D tables of
   `matrix.py` and the smoltcp ends called *chosen* in table KD use it
   (build `smol`); table `DO` the first version (build `smolorig`).
 
@@ -57,7 +58,7 @@ here. Nothing here is used by a normal build.
   that capacity, while the buffer and the window scale keep theirs; the
   right edge of a window already advertised does not move back, so a lower
   limit takes effect as data arrives. Without a limit nothing changes. One
-  test added; `git apply` (or `patch -p1`) on the commit the tool pins,
+  test added; `git apply` (or `patch -p1`) to smoltcp 0.14.0 as released,
   alone or after `smoltcp-0.14.0-sack-recovery-2.diff`. The tool's
   `tcp.buffers = "shared"` needs it (`docs/multi-connection.md`).
 
@@ -73,7 +74,9 @@ here. Nothing here is used by a normal build.
   `docs/multi-connection.md` from a checkout (`patched`, `patched-rl`:
   smoltcp with the receive limit, `smol`: SACK recovery, the receive limit
   and 32 assembler segments, `raw-patched`), as the workflow
-  `.github/workflows/measure.yml` does.
+  `.github/workflows/measure.yml` does, and `stock`, `patched` with 32
+  assembler segments and smoltcp as released, no patch (the relay
+  comparison's row `proposed-stock`).
 
 * `ya-smoltcp-0.1.0-timer-fix.diff`: `ya-smoltcp` 0.1.0 (smoltcp 0.8.1, the
   fork yagna's VPN links) with the retransmission timer kept running until

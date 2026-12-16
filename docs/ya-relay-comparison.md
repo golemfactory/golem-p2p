@@ -991,15 +991,17 @@ long it waited; its time-outs are its own.
   bandwidth-delay product (`transfer-tx`) and several node pairs at once
   (each pair its own processes, all through the same bottleneck).
 * `vpn`: N TCP connections inside one direct connection, as in section 11:
-  rows `old`, `shipped` and `proposed` (and on request `old-tx`, `old-udp`,
-  `old-log`), upload and download, the VM Linux with the interface of a
-  real VM (IP MTU 1220, below); on request the same with the VM stand-in
-  (`old-standin`, `shipped-standin`, `proposed-standin`, at 1220 too, and
-  `old-frag`). The proposed row's budget per pair is the path's bytes
-  (rate times round trip, plus the queue: two bandwidth-delay products);
-  `old-tx` raises the old stack's send buffer to one; `old-frag` gives
-  the stand-in the requestor's MTU, 1386, as the first full run had it,
-  so that full frames are split into IP fragments (section 11.8).
+  rows `old`, `shipped` and `proposed` (and on request `old-tx`,
+  `old-udp`, `old-log`), upload and download, the VM Linux with the
+  interface of a real VM (IP MTU 1220, below); on request the same with
+  the VM stand-in (`old-standin`, `shipped-standin`, `proposed-standin`,
+  at 1220 too, and `old-frag`), and `shipped-014` and `proposed-stock`,
+  golem-p2p's rows with smoltcp 0.14.0 as released (below). The proposed
+  row's budget per pair is the path's bytes (rate times round trip, plus
+  the queue: two bandwidth-delay products); `old-tx` raises the old
+  stack's send buffer to one; `old-frag` gives the stand-in the
+  requestor's MTU, 1386, as the first full run had it, so that full frames
+  are split into IP fragments (section 11.8).
 
 Preset `first`:
 
@@ -1018,25 +1020,84 @@ on a real line if it breaks anywhere (inferred from the source, section
 nothing to pace it, and the bottleneck's queue is one bandwidth-delay
 product, about 88 KiB. Five connections put 640 KiB into that queue at
 once. At 100 Mbit/s and 36 ms the line and the queue hold about 880 KiB:
-five windows (640 KiB) fit, twenty (2.5 MiB) do not; the sweep there
-has 1, 2, 5, 10 and 20 connections, and every run keeps each
-connection's bytes per second. Preset `smoke` (5 s per run, one run
-each) covers five networks: the bulk cell at 100 Mbit/s and 36 ms with
-and without loss, the VPN there with 1 and 10 connections in every row
-(Linux's and the stand-in's), the VPN with 20 connections at 20 and at
-500 Mbit/s and 36 ms in the rows with Linux, and the bulk cell at
-500 Mbit/s and 150 ms, whose check failed in the first run. Preset
-`second` follows the first run: every VPN cell of `first` again,
-`old-frag` beside the other rows at 100 Mbit/s and 36 ms with and
-without loss, and the bulk cells of the five networks whose check
-failed (above); 492 runs in 10 jobs. `first` and `second` had the
-stand-in, and their presets name its rows. Preset `third`: `second`'s
-VPN cells with Linux as the VM, and the stand-in's three rows beside
-them at 100 Mbit/s and 36 ms with 1, 5 and 20 connections, on the same
-runner (468 runs in 7 jobs). Other cells, e.g. the raised send buffers
-or four node pairs, go in the `cells` input:
-`bulk@100mbit/36ms/0%@4@transfer,transfer-tx,stream` or
+five windows (640 KiB) fit, twenty (2.5 MiB) do not; the sweep there has
+1, 2, 5, 10 and 20 connections, and every run keeps each connection's
+bytes per second. Preset `smoke` (5 s per run, one run each) covers five
+networks: the bulk cell at 100 Mbit/s and 36 ms with and without loss, the
+VPN there with 1 and 10 connections in every row (Linux's and the
+stand-in's), the VPN with 20 connections at 20 and at 500 Mbit/s and 36 ms
+in the rows with Linux, and the bulk cell at 500 Mbit/s and 150 ms, whose
+check failed in the first run. Preset `second` follows the first run:
+every VPN cell of `first` again, `old-frag` beside the other rows at
+100 Mbit/s and 36 ms with and without loss, and the bulk cells of the five
+networks whose check failed (above); 492 runs in 10 jobs. `first` and
+`second` had the stand-in, and their presets name its rows. Preset
+`third`: `second`'s VPN cells with Linux as the VM, and the stand-in's
+three rows beside them at 100 Mbit/s and 36 ms with 1, 5 and 20
+connections, on the same runner (468 runs in 7 jobs). Preset `fourth`:
+rows `shipped`, `shipped-014`, `proposed` and `proposed-stock` with 1, 5
+and 20 connections both ways at 100 Mbit/s and 36 ms and 90 ms without
+loss and 36 ms with 0.1 % loss, Linux as the VM (216 runs in 3 jobs);
+preset `fourth-smoke` the two stock rows at 100 Mbit/s and 36 ms with 1, 5
+and 20 connections, 5 s, once (12 runs), and `smoke` has them too. Other
+cells, e.g. the raised send buffers or four node pairs, go in the `cells`
+input: `bulk@100mbit/36ms/0%@4@transfer,transfer-tx,stream` or
 `vpn@100mbit/90ms/0%@1,5,20@old,old-tx`.
+
+**The rows with smoltcp as released** (as built; source unless marked;
+not run yet). Does golem-p2p's VPN work with smoltcp 0.14.0 exactly as
+released, and with what hiccups? Two rows beside the two they come from,
+on the same runner, with Linux as the VM:
+
+* `shipped-014`: `shipped` with only the requestor's TCP changed, from
+  `ya-smoltcp` 0.1.0 (smoltcp 0.8.1) to smoltcp 0.14.0: the stream-drop
+  carrier with its queue of 1024 packets, the send budget of 512 KiB per
+  peer, receive buffers of 4 MiB, the 250 ms poll tick, Nagle off, the
+  delayed ACK of 40 ms, the MTU of 1386 and no congestion control in TCP,
+  all as in `shipped`, and QUIC as `Cargo.lock` pins it.
+* `proposed-stock`: `proposed` without its smoltcp patches: the datagram
+  carrier with back-pressure, the send side of the shared budget (the
+  tool's, not smoltcp's), no congestion control in TCP (QUIC's Cubic),
+  Nagle off, the delayed ACK of 40 ms, the MTU of 1386, smoltcp's own
+  timers, and QUIC as in `proposed` (noq 1.6.0 with noq-proto's gap limit
+  raised, `smoltcp-experiments/patches/`).
+
+What `proposed`'s smoltcp carries, and what the stock rows keep of it:
+
+| | `proposed` (build `smol`) | `shipped-014`, `proposed-stock` |
+|---|---|---|
+| SACK recovery (`smoltcp-0.14.0-sack-recovery-2.diff`; on: `tcp.sack-recovery`) | in the source, on | not in the source |
+| a settable minimum timeout (the same diff; `tcp.min-rto`) | in the source, not set: smoltcp's 1 s | not in the source: smoltcp's 1 s |
+| two fixes of the same diff that act whatever the switch: a fast retransmit the device refused stays owed until it is sent or an ACK passes it; an ACK that finds the retransmission timer idle with data outstanding re-arms it | in the source, acting | not in the source |
+| a limit on the receive window (`smoltcp-0.14.0-recv-limit.diff`) | in the source, on (`tcp.buffers = "shared"`) | not in the source |
+| out-of-order ranges (smoltcp's own feature `assembler-max-segment-count-32`; its default is 4) | 32 | 32 |
+| congestion control in TCP | none | none |
+| buffers | `shared`: both sides within the pair's budget | `shipped-014` as `shipped`; `proposed-stock` the send side shared, every receive buffer the budget's size |
+
+Sharing the receive side needs the receive-limit patch: smoltcp as
+released advertises what its buffer has room for. So `proposed-stock`
+gives every socket a receive buffer of the budget's size (`tcp.buffers =
+"shared-send"`): with one connection what `proposed` allows it, with 5 and
+20 five and twenty times as much in all. The 32 ranges are a feature of
+smoltcp's own and what yagna's 0.8.1 has (`ya-smoltcp` 0.1.0
+`src/storage/assembler.rs:89`); with smoltcp's default of 4 the version
+swap would also cut what the receiver can keep out of order (inferred).
+Both rows' smoltcp is the crates.io package 0.14.0, the source every tool
+of the repository now pins (`=0.14.0`; crates.io's package was published
+from cbfe05f, the revision of the fork pinned before, with the same
+sources). `shipped-014` is `smoltcp-experiments` built with `--locked` as
+`Cargo.lock` pins it, with that feature; `proposed-stock` is
+`build-measurement.sh`'s build `stock`, which stops unless its smoltcp
+comes from the registry. In both the tool's switches for the patched
+smoltcp stay off (`router::SMOLTCP_PATCHED`,
+`router::SMOLTCP_RECV_LIMIT`), and the tool refuses `tcp.sack-recovery`,
+`tcp.min-rto` and `tcp.buffers = "shared"` there. Separate builds rather
+than a switch on the patched one: with SACK recovery off its two fixes
+above still act. The summary has the rows in every table and adds one of
+the requestor's TCP as the sender in uploads: segments sent again, fast
+retransmits and of them those that went out late, timeouts, missed fast
+retransmits, holes resent, duplicate ACKs received (read from its packets
+with smoltcp's rules, as in 11.2; smoltcp keeps no counters).
 
 **Order.** The cells on one network run in one job on one runner, one run
 at a time, interleaved: each of the three repetitions goes through every
@@ -1104,33 +1165,41 @@ and the runner's CPU model, core count, kernel, socket buffer limits,
 reassembly limits and kernel TCP's window limits.
 
 **Workflow**: started by hand (`workflow_dispatch`) with `preset`
-(`smoke`, `first`, `second`, `third` or `none`), `cells` and
-`socket_buffers`. A plan job lists the jobs; a build job builds
-`ya-relay-measure` with the toolchain its `rust-toolchain.toml` pins and
-`smoltcp-experiments` twice with golem-p2p's, both with the `kernel`
-feature (as `Cargo.lock` pins it, for the shipped row, the bulk cells
-and the VM's agent; with `build-measurement.sh`, for the proposed row),
-with cargo's cache; one measuring job per network; a merge job puts
-every job's results into one table (the job summary and an artifact,
-with the raw `results.jsonl`).
+(`smoke`, `first`, `second`, `third`, `fourth-smoke`, `fourth` or `none`),
+`cells` and `socket_buffers`. A plan job lists the jobs; a build job
+builds `ya-relay-measure` with the toolchain its `rust-toolchain.toml`
+pins and `smoltcp-experiments` with golem-p2p's, all with the `kernel`
+feature: as `Cargo.lock` pins it, for the shipped row, the bulk cells and
+the VM's agent; the same with smoltcp's 32 ranges, for `shipped-014`; with
+`build-measurement.sh`, builds `smol` and `stock`, for the proposed row
+and `proposed-stock`; with cargo's cache; one measuring job per network; a
+merge job puts every job's results into one table (the job summary and an
+artifact, with the raw `results.jsonl`).
 
 **Cost**: the first full run's 512 runs took 292 runner minutes in 11 jobs
-(estimated: 290), its longest job (100 Mbit/s, 36 ms, 99 runs) 55 minutes of
-runs. The second's 523 runs (31 of them added by rule 5) took 328 minutes
-of runs in 10 jobs (estimated: 322 runner minutes), its longest job
-(100 Mbit/s, 36 ms, 125 runs) 70. `first` is estimated at about 316 runner
-minutes, at most about 410 if rule 5 adds a run to every row, plus the
-build (8.5 minutes without cargo's cache); a download with 20 connections
-under loss may take up to three minutes more per run. With the wait after
-each `old-frag` run (up to 32 s, above), `second` is estimated at about 348
-runner minutes (at most 454), its longest job at 90. `third` is estimated
-at about 300 runner minutes (at most 393), its longest job (100 Mbit/s,
-36 ms, 144 runs) at 88 (at most 116); `smoke` at 28 (at most 41). The
-estimates take a run of Linux as the VM to last as long as the
+(estimated: 290), its longest job (100 Mbit/s, 36 ms, 99 runs) 55 minutes
+of runs. The second's 523 runs (31 of them added by rule 5) took 328
+minutes of runs in 10 jobs (estimated: 322 runner minutes), its longest
+job (100 Mbit/s, 36 ms, 125 runs) 70. `first` is estimated at about 316
+runner minutes, at most about 410 if rule 5 adds a run to every row, plus
+the build (8.5 minutes without cargo's cache); a download with 20
+connections under loss may take up to three minutes more per run. With the
+wait after each `old-frag` run (up to 32 s, above), `second` is estimated
+at about 348 runner minutes (at most 454), its longest job at 90. `third`
+is estimated at about 300 runner minutes (at most 393), its longest job
+(100 Mbit/s, 36 ms, 144 runs) at 88 (at most 116); `smoke` at 28 (at most
+41). The estimates take a run of Linux as the VM to last as long as the
 stand-in's (inferred). The third run's 493 runs (25 of them added by rule
-5) took 286 minutes of runs in 7 jobs, its longest job (100 Mbit/s,
-36 ms, 148 runs) 81 (measured). Standard GitHub-hosted runners are not
-billed for a public repository.
+5) took 286 minutes of runs in 7 jobs, its longest job (100 Mbit/s, 36 ms,
+148 runs) 81 (measured). `fourth` is estimated at about 135 runner minutes
+(at most 177 with rule 5), each of its three jobs at 45 (at most 59): in
+the third run the rows `shipped` and `proposed` took 19 to 22 minutes of
+runs for three repetitions on those networks (measured), and the two stock
+rows are taken to last as long (inferred); the longest runs are downloads
+under loss, which wait for the VM's data (up to 80 s in the third run).
+`fourth-smoke` is estimated at 5 (at most 7), `smoke` now at 29 (at most
+43). The build job builds two binaries more than before. Standard
+GitHub-hosted runners are not billed for a public repository.
 
 **Changed from the proposal of phase 1**: direct paths only (no NAT
 namespaces, no relayed cells and no iroh-relay; `ya-relay-measure nat`
@@ -1161,7 +1230,8 @@ As built (source, unless marked):
 
 * *The VM.* `netns.sh up` makes a fifth namespace, `rc-v`, with no link
   to the others and a TAP device, `vm0`, owned by the runner's user: IP
-  MTU 1220, a queue (`txqueuelen`) of 10 000 frames, the VM's address in
+  MTU 1220, a queue (`txqueuelen`) of 100 000 frames (10 000 up to the
+  third run, in which no row filled it), the VM's address in
   both tools (192.168.8.2/24 for `ya-relay-measure`, 10.99.0.2/16 for
   node 1 of `smoltcp-experiments`' router scenario), every offload off
   (`up` fails if GSO, TSO or GRO stays on) and IPv6 off. Its TCP keeps
@@ -1277,7 +1347,10 @@ frame from its socket when it takes it, so neither the queue discipline
 nor TCP Small Queues hold the VM's TCP back
 (`docs/kernel-tcp-over-quic.md`, section 6); a real VM's frames wait in
 the VM runtime's queue, which has no limit (that document, section 12),
-and the queue of 10 000 frames stands for it. When it is full, as when
+and the device's queue stands for it (100 000 frames since the fourth
+run: a row without a receive limit can leave more than 10 000 waiting
+when its carrier pushes back, which in a real VM is waiting, not loss).
+When it is full, as when
 golem-p2p's listener stops reading while its carrier is full, the device
 drops: a loss a real VM would not have there, so such a run does not
 count. The runner's kernel (Linux 7.0) is not the VM's, and recovery
@@ -1305,7 +1378,14 @@ fragments to wait for, and its waiting and its limit with counters made up
 for the test; the next run with the row is its test on a runner (the third
 run had no `old-frag` row). Linux as the VM ran first in a smoke run where
 the agent could not find its device (above); after the fix, in the third
-full run, it carried every run of its rows (above).
+full run, it carried every run of its rows (above). The rows `shipped-014`
+and `proposed-stock` have run only on loopback (every run complete, with 1
+and 5 connections both ways); `fourth-smoke` is their first test on a
+runner. On loopback `proposed-stock`'s downloads with 5 connections first
+stalled for good: the agent's stand-in waited to write into its full
+socket pair without reading, while the listener, its carrier full, waited
+to write to it; it now reads while it waits (a TAP device makes neither
+side wait).
 
 **What it leaves out**: yagna itself above the libraries (GSB, the
 websocket of the VPN, the exe unit), relayed paths, NATs and real paths,
@@ -2056,6 +2136,9 @@ its timeouts and the bottleneck's drops:
 
 ### 10.6 Pending
 
+* **smoltcp 0.14.0 as released** (built, section 10): rows `shipped-014`
+  and `proposed-stock` beside `shipped` and `proposed`; preset
+  `fourth-smoke` first, then `fourth`.
 * **Defect 3 behind Linux**: whether it acts is not settled (10.5); a
   capture of the VM's packets (headers only) on chosen rows would show it.
 * **`old-frag` with the wait for its fragments**: the second run's

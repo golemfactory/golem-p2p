@@ -13,7 +13,9 @@ A cell is GROUP@RATE/RTT/LOSS[@N][@ROWS]:
          yagna's VPN (ya-relay-measure/vpn_compare.py): rows old, shipped,
          proposed by default (old-tx: the old stack's send buffer raised to
          one bandwidth-delay product; old-udp: its UDP socket buffers
-         raised; old-log: its warnings logged), upload and download, N a
+         raised; old-log: its warnings logged; shipped-014 and
+         proposed-stock: shipped and proposed with smoltcp 0.14.0 as
+         released, no patch), upload and download, N a
          list of connection counts (1,5,20 by default). In these rows the
          VM is Linux, the kernel's TCP of netns.sh's VM namespace behind
          its TAP device (the agent that holds it runs for the job). Rows
@@ -32,7 +34,8 @@ next.
 
     relay_compare.py plan --preset third [--cells "..."] [--github-output F]
     relay_compare.py run --preset third [--cells "..."] --net NET --out DIR \\
-        --ya-relay-measure BIN --shipped BIN --proposed BIN
+        --ya-relay-measure BIN --shipped BIN --proposed BIN \\
+        [--shipped-014 BIN] [--proposed-stock BIN]
 
 The VM's agent is the shipped build's `kernel-agent` (both builds have
 the `kernel` feature); on loopback (RC_LOOPBACK=1), where there is no
@@ -86,6 +89,10 @@ FRAME = "1514"
 SIZES = (FRAME, "3000", "10000")
 
 STANDIN = "old-standin,shipped-standin,proposed-standin"
+# The rows of the TCP library alone, smoltcp 0.14.0 as released, and the
+# two they are compared with.
+STOCK = "shipped-014,proposed-stock"
+GOLEM = "shipped,shipped-014,proposed,proposed-stock"
 PRESETS = {
     # Every row once, the kernel's and the stand-in's, at 100 Mbit/s and
     # 36 ms; the kernel rows with 20 connections at 20 and 500 Mbit/s.
@@ -93,7 +100,7 @@ PRESETS = {
         "duration": "5s", "runs": 1,
         "cells": ["bulk@100mbit/36ms/0%",
                   "vpn@100mbit/36ms/0%@1,10@old,old-tx,old-udp,old-log,"
-                  f"shipped,proposed,{STANDIN},old-frag",
+                  f"{GOLEM},{STANDIN},old-frag",
                   "vpn@20mbit/36ms/0%@20",
                   "vpn@500mbit/36ms/0%@20",
                   "bulk@100mbit/36ms/0.1%",
@@ -145,11 +152,27 @@ PRESETS = {
                   "vpn@100mbit/36ms/0.1%@1,5,20",
                   "vpn@100mbit/90ms/0.1%@1,5,20"],
     },
+    # Stock smoltcp 0.14.0 against the patched one, with Linux as the VM:
+    # the rows of golem-p2p's VPN (shipped and proposed, and each with
+    # smoltcp as released), on the line without loss at two round trips
+    # and with random loss.
+    "fourth": {
+        "duration": "30s", "runs": 3,
+        "cells": [f"vpn@100mbit/36ms/0%@1,5,20@{GOLEM}",
+                  f"vpn@100mbit/90ms/0%@1,5,20@{GOLEM}",
+                  f"vpn@100mbit/36ms/0.1%@1,5,20@{GOLEM}"],
+    },
+    # A check of the stock rows before `fourth`: 5 s, once, one network.
+    "fourth-smoke": {
+        "duration": "5s", "runs": 1,
+        "cells": [f"vpn@100mbit/36ms/0%@1,5,20@{STOCK}"],
+    },
     "none": {"duration": "30s", "runs": 3, "cells": []},
 }
 
-VPN_ROWS = ("old", "old-tx", "old-udp", "old-log", "shipped", "proposed",
-            "old-standin", "old-frag", "shipped-standin", "proposed-standin")
+VPN_ROWS = ("old", "old-tx", "old-udp", "old-log", "shipped", "shipped-014",
+            "proposed", "proposed-stock", "old-standin", "old-frag",
+            "shipped-standin", "proposed-standin")
 # transfer-tx: ya-relay's TCP send buffer raised to one bandwidth-delay
 # product (as shipped: 128 KiB).
 BULK_ROWS = ("transfer", "transfer-tx", "stream")
@@ -455,6 +478,10 @@ def run_job(a):
     a.cpus = os.environ.get("RC_CPUS") or f"0-{os.cpu_count() - 1}"
     wraps(a)
     todo = [k for c in mine for k in keys_of(c)]
+    for row in sorted({k[1] for k in todo if k[0] == "vpn"}):
+        attr = vc.NEW_ROWS.get(vc.base_row(row), (None,))[0]
+        if attr and not getattr(a, attr):
+            sys.exit(f"relay_compare: row {row} needs --{attr.replace('_', '-')}")
     # The VM's agent before anything else: a job whose kernel rows cannot
     # run stops here, before the check and the runs.
     agent, a.vm_agent = None, None
@@ -500,7 +527,9 @@ def measure_job(a, mine, todo, runs, duration, shape):
         "duration": duration, "budget": a.budget,
         "old_tx_buffer": a.old_tx_buffer, "old_udp_buffer": a.old_udp_buffer,
         "shipped_sets": vc.shipped_sets(),
+        "shipped_014_sets": vc.shipped_sets(True, "0.14"),
         "proposed_sets": vc.proposed_sets(a.budget),
+        "proposed_stock_sets": vc.proposed_stock_sets(a.budget),
         "standin_vm_sets": vc.vm_sets(False),
         "vm_agent": "fake (loopback)" if LOOPBACK else "kernel-agent"},
         indent=1) + "\n")
@@ -1287,6 +1316,13 @@ def main():
     r.add_argument("--ya-relay-measure", required=True)
     r.add_argument("--shipped", required=True)
     r.add_argument("--proposed", required=True)
+    r.add_argument("--shipped-014",
+                   help="smoltcp-experiments as the lock file pins it, built "
+                   "with smoltcp's assembler-max-segment-count-32 (row "
+                   "shipped-014)")
+    r.add_argument("--proposed-stock",
+                   help="smoltcp-experiments' measurement build `stock` "
+                   "(row proposed-stock)")
     r.add_argument("--port-base", type=int, default=47470)
     r.add_argument("--vm-agent-bin",
                    help="the VM agent's binary, smoltcp-experiments with "

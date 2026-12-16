@@ -18,7 +18,9 @@
 # yagna's VPN makes them, to a VM whose interface has the MTU of real VMs
 # (1220): the old stack (ya-relay-measure --channel vpn), the VPN as
 # yagna's golem-p2p branch ships it and as proposed (smoltcp-experiments
-# --carrier router), upload and download, 1 to 20 connections. The VM is
+# --carrier router), and each of those two with smoltcp 0.14.0 exactly as
+# released (rows shipped-014, proposed-stock), upload and download, 1 to
+# 20 connections. The VM is
 # Linux: the kernel's TCP in a namespace of its own behind a TAP device,
 # held by the shipped build's kernel agent, which the listener takes it
 # from; the rows named `-standin` (and old-frag) have the stand-in that
@@ -32,6 +34,8 @@
 #   gh workflow run relay-compare.yml -f preset=first
 #   gh workflow run relay-compare.yml -f preset=second
 #   gh workflow run relay-compare.yml -f preset=third
+#   gh workflow run relay-compare.yml -f preset=fourth-smoke
+#   gh workflow run relay-compare.yml -f preset=fourth
 #   gh workflow run relay-compare.yml -f preset=none \
 #     -f cells="vpn@100mbit/90ms/0%@1,5,20@old,old-tx"
 name: Relay compare
@@ -40,9 +44,9 @@ on:
   workflow_dispatch:
     inputs:
       preset:
-        description: "smoke: a few cells of five networks, 5 s runs, one run each; first: the cells of section 10 (the VM stand-in); second: its VPN cells again and the networks whose check failed (the stand-in); third: second's VPN cells with Linux as the VM; none: only `cells`"
+        description: "smoke: a few cells of five networks, 5 s runs, one run each; first: the cells of section 10 (the VM stand-in); second: its VPN cells again and the networks whose check failed (the stand-in); third: second's VPN cells with Linux as the VM; fourth: golem-p2p's rows against the same with smoltcp as released, Linux as the VM; fourth-smoke: the two stock rows, 5 s, once; none: only `cells`"
         type: choice
-        options: [smoke, first, second, third, none]
+        options: [smoke, first, second, third, fourth-smoke, fourth, none]
         default: smoke
       cells:
         description: "More cells, separated by spaces: GROUP@RATE/RTT/LOSS[@CONNS][@ROWS], e.g. vpn@100mbit/90ms/0%@5@old,old-tx"
@@ -131,12 +135,20 @@ jobs:
         run: |
           cargo build --release --locked -p smoltcp-experiments --features kernel
           cp target/release/smoltcp-experiments "$RUNNER_TEMP/bin/shipped"
+      - name: The same with 32 out-of-order ranges in smoltcp (row shipped-014)
+        run: |
+          # A feature of smoltcp's own; the source is the crates.io release
+          # as Cargo.lock pins it.
+          cargo build --release --locked -p smoltcp-experiments \
+            --features kernel,smoltcp/assembler-max-segment-count-32
+          cp target/release/smoltcp-experiments "$RUNNER_TEMP/bin/shipped-014"
       - name: Build smoltcp-experiments with the patches (the proposed row)
         env:
           BUILD_DIR: ${{ github.workspace }}/target/measurement
         run: |
           smoltcp-experiments/build-measurement.sh "$RUNNER_TEMP/measurement"
           cp "$RUNNER_TEMP/measurement/smol" "$RUNNER_TEMP/bin/proposed"
+          cp "$RUNNER_TEMP/measurement/stock" "$RUNNER_TEMP/bin/proposed-stock"
           cp "$RUNNER_TEMP/measurement/BUILD-INFO" "$RUNNER_TEMP/bin/"
       - name: Versions
         run: |
@@ -144,7 +156,8 @@ jobs:
             echo "ya-relay-measure: $(cd ya-relay-measure && rustc --version)"
             echo "golem-p2p: $(rustc --version)"
             sha256sum "$RUNNER_TEMP"/bin/ya-relay-measure "$RUNNER_TEMP"/bin/shipped \
-              "$RUNNER_TEMP"/bin/proposed | sed "s|$RUNNER_TEMP/bin/||"
+              "$RUNNER_TEMP"/bin/shipped-014 "$RUNNER_TEMP"/bin/proposed \
+              "$RUNNER_TEMP"/bin/proposed-stock | sed "s|$RUNNER_TEMP/bin/||"
           } | tee -a "$RUNNER_TEMP/bin/BUILD-INFO"
       - uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
@@ -174,7 +187,8 @@ jobs:
           path: ${{ runner.temp }}/bin
       - name: Tools
         run: |
-          chmod +x "$RUNNER_TEMP"/bin/ya-relay-measure "$RUNNER_TEMP"/bin/shipped "$RUNNER_TEMP"/bin/proposed
+          chmod +x "$RUNNER_TEMP"/bin/ya-relay-measure "$RUNNER_TEMP"/bin/shipped \
+            "$RUNNER_TEMP"/bin/shipped-014 "$RUNNER_TEMP"/bin/proposed "$RUNNER_TEMP"/bin/proposed-stock
           echo "OUT=$RUNNER_TEMP/out/$RC_NET" >> "$GITHUB_ENV"
           mkdir -p "$RUNNER_TEMP/out/$RC_NET"
           if ! command -v iperf3 > /dev/null || ! command -v ethtool > /dev/null; then
@@ -195,6 +209,8 @@ jobs:
           --cells "$RC_CELLS" --net "$RC_NET" --out "$OUT"
           --ya-relay-measure "$RUNNER_TEMP/bin/ya-relay-measure"
           --shipped "$RUNNER_TEMP/bin/shipped" --proposed "$RUNNER_TEMP/bin/proposed"
+          --shipped-014 "$RUNNER_TEMP/bin/shipped-014"
+          --proposed-stock "$RUNNER_TEMP/bin/proposed-stock"
       - name: Cell summary
         if: ${{ always() }}
         run: |

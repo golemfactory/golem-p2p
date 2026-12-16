@@ -33,11 +33,13 @@ iroh-relay.workspace = true
 rustls-pki-types = { version = "1", features = ["std"] }
 serde.workspace = true
 serde_json = "1"
-# smoltcp 0.14.0 from the scx1332/smoltcp fork, pinned by revision, so that
-# later experiments can change the stack. IPv4 over `Medium::Ip`, TCP only,
-# with both congestion controllers (the run chooses one; smoltcp's own
-# default with these features would be Cubic).
-smoltcp = { git = "https://github.com/scx1332/smoltcp.git", rev = "cbfe05f835cfc75bf781addc1c0eb2e1a0df1ea3", default-features = false, features = [
+# smoltcp 0.14.0, the crates.io release, pinned exactly; the measurement
+# builds patch it (`patches/`, `[patch.crates-io]` in a copy of the
+# workspace). IPv4 over `Medium::Ip`, TCP only, with both congestion
+# controllers (the run chooses one; smoltcp's own default with these
+# features would be Cubic); the reassembly keeps smoltcp's default of 4
+# out-of-order ranges unless a build adds a feature for more.
+smoltcp = { version = "=0.14.0", default-features = false, features = [
     "std",
     "medium-ip",
     "proto-ipv4",

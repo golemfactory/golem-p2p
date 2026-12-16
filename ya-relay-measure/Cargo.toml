@@ -48,10 +48,11 @@ tokio-tun = "1"
 # `ya-smoltcp` 0.1.0 (smoltcp 0.8.1). Its own name: the client above has a
 # newer ya-relay-stack of its own.
 vpn-stack = { package = "ya-relay-stack", git = "https://github.com/golemfactory/ya-relay.git", rev = "c92a75b0cf062fcc9dbb3ea2a034d913e5fad8e5" }
-# The provider's VM stand-in of the VPN runs: smoltcp 0.14.0 as
-# smoltcp-experiments pins it, on Ethernet (the VPN's interface is a TAP
-# device), with Cubic.
-smoltcp = { git = "https://github.com/scx1332/smoltcp.git", rev = "cbfe05f835cfc75bf781addc1c0eb2e1a0df1ea3", default-features = false, features = [
+# The provider's VM stand-in of the VPN runs: smoltcp 0.14.0, the crates.io
+# release, as smoltcp-experiments pins it, on Ethernet (the VPN's interface
+# is a TAP device), with Cubic. The old client's own smoltcp is 0.10.0, a
+# different version under the same name.
+smoltcp = { version = "=0.14.0", default-features = false, features = [
     "std",
     "medium-ethernet",
     "proto-ipv4",

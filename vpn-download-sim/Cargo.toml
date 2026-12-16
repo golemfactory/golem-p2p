@@ -15,9 +15,9 @@ description = "A VPN download of the shaped-line cells in virtual time, with the
 exclude = ["vendor"]
 
 [dependencies]
-# The VM stand-in: smoltcp 0.14.0 as smoltcp-experiments and ya-relay-measure
-# pin it.
-smoltcp = { git = "https://github.com/scx1332/smoltcp.git", rev = "cbfe05f835cfc75bf781addc1c0eb2e1a0df1ea3", default-features = false, features = [
+# The VM stand-in: smoltcp 0.14.0, the crates.io release, as
+# smoltcp-experiments and ya-relay-measure pin it.
+smoltcp = { version = "=0.14.0", default-features = false, features = [
     "std", "log", "medium-ip", "proto-ipv4", "socket-tcp", "socket-tcp-reno", "socket-tcp-cubic",
 ] }
 # The old requestor's TCP: ya-smoltcp 0.1.0 (smoltcp 0.8.1), the version

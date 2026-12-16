@@ -65,7 +65,8 @@
 # probes, buffer autotuning) except one: it keeps no metrics between
 # connections (net.ipv4.tcp_no_metrics_save = 1), so that a run does not
 # start with what the run before left (ssthresh, RTT). Its queue holds
-# 10 000 frames (txqueuelen): a TAP device never stops its queue and
+# 100 000 frames (txqueuelen; 10 000 up to the third run, which never
+# filled it): a TAP device never stops its queue and
 # drops what does not fit (tx_dropped), where a VM's frames wait in the
 # VM runtime's queue, which has no limit (docs/kernel-tcp-over-quic.md,
 # sections 6 and 12); a drop there makes a run not count. relay_compare.py
@@ -120,7 +121,7 @@ VM_NS=rc-v
 VM_DEV=vm0
 VM_MTU=1220
 VM_ADDRS=(192.168.8.2/24 10.99.0.2/16)
-VM_QUEUE=10000
+VM_QUEUE=100000
 MTU=1500
 # The largest frame on a veth: the MTU and the Ethernet header.
 FRAME=$((MTU + 14))

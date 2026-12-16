@@ -73,8 +73,8 @@ jobs:
           rustup toolchain install "$RUST_TOOLCHAIN" --profile minimal
           rustup default "$RUST_TOOLCHAIN"
       - name: Build the measurement binaries
-        # Upstream smoltcp at the pinned revision and noq-proto 1.6.0 from
-        # cargo, changed with the diffs in smoltcp-experiments/patches/.
+        # smoltcp 0.14.0 and noq-proto 1.6.0 as released on crates.io,
+        # changed with the diffs in smoltcp-experiments/patches/.
         env:
           BUILD_DIR: ${{ runner.temp }}/build
         run: smoltcp-experiments/build-measurement.sh "$RUNNER_TEMP/bin"
