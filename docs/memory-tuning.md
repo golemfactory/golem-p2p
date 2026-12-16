@@ -187,6 +187,7 @@ median) does not apply.
 | `grid-cc` | 7, one per network | as `grid` | 512k to 8m with smoltcp's congestion control on: `-cubic` and `-reno` (10) | 30 s each way | 70 (at most 140) |
 | `yagna-cc` | 7, one per network | as `grid` | yagna, yagna-cubic (yagna's sizes with smoltcp's Cubic on) | 30 s each way | 14 (at most 28) |
 | `real` | 9, one per network | lines whose queue holds at least 1000 frames: 100 Mbit/s at 0, 5, 20, 36, 90, 150, 300 ms; 20 Mbit/s at 40 ms without loss and with 0.1 % | yagna | 30 s each way | 9 (at most 18) |
+| `grid-real` | 9, one per network | as `real` | 512k to 8m (5) | 30 s each way | 45 (at most 90) |
 
 At 0 ms the line has no delay and the shaper's queue is its least, two
 frames (`netns.sh`: one bandwidth-delay product, at least two frames):

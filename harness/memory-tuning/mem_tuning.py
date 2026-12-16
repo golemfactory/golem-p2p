@@ -194,6 +194,8 @@ PRESETS = {
     # yagna's sizes on the lines with a device's queue (`REAL`), smoltcp's
     # congestion control off.
     "real": {"settings": ["yagna"], "nets": REAL, "bulk_s": 30, "job_per_net": True},
+    # The grid's buffer sizes on those lines.
+    "grid-real": {"settings": GRID, "nets": REAL, "bulk_s": 30, "job_per_net": True},
     # yagna's sizes (4 MiB to receive, a send budget of 512 KiB) with
     # smoltcp's congestion control off and with its Cubic on.
     "yagna-cc": {"settings": ["yagna", "yagna-cubic"], "nets": NETS, "bulk_s": 30,
