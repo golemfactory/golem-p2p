@@ -118,10 +118,11 @@ def own(rx, tx, q):
 
 LADDER = [("1seg", MSS), ("2seg", 2 * MSS), ("8k", 8 * KiB), ("16k", 16 * KiB),
           ("32k", 32 * KiB), ("64k", 64 * KiB), ("128k", 128 * KiB),
-          ("256k", 256 * KiB), ("512k", 512 * KiB), ("1024k", MiB), ("4m", 4 * MiB)]
-# The grid's rungs: 8 KiB to 1 MiB for each of a socket's two buffers
-# (16 KiB to 2 MiB a connection).
-GRID = ["8k", "16k", "32k", "64k", "128k", "256k", "512k", "1024k"]
+          ("256k", 256 * KiB), ("512k", 512 * KiB), ("1m", MiB), ("2m", 2 * MiB),
+          ("4m", 4 * MiB), ("8m", 8 * MiB)]
+# The grid's rungs: 512 KiB to 8 MiB for each of a socket's two buffers
+# (1 to 16 MiB a connection).
+GRID = ["512k", "1m", "2m", "4m", "8m"]
 
 SETTINGS = {name: own(r, r, matched(r)) for name, r in LADDER}
 # yagna's buffer sizes on the datagram carrier: 4 MiB receive buffers, a

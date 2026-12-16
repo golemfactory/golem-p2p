@@ -35,12 +35,12 @@ on:
   workflow_dispatch:
     inputs:
       preset:
-        description: "smoke: 2 settings on 2 networks in one job, 5 s transfers; grid: 8 settings (8k to 1024k, each of a socket's two buffers) on 6 round trips at 100 Mbit/s, one job per network, 30 s transfers"
+        description: "smoke: 2 settings on 2 networks in one job, 5 s transfers; grid: 5 settings (512k to 8m, each of a socket's two buffers) on 6 round trips at 100 Mbit/s, one job per network, 30 s transfers"
         type: choice
         options: [smoke, grid]
         default: smoke
       settings:
-        description: "Settings instead of the preset's, comma-separated: 1seg, 2seg, 8k, 16k, 32k, 64k, 128k, 256k, 512k, 1024k, 4m, yagna, 256k-quic-default, 256k-dsend-16k, 256k-drecv-16k, 256k-queue-4k, 256k-tx-16k"
+        description: "Settings instead of the preset's, comma-separated: 1seg, 2seg, 8k, 16k, 32k, 64k, 128k, 256k, 512k, 1m, 2m, 4m, 8m, yagna, 256k-quic-default, 256k-dsend-16k, 256k-drecv-16k, 256k-queue-4k, 256k-tx-16k"
         type: string
         default: ""
       nets:
